@@ -107,6 +107,17 @@ class Assembler : public AssemblerBase {
   BERBERIS_DEFINE_LOONGARCH_SIMD_REGISTER(vr10, 10);
   BERBERIS_DEFINE_LOONGARCH_SIMD_REGISTER(vr11, 11);
   BERBERIS_DEFINE_LOONGARCH_SIMD_REGISTER(vr12, 12);
+  BERBERIS_DEFINE_LOONGARCH_SIMD_REGISTER(vr13, 13);
+  BERBERIS_DEFINE_LOONGARCH_SIMD_REGISTER(vr14, 14);
+  BERBERIS_DEFINE_LOONGARCH_SIMD_REGISTER(vr15, 15);
+  BERBERIS_DEFINE_LOONGARCH_SIMD_REGISTER(vr16, 16);
+  BERBERIS_DEFINE_LOONGARCH_SIMD_REGISTER(vr17, 17);
+  BERBERIS_DEFINE_LOONGARCH_SIMD_REGISTER(vr18, 18);
+  BERBERIS_DEFINE_LOONGARCH_SIMD_REGISTER(vr19, 19);
+  BERBERIS_DEFINE_LOONGARCH_SIMD_REGISTER(vr20, 20);
+  BERBERIS_DEFINE_LOONGARCH_SIMD_REGISTER(vr21, 21);
+  BERBERIS_DEFINE_LOONGARCH_SIMD_REGISTER(vr22, 22);
+  BERBERIS_DEFINE_LOONGARCH_SIMD_REGISTER(vr23, 23);
 #undef BERBERIS_DEFINE_LOONGARCH_SIMD_REGISTER
 
   // LoongArch ELF psABI aliases.
@@ -146,17 +157,49 @@ class Assembler : public AssemblerBase {
 
   void AddD(Register rd, Register rj, Register rk) { Emit3R(0x0010'8000, rd, rj, rk); }
   void SubD(Register rd, Register rj, Register rk) { Emit3R(0x0011'8000, rd, rj, rk); }
+  void Sltu(Register rd, Register rj, Register rk) { Emit3R(0x0012'8000, rd, rj, rk); }
   void And(Register rd, Register rj, Register rk) { Emit3R(0x0014'8000, rd, rj, rk); }
   void Or(Register rd, Register rj, Register rk) { Emit3R(0x0015'0000, rd, rj, rk); }
+  void Maskeqz(Register rd, Register rj, Register rk) { Emit3R(0x0013'0000, rd, rj, rk); }
+  void Masknez(Register rd, Register rj, Register rk) { Emit3R(0x0013'8000, rd, rj, rk); }
   void Xor(Register rd, Register rj, Register rk) { Emit3R(0x0015'8000, rd, rj, rk); }
+  void Andn(Register rd, Register rj, Register rk) { Emit3R(0x0016'8000, rd, rj, rk); }
   void MulD(Register rd, Register rj, Register rk) { Emit3R(0x001d'8000, rd, rj, rk); }
+  // CRC operands are message rj, accumulator rk (unlike ARM source order).
+  void CrcWBW(Register rd, Register rj, Register rk) { Emit3R(0x00240000, rd, rj, rk); }
+  void CrcWHW(Register rd, Register rj, Register rk) { Emit3R(0x00248000, rd, rj, rk); }
+  void CrcWWW(Register rd, Register rj, Register rk) { Emit3R(0x00250000, rd, rj, rk); }
+  void CrcWDW(Register rd, Register rj, Register rk) { Emit3R(0x00258000, rd, rj, rk); }
+  void CrccWBW(Register rd, Register rj, Register rk) { Emit3R(0x00260000, rd, rj, rk); }
+  void CrccWHW(Register rd, Register rj, Register rk) { Emit3R(0x00268000, rd, rj, rk); }
+  void CrccWWW(Register rd, Register rj, Register rk) { Emit3R(0x00270000, rd, rj, rk); }
+  void CrccWDW(Register rd, Register rj, Register rk) { Emit3R(0x00278000, rd, rj, rk); }
   void MulhD(Register rd, Register rj, Register rk) { Emit3R(0x001e'0000, rd, rj, rk); }
   void MulhDU(Register rd, Register rj, Register rk) { Emit3R(0x001e'8000, rd, rj, rk); }
   void ClzW(Register rd, Register rj) { Emit2R(0x0000'1400, rd, rj); }
   void ClzD(Register rd, Register rj) { Emit2R(0x0000'2400, rd, rj); }
   void Revb2W(Register rd, Register rj) { Emit2R(0x0000'3800, rd, rj); }
   void RevbD(Register rd, Register rj) { Emit2R(0x0000'3c00, rd, rj); }
+  void Revb4H(Register rd, Register rj) { Emit2R(0x0000'3400, rd, rj); }
+  void Revb2H(Register rd, Register rj) { Emit2R(0x0000'3000, rd, rj); }
+  void BitrevW(Register rd, Register rj) { Emit2R(0x0000'5000, rd, rj); }
+  void BitrevD(Register rd, Register rj) { Emit2R(0x0000'5400, rd, rj); }
+  void Bitrev8B(Register rd, Register rj) { Emit2R(0x0000'4c00, rd, rj); }
+  void RotriW(Register rd, Register rj, uint32_t shift) {
+    CHECK_LT(shift, 32u);
+    Emit32(0x004c'8000 | (shift << 10) | EncodeRj(rj) | EncodeRd(rd));
+  }
 
+  // ALSL.D adds (rj << shift) to rk; the encoded shift is one less than the
+  // assembly operand, whose legal range is 1..4.
+  void AlslD(Register rd, Register rj, Register rk, uint32_t shift) {
+    CHECK_GE(shift, 1u);
+    CHECK_LE(shift, 4u);
+    Emit3R(0x002c'0000 | ((shift - 1) << 15), rd, rj, rk);
+  }
+  void Sltui(Register rd, Register rj, int32_t imm12) {
+    Emit2RI12(0x0240'0000, rd, rj, EncodeSigned(imm12, 12));
+  }
   void AddiW(Register rd, Register rj, int32_t imm12) {
     Emit2RI12(0x0280'0000, rd, rj, EncodeSigned(imm12, 12));
   }
@@ -164,6 +207,11 @@ class Assembler : public AssemblerBase {
     CHECK_LT(msb, 64u);
     CHECK_LE(lsb, msb);
     Emit32(0x00c0'0000 | (msb << 16) | (lsb << 10) | EncodeRj(rj) | EncodeRd(rd));
+  }
+  void BstrinsD(Register rd, Register rj, uint32_t msb, uint32_t lsb) {
+    CHECK_LT(msb, 64u);
+    CHECK_LE(lsb, msb);
+    Emit32(0x0080'0000 | (msb << 16) | (lsb << 10) | EncodeRj(rj) | EncodeRd(rd));
   }
   void AddiD(Register rd, Register rj, int32_t imm12) {
     Emit2RI12(0x02c0'0000, rd, rj, EncodeSigned(imm12, 12));
@@ -184,6 +232,7 @@ class Assembler : public AssemblerBase {
     Emit2RI12(0x0300'0000, rd, rj, EncodeSigned(imm12, 12));
   }
   void Lu12iW(Register rd, int32_t imm20) { Emit1RI20(0x1400'0000, rd, imm20); }
+  void Pcalau12i(Register rd, int32_t imm20) { Emit1RI20(0x1a00'0000, rd, imm20); }
   void Lu32iD(Register rd, int32_t imm20) { Emit1RI20(0x1600'0000, rd, imm20); }
 
   // Materialize an arbitrary 64-bit constant without a literal pool.  Keeping
@@ -254,6 +303,10 @@ class Assembler : public AssemblerBase {
     CHECK_LT(hint, 1u << 15);
     Emit32(0x3872'0000 | hint);
   }
+  void Ibar(uint32_t hint) {
+    CHECK_LT(hint, 1u << 15);
+    Emit32(0x3872'8000 | hint);
+  }
   void LlW(Register rd, Register rj) { Emit32(0x2000'0000 | EncodeRj(rj) | EncodeRd(rd)); }
   void ScW(Register rd, Register rj) { Emit32(0x2100'0000 | EncodeRj(rj) | EncodeRd(rd)); }
   void LlD(Register rd, Register rj) { Emit32(0x2200'0000 | EncodeRj(rj) | EncodeRd(rd)); }
@@ -291,6 +344,20 @@ class Assembler : public AssemblerBase {
   }
   void Vst(SimdRegister vd, Register rj, int32_t imm12) {
     Emit32(0x2c40'0000 | (EncodeSigned(imm12, 12) << 10) | EncodeRj(rj) | EncodeVd(vd));
+  }
+  void VfclassS(SimdRegister vd, SimdRegister vj) {
+    Emit32(0x729cd400 | EncodeVj(vj) | EncodeVd(vd));
+  }
+  void VfclassD(SimdRegister vd, SimdRegister vj) {
+    Emit32(0x729cd800 | EncodeVj(vj) | EncodeVd(vd));
+  }
+  void VsetnezV(unsigned cc, SimdRegister vj) {
+    CHECK_LT(cc, 8u);
+    Emit32(0x729c9c00 | EncodeVj(vj) | cc);
+  }
+  void Movcf2gr(Register rd, unsigned cc) {
+    CHECK_LT(cc, 8u);
+    Emit32(0x0114dc00 | (cc << 5) | EncodeRd(rd));
   }
   void VfmulS(SimdRegister vd, SimdRegister vj, SimdRegister vk) {
     Emit32(0x7138'8000 | EncodeVk(vk) | EncodeVj(vj) | EncodeVd(vd));
@@ -357,6 +424,18 @@ class Assembler : public AssemblerBase {
     CHECK_LT(shift, 32u);
     Emit32(0x7330'8000 | (shift << 10) | EncodeVj(vj) | EncodeVd(vd));
   }
+  void VsrliB(SimdRegister vd, SimdRegister vj, uint32_t shift) {
+    CHECK_LT(shift, 8u);
+    Emit32(0x7330'2000 | (shift << 10) | EncodeVj(vj) | EncodeVd(vd));
+  }
+  void VsrliH(SimdRegister vd, SimdRegister vj, uint32_t shift) {
+    CHECK_LT(shift, 16u);
+    Emit32(0x7330'4000 | (shift << 10) | EncodeVj(vj) | EncodeVd(vd));
+  }
+  void VsrliD(SimdRegister vd, SimdRegister vj, uint32_t shift) {
+    CHECK_LT(shift, 64u);
+    Emit32(0x7331'0000 | (shift << 10) | EncodeVj(vj) | EncodeVd(vd));
+  }
   void VfminS(SimdRegister vd, SimdRegister vj, SimdRegister vk) {
     Emit32(0x713e'8000 | EncodeVk(vk) | EncodeVj(vj) | EncodeVd(vd));
   }
@@ -365,6 +444,24 @@ class Assembler : public AssemblerBase {
   }
   void VseqB(SimdRegister vd, SimdRegister vj, SimdRegister vk) {
     Emit32(0x7000'0000 | EncodeVk(vk) | EncodeVj(vj) | EncodeVd(vd));
+  }
+  void VseqH(SimdRegister vd, SimdRegister vj, SimdRegister vk) {
+    Emit32(0x7000'8000 | EncodeVk(vk) | EncodeVj(vj) | EncodeVd(vd));
+  }
+  void VseqD(SimdRegister vd, SimdRegister vj, SimdRegister vk) {
+    Emit32(0x7001'8000 | EncodeVk(vk) | EncodeVj(vj) | EncodeVd(vd));
+  }
+  void VmaxBu(SimdRegister vd, SimdRegister vj, SimdRegister vk) {
+    Emit32(0x7074'0000 | EncodeVk(vk) | EncodeVj(vj) | EncodeVd(vd));
+  }
+  void VmaxHu(SimdRegister vd, SimdRegister vj, SimdRegister vk) {
+    Emit32(0x7074'8000 | EncodeVk(vk) | EncodeVj(vj) | EncodeVd(vd));
+  }
+  void VmaxWu(SimdRegister vd, SimdRegister vj, SimdRegister vk) {
+    Emit32(0x7075'0000 | EncodeVk(vk) | EncodeVj(vj) | EncodeVd(vd));
+  }
+  void Vreplgr2vrH(SimdRegister vd, Register rj) {
+    Emit32(0x729f'0400 | EncodeRj(rj) | EncodeVd(vd));
   }
   void FmulS(SimdRegister fd, SimdRegister fj, SimdRegister fk) {
     Emit32(0x0104'8000 | EncodeVk(fk) | EncodeVj(fj) | EncodeVd(fd));
@@ -426,6 +523,17 @@ class Assembler : public AssemblerBase {
   void FnmsubD(SimdRegister fd, SimdRegister fj, SimdRegister fk, SimdRegister fa) {
     Emit32(0x08e0'0000 | EncodeVa(fa) | EncodeVk(fk) | EncodeVj(fj) | EncodeVd(fd));
   }
+  void FcvtSD(SimdRegister fd, SimdRegister fj) {
+    Emit32(0x01191800 | EncodeVj(fj) | EncodeVd(fd));
+  }
+  void FsqrtS(SimdRegister fd, SimdRegister fj) {
+    Emit32(0x01144400 | EncodeVj(fj) | EncodeVd(fd));
+  }
+  void FsqrtD(SimdRegister fd, SimdRegister fj) {
+    Emit32(0x01144800 | EncodeVj(fj) | EncodeVd(fd));
+  }
+  void Movfcsr2gr(Register rd) { Emit32(0x0114c800 | EncodeRd(rd)); }
+  void Movgr2fcsr(Register rj) { Emit32(0x0114c000 | EncodeRj(rj)); }
   void FcvtDS(SimdRegister fd, SimdRegister fj) {
     Emit32(0x0119'2400 | EncodeVj(fj) | EncodeVd(fd));
   }
@@ -468,6 +576,15 @@ class Assembler : public AssemblerBase {
   void FcmpCltS(SimdRegister fj, SimdRegister fk) {
     Emit32(0x0c11'0000 | EncodeVk(fk) | EncodeVj(fj));
   }
+  void FcmpCunD(SimdRegister fj, SimdRegister fk) {
+    Emit32(0x0c24'0000 | EncodeVk(fk) | EncodeVj(fj));
+  }
+  void FcmpCeqD(SimdRegister fj, SimdRegister fk) {
+    Emit32(0x0c22'0000 | EncodeVk(fk) | EncodeVj(fj));
+  }
+  void FcmpCltD(SimdRegister fj, SimdRegister fk) {
+    Emit32(0x0c21'0000 | EncodeVk(fk) | EncodeVj(fj));
+  }
   void Movcf2gr(Register rd) { Emit32(0x0114'dc00 | EncodeRd(rd)); }
   void VfmaddS(SimdRegister vd, SimdRegister vj, SimdRegister vk, SimdRegister va) {
     Emit32(0x0910'0000 | EncodeVa(va) | EncodeVk(vk) | EncodeVj(vj) | EncodeVd(vd));
@@ -490,11 +607,78 @@ class Assembler : public AssemblerBase {
   void VaddW(SimdRegister vd, SimdRegister vj, SimdRegister vk) {
     Emit32(0x700b'0000 | EncodeVk(vk) | EncodeVj(vj) | EncodeVd(vd));
   }
+  void VaddB(SimdRegister vd, SimdRegister vj, SimdRegister vk) {
+    Emit32(0x700a'0000 | EncodeVk(vk) | EncodeVj(vj) | EncodeVd(vd));
+  }
+  void VaddH(SimdRegister vd, SimdRegister vj, SimdRegister vk) {
+    Emit32(0x700a'8000 | EncodeVk(vk) | EncodeVj(vj) | EncodeVd(vd));
+  }
+  void VhaddwHB(SimdRegister vd, SimdRegister vj, SimdRegister vk) {
+    Emit32(0x70540000 | EncodeVk(vk) | EncodeVj(vj) | EncodeVd(vd));
+  }
+  void VhaddwWH(SimdRegister vd, SimdRegister vj, SimdRegister vk) {
+    Emit32(0x70548000 | EncodeVk(vk) | EncodeVj(vj) | EncodeVd(vd));
+  }
+  void VhaddwDW(SimdRegister vd, SimdRegister vj, SimdRegister vk) {
+    Emit32(0x70550000 | EncodeVk(vk) | EncodeVj(vj) | EncodeVd(vd));
+  }
+  void VabsdB(SimdRegister vd, SimdRegister vj, SimdRegister vk) {
+    Emit32(0x70600000 | EncodeVk(vk) | EncodeVj(vj) | EncodeVd(vd));
+  }
+  void VabsdH(SimdRegister vd, SimdRegister vj, SimdRegister vk) {
+    Emit32(0x70608000 | EncodeVk(vk) | EncodeVj(vj) | EncodeVd(vd));
+  }
+  void VabsdW(SimdRegister vd, SimdRegister vj, SimdRegister vk) {
+    Emit32(0x70610000 | EncodeVk(vk) | EncodeVj(vj) | EncodeVd(vd));
+  }
+  void VsllB(SimdRegister vd, SimdRegister vj, SimdRegister vk) {
+    Emit32(0x70e80000 | EncodeVk(vk) | EncodeVj(vj) | EncodeVd(vd));
+  }
+  void VsllH(SimdRegister vd, SimdRegister vj, SimdRegister vk) {
+    Emit32(0x70e88000 | EncodeVk(vk) | EncodeVj(vj) | EncodeVd(vd));
+  }
+  void VsllW(SimdRegister vd, SimdRegister vj, SimdRegister vk) {
+    Emit32(0x70e90000 | EncodeVk(vk) | EncodeVj(vj) | EncodeVd(vd));
+  }
+  void VsllD(SimdRegister vd, SimdRegister vj, SimdRegister vk) {
+    Emit32(0x70e98000 | EncodeVk(vk) | EncodeVj(vj) | EncodeVd(vd));
+  }
+  void VsrarB(SimdRegister vd, SimdRegister vj, SimdRegister vk) {
+    Emit32(0x70f20000 | EncodeVk(vk) | EncodeVj(vj) | EncodeVd(vd));
+  }
+  void VsrarH(SimdRegister vd, SimdRegister vj, SimdRegister vk) {
+    Emit32(0x70f28000 | EncodeVk(vk) | EncodeVj(vj) | EncodeVd(vd));
+  }
+  void VsrarW(SimdRegister vd, SimdRegister vj, SimdRegister vk) {
+    Emit32(0x70f30000 | EncodeVk(vk) | EncodeVj(vj) | EncodeVd(vd));
+  }
+  void VsrarD(SimdRegister vd, SimdRegister vj, SimdRegister vk) {
+    Emit32(0x70f38000 | EncodeVk(vk) | EncodeVj(vj) | EncodeVd(vd));
+  }
+
+  void VhaddwHuBu(SimdRegister vd, SimdRegister vj, SimdRegister vk) {
+    Emit32(0x7058'0000 | EncodeVk(vk) | EncodeVj(vj) | EncodeVd(vd));
+  }
+  void VhaddwWuHu(SimdRegister vd, SimdRegister vj, SimdRegister vk) {
+    Emit32(0x7058'8000 | EncodeVk(vk) | EncodeVj(vj) | EncodeVd(vd));
+  }
+  void VhaddwDuWu(SimdRegister vd, SimdRegister vj, SimdRegister vk) {
+    Emit32(0x7059'0000 | EncodeVk(vk) | EncodeVj(vj) | EncodeVd(vd));
+  }
   void VaddD(SimdRegister vd, SimdRegister vj, SimdRegister vk) {
     Emit32(0x700b'8000 | EncodeVk(vk) | EncodeVj(vj) | EncodeVd(vd));
   }
   void VsubW(SimdRegister vd, SimdRegister vj, SimdRegister vk) {
     Emit32(0x700d'0000 | EncodeVk(vk) | EncodeVj(vj) | EncodeVd(vd));
+  }
+  void VsleHu(SimdRegister vd, SimdRegister vj, SimdRegister vk) {
+    Emit32(0x7004'8000 | EncodeVk(vk) | EncodeVj(vj) | EncodeVd(vd));
+  }
+  void VsleWu(SimdRegister vd, SimdRegister vj, SimdRegister vk) {
+    Emit32(0x7005'0000 | EncodeVk(vk) | EncodeVj(vj) | EncodeVd(vd));
+  }
+  void VsleDu(SimdRegister vd, SimdRegister vj, SimdRegister vk) {
+    Emit32(0x7005'8000 | EncodeVk(vk) | EncodeVj(vj) | EncodeVd(vd));
   }
   void VmaxW(SimdRegister vd, SimdRegister vj, SimdRegister vk) {
     Emit32(0x7071'0000 | EncodeVk(vk) | EncodeVj(vj) | EncodeVd(vd));
@@ -535,6 +719,21 @@ class Assembler : public AssemblerBase {
     CHECK_LT(shift, 32u);
     Emit32(0x7368'8000 | (shift << 10) | EncodeVj(vj) | EncodeVd(vd));
   }
+  void VpickevB(SimdRegister vd, SimdRegister vj, SimdRegister vk) {
+    Emit32(0x711e0000 | EncodeVk(vk) | EncodeVj(vj) | EncodeVd(vd));
+  }
+  void VpickevH(SimdRegister vd, SimdRegister vj, SimdRegister vk) {
+    Emit32(0x711e8000 | EncodeVk(vk) | EncodeVj(vj) | EncodeVd(vd));
+  }
+  void VpickodB(SimdRegister vd, SimdRegister vj, SimdRegister vk) {
+    Emit32(0x71200000 | EncodeVk(vk) | EncodeVj(vj) | EncodeVd(vd));
+  }
+  void VpickodH(SimdRegister vd, SimdRegister vj, SimdRegister vk) {
+    Emit32(0x71208000 | EncodeVk(vk) | EncodeVj(vj) | EncodeVd(vd));
+  }
+  void VpickodD(SimdRegister vd, SimdRegister vj, SimdRegister vk) {
+    Emit32(0x71218000 | EncodeVk(vk) | EncodeVj(vj) | EncodeVd(vd));
+  }
   void VpickevD(SimdRegister vd, SimdRegister vj, SimdRegister vk) {
     Emit32(0x711f'8000 | EncodeVk(vk) | EncodeVj(vj) | EncodeVd(vd));
   }
@@ -543,6 +742,44 @@ class Assembler : public AssemblerBase {
   }
   void VpickodW(SimdRegister vd, SimdRegister vj, SimdRegister vk) {
     Emit32(0x7121'0000 | EncodeVk(vk) | EncodeVj(vj) | EncodeVd(vd));
+  }
+  void VilvlB(SimdRegister vd, SimdRegister vj, SimdRegister vk) {
+    Emit32(0x711a0000 | EncodeVk(vk) | EncodeVj(vj) | EncodeVd(vd));
+  }
+  void VilvlH(SimdRegister vd, SimdRegister vj, SimdRegister vk) {
+    Emit32(0x711a8000 | EncodeVk(vk) | EncodeVj(vj) | EncodeVd(vd));
+  }
+  void VilvhB(SimdRegister vd, SimdRegister vj, SimdRegister vk) {
+    Emit32(0x711c0000 | EncodeVk(vk) | EncodeVj(vj) | EncodeVd(vd));
+  }
+  void VilvhH(SimdRegister vd, SimdRegister vj, SimdRegister vk) {
+    Emit32(0x711c8000 | EncodeVk(vk) | EncodeVj(vj) | EncodeVd(vd));
+  }
+  void VsllwilHuBu(SimdRegister vd, SimdRegister vj, uint32_t shift) {
+    CHECK_LT(shift, 8u);
+    Emit32(0x730c2000 | (shift << 10) | EncodeVj(vj) | EncodeVd(vd));
+  }
+  void VsllwilDuWu(SimdRegister vd, SimdRegister vj, uint32_t shift) {
+    CHECK_LT(shift, 32u);
+    Emit32(0x730c8000 | (shift << 10) | EncodeVj(vj) | EncodeVd(vd));
+  }
+  void AmorDbW(Register rd, Register value, Register address) {
+    Emit3R(0x386c0000, rd, address, value);
+  }
+  void AmorDbD(Register rd, Register value, Register address) {
+    Emit3R(0x386c8000, rd, address, value);
+  }
+  void AmandDbW(Register rd, Register value, Register address) {
+    Emit3R(0x386b0000, rd, address, value);
+  }
+  void AmandDbD(Register rd, Register value, Register address) {
+    Emit3R(0x386b8000, rd, address, value);
+  }
+  void AmxorDbW(Register rd, Register value, Register address) {
+    Emit3R(0x386d0000, rd, address, value);
+  }
+  void AmxorDbD(Register rd, Register value, Register address) {
+    Emit3R(0x386d8000, rd, address, value);
   }
   void VilvlW(SimdRegister vd, SimdRegister vj, SimdRegister vk) {
     Emit32(0x711b'0000 | EncodeVk(vk) | EncodeVj(vj) | EncodeVd(vd));
@@ -565,12 +802,435 @@ class Assembler : public AssemblerBase {
   void Vreplgr2vrD(SimdRegister vd, Register rj) {
     Emit32(0x729f'0c00 | EncodeRj(rj) | EncodeVd(vd));
   }
+  void VreplveiB(SimdRegister vd, SimdRegister vj, uint32_t index) {
+    CHECK_LT(index, 16u);
+    Emit32(0x72f7'8000 | (index << 10) | EncodeVj(vj) | EncodeVd(vd));
+  }
+  void VreplveiH(SimdRegister vd, SimdRegister vj, uint32_t index) {
+    CHECK_LT(index, 8u);
+    Emit32(0x72f7'c000 | (index << 10) | EncodeVj(vj) | EncodeVd(vd));
+  }
+  void VreplveiD(SimdRegister vd, SimdRegister vj, uint32_t index) {
+    CHECK_LT(index, 2u);
+    Emit32(0x72f7'f000 | (index << 10) | EncodeVj(vj) | EncodeVd(vd));
+  }
   void VreplveiW(SimdRegister vd, SimdRegister vj, uint32_t index) {
     CHECK_LT(index, 4u);
     Emit32(0x72f7'e000 | (index << 10) | EncodeVj(vj) | EncodeVd(vd));
   }
   void VpcntB(SimdRegister vd, SimdRegister vj) {
     Emit32(0x729c'2000 | EncodeVj(vj) | EncodeVd(vd));
+  }
+  void VsubB(SimdRegister vd, SimdRegister vj, SimdRegister vk) {
+    Emit32(0x700c0000 | EncodeVk(vk) | EncodeVj(vj) | EncodeVd(vd));
+  }
+  void VsubH(SimdRegister vd, SimdRegister vj, SimdRegister vk) {
+    Emit32(0x700c8000 | EncodeVk(vk) | EncodeVj(vj) | EncodeVd(vd));
+  }
+  void VsubD(SimdRegister vd, SimdRegister vj, SimdRegister vk) {
+    Emit32(0x700d8000 | EncodeVk(vk) | EncodeVj(vj) | EncodeVd(vd));
+  }
+  void VmulB(SimdRegister vd, SimdRegister vj, SimdRegister vk) {
+    Emit32(0x70840000 | EncodeVk(vk) | EncodeVj(vj) | EncodeVd(vd));
+  }
+  void VmuhH(SimdRegister vd, SimdRegister vj, SimdRegister vk) {
+    Emit32(0x7086'8000 | EncodeVk(vk) | EncodeVj(vj) | EncodeVd(vd));
+  }
+  void VmuhW(SimdRegister vd, SimdRegister vj, SimdRegister vk) {
+    Emit32(0x7087'0000 | EncodeVk(vk) | EncodeVj(vj) | EncodeVd(vd));
+  }
+  void VmulH(SimdRegister vd, SimdRegister vj, SimdRegister vk) {
+    Emit32(0x70848000 | EncodeVk(vk) | EncodeVj(vj) | EncodeVd(vd));
+  }
+  void VslliB(SimdRegister vd, SimdRegister vj, uint32_t shift) {
+    CHECK_LT(shift, 8u);
+    Emit32(0x732c2000 | (shift << 10) | EncodeVj(vj) | EncodeVd(vd));
+  }
+  void VslliH(SimdRegister vd, SimdRegister vj, uint32_t shift) {
+    CHECK_LT(shift, 16u);
+    Emit32(0x732c4000 | (shift << 10) | EncodeVj(vj) | EncodeVd(vd));
+  }
+  void VslliD(SimdRegister vd, SimdRegister vj, uint32_t shift) {
+    CHECK_LT(shift, 64u);
+    Emit32(0x732d0000 | (shift << 10) | EncodeVj(vj) | EncodeVd(vd));
+  }
+  void VsraiB(SimdRegister vd, SimdRegister vj, uint32_t shift) {
+    CHECK_LT(shift, 8u);
+    Emit32(0x73342000 | (shift << 10) | EncodeVj(vj) | EncodeVd(vd));
+  }
+  void VsraiH(SimdRegister vd, SimdRegister vj, uint32_t shift) {
+    CHECK_LT(shift, 16u);
+    Emit32(0x73344000 | (shift << 10) | EncodeVj(vj) | EncodeVd(vd));
+  }
+  void VsraiW(SimdRegister vd, SimdRegister vj, uint32_t shift) {
+    CHECK_LT(shift, 32u);
+    Emit32(0x73348000 | (shift << 10) | EncodeVj(vj) | EncodeVd(vd));
+  }
+  void VsraiD(SimdRegister vd, SimdRegister vj, uint32_t shift) {
+    CHECK_LT(shift, 64u);
+    Emit32(0x73350000 | (shift << 10) | EncodeVj(vj) | EncodeVd(vd));
+  }
+  void VsrlrniBH(SimdRegister vd, SimdRegister vj, uint32_t shift) {
+    CHECK_LT(shift, 16u);
+    Emit32(0x73444000 | (shift << 10) | EncodeVj(vj) | EncodeVd(vd));
+  }
+  void VsrlrniHW(SimdRegister vd, SimdRegister vj, uint32_t shift) {
+    CHECK_LT(shift, 32u);
+    Emit32(0x73448000 | (shift << 10) | EncodeVj(vj) | EncodeVd(vd));
+  }
+  void VsrlrniWD(SimdRegister vd, SimdRegister vj, uint32_t shift) {
+    CHECK_LT(shift, 64u);
+    Emit32(0x73450000 | (shift << 10) | EncodeVj(vj) | EncodeVd(vd));
+  }
+  void VsrlniBH(SimdRegister vd, SimdRegister vj, uint32_t shift) {
+    CHECK_LT(shift, 16u);
+    Emit32(0x73404000 | (shift << 10) | EncodeVj(vj) | EncodeVd(vd));
+  }
+  void VsrlniHW(SimdRegister vd, SimdRegister vj, uint32_t shift) {
+    CHECK_LT(shift, 32u);
+    Emit32(0x73408000 | (shift << 10) | EncodeVj(vj) | EncodeVd(vd));
+  }
+  void VsrlniWD(SimdRegister vd, SimdRegister vj, uint32_t shift) {
+    CHECK_LT(shift, 64u);
+    Emit32(0x73410000 | (shift << 10) | EncodeVj(vj) | EncodeVd(vd));
+  }
+  void VsaddB(SimdRegister vd, SimdRegister vj, SimdRegister vk) {
+    Emit32(0x70460000 | EncodeVk(vk) | EncodeVj(vj) | EncodeVd(vd));
+  }
+  void VsaddH(SimdRegister vd, SimdRegister vj, SimdRegister vk) {
+    Emit32(0x70468000 | EncodeVk(vk) | EncodeVj(vj) | EncodeVd(vd));
+  }
+  void VsaddW(SimdRegister vd, SimdRegister vj, SimdRegister vk) {
+    Emit32(0x70470000 | EncodeVk(vk) | EncodeVj(vj) | EncodeVd(vd));
+  }
+  void VsaddD(SimdRegister vd, SimdRegister vj, SimdRegister vk) {
+    Emit32(0x70478000 | EncodeVk(vk) | EncodeVj(vj) | EncodeVd(vd));
+  }
+  void VsaddBu(SimdRegister vd, SimdRegister vj, SimdRegister vk) {
+    Emit32(0x704a0000 | EncodeVk(vk) | EncodeVj(vj) | EncodeVd(vd));
+  }
+  void VsaddHu(SimdRegister vd, SimdRegister vj, SimdRegister vk) {
+    Emit32(0x704a8000 | EncodeVk(vk) | EncodeVj(vj) | EncodeVd(vd));
+  }
+  void VsaddWu(SimdRegister vd, SimdRegister vj, SimdRegister vk) {
+    Emit32(0x704b0000 | EncodeVk(vk) | EncodeVj(vj) | EncodeVd(vd));
+  }
+  void VsaddDu(SimdRegister vd, SimdRegister vj, SimdRegister vk) {
+    Emit32(0x704b8000 | EncodeVk(vk) | EncodeVj(vj) | EncodeVd(vd));
+  }
+  void VssubB(SimdRegister vd, SimdRegister vj, SimdRegister vk) {
+    Emit32(0x70480000 | EncodeVk(vk) | EncodeVj(vj) | EncodeVd(vd));
+  }
+  void VssubH(SimdRegister vd, SimdRegister vj, SimdRegister vk) {
+    Emit32(0x70488000 | EncodeVk(vk) | EncodeVj(vj) | EncodeVd(vd));
+  }
+  void VssubW(SimdRegister vd, SimdRegister vj, SimdRegister vk) {
+    Emit32(0x70490000 | EncodeVk(vk) | EncodeVj(vj) | EncodeVd(vd));
+  }
+  void VssubD(SimdRegister vd, SimdRegister vj, SimdRegister vk) {
+    Emit32(0x70498000 | EncodeVk(vk) | EncodeVj(vj) | EncodeVd(vd));
+  }
+  void VssubBu(SimdRegister vd, SimdRegister vj, SimdRegister vk) {
+    Emit32(0x704c0000 | EncodeVk(vk) | EncodeVj(vj) | EncodeVd(vd));
+  }
+  void VssubHu(SimdRegister vd, SimdRegister vj, SimdRegister vk) {
+    Emit32(0x704c8000 | EncodeVk(vk) | EncodeVj(vj) | EncodeVd(vd));
+  }
+  void VssubWu(SimdRegister vd, SimdRegister vj, SimdRegister vk) {
+    Emit32(0x704d0000 | EncodeVk(vk) | EncodeVj(vj) | EncodeVd(vd));
+  }
+  void VssubDu(SimdRegister vd, SimdRegister vj, SimdRegister vk) {
+    Emit32(0x704d8000 | EncodeVk(vk) | EncodeVj(vj) | EncodeVd(vd));
+  }
+  void VabsdBu(SimdRegister vd, SimdRegister vj, SimdRegister vk) {
+    Emit32(0x70620000 | EncodeVk(vk) | EncodeVj(vj) | EncodeVd(vd));
+  }
+  void VabsdHu(SimdRegister vd, SimdRegister vj, SimdRegister vk) {
+    Emit32(0x70628000 | EncodeVk(vk) | EncodeVj(vj) | EncodeVd(vd));
+  }
+  void VabsdWu(SimdRegister vd, SimdRegister vj, SimdRegister vk) {
+    Emit32(0x70630000 | EncodeVk(vk) | EncodeVj(vj) | EncodeVd(vd));
+  }
+  void VavgrBu(SimdRegister vd, SimdRegister vj, SimdRegister vk) {
+    Emit32(0x706a0000 | EncodeVk(vk) | EncodeVj(vj) | EncodeVd(vd));
+  }
+  void VavgrHu(SimdRegister vd, SimdRegister vj, SimdRegister vk) {
+    Emit32(0x706a8000 | EncodeVk(vk) | EncodeVj(vj) | EncodeVd(vd));
+  }
+  void VavgrWu(SimdRegister vd, SimdRegister vj, SimdRegister vk) {
+    Emit32(0x706b0000 | EncodeVk(vk) | EncodeVj(vj) | EncodeVd(vd));
+  }
+  void VavgBu(SimdRegister vd, SimdRegister vj, SimdRegister vk) {
+    Emit32(0x70660000 | EncodeVk(vk) | EncodeVj(vj) | EncodeVd(vd));
+  }
+  void VavgHu(SimdRegister vd, SimdRegister vj, SimdRegister vk) {
+    Emit32(0x70668000 | EncodeVk(vk) | EncodeVj(vj) | EncodeVd(vd));
+  }
+  void VavgWu(SimdRegister vd, SimdRegister vj, SimdRegister vk) {
+    Emit32(0x70670000 | EncodeVk(vk) | EncodeVj(vj) | EncodeVd(vd));
+  }
+  void VsltBu(SimdRegister vd, SimdRegister vj, SimdRegister vk) {
+    Emit32(0x70080000 | EncodeVk(vk) | EncodeVj(vj) | EncodeVd(vd));
+  }
+  void VsltHu(SimdRegister vd, SimdRegister vj, SimdRegister vk) {
+    Emit32(0x70088000 | EncodeVk(vk) | EncodeVj(vj) | EncodeVd(vd));
+  }
+  void VsltWu(SimdRegister vd, SimdRegister vj, SimdRegister vk) {
+    Emit32(0x70090000 | EncodeVk(vk) | EncodeVj(vj) | EncodeVd(vd));
+  }
+  void VsltDu(SimdRegister vd, SimdRegister vj, SimdRegister vk) {
+    Emit32(0x70098000 | EncodeVk(vk) | EncodeVj(vj) | EncodeVd(vd));
+  }
+  void VsllwilDW(SimdRegister vd, SimdRegister vj, uint32_t shift) {
+    CHECK_LT(shift, 32u);
+    Emit32(0x73088000 | (shift << 10) | EncodeVj(vj) | EncodeVd(vd));
+  }
+  void VmulD(SimdRegister vd, SimdRegister vj, SimdRegister vk) {
+    Emit32(0x70858000 | EncodeVk(vk) | EncodeVj(vj) | EncodeVd(vd));
+  }
+  void VsrariB(SimdRegister vd, SimdRegister vj, uint32_t shift) {
+    CHECK_LT(shift, 8u);
+    Emit32(0x72a82000 | (shift << 10) | EncodeVj(vj) | EncodeVd(vd));
+  }
+  void VsrariH(SimdRegister vd, SimdRegister vj, uint32_t shift) {
+    CHECK_LT(shift, 16u);
+    Emit32(0x72a84000 | (shift << 10) | EncodeVj(vj) | EncodeVd(vd));
+  }
+  void VsrariW(SimdRegister vd, SimdRegister vj, uint32_t shift) {
+    CHECK_LT(shift, 32u);
+    Emit32(0x72a88000 | (shift << 10) | EncodeVj(vj) | EncodeVd(vd));
+  }
+  void VsrariD(SimdRegister vd, SimdRegister vj, uint32_t shift) {
+    CHECK_LT(shift, 64u);
+    Emit32(0x72a90000 | (shift << 10) | EncodeVj(vj) | EncodeVd(vd));
+  }
+  void VsrlriB(SimdRegister vd, SimdRegister vj, uint32_t shift) {
+    CHECK_LT(shift, 8u);
+    Emit32(0x72a42000 | (shift << 10) | EncodeVj(vj) | EncodeVd(vd));
+  }
+  void VsrlrB(SimdRegister vd, SimdRegister vj, SimdRegister vk) {
+    Emit32(0x70f0'0000 | EncodeVk(vk) | EncodeVj(vj) | EncodeVd(vd));
+  }
+  void VsrlrH(SimdRegister vd, SimdRegister vj, SimdRegister vk) {
+    Emit32(0x70f0'8000 | EncodeVk(vk) | EncodeVj(vj) | EncodeVd(vd));
+  }
+  void VsrlrW(SimdRegister vd, SimdRegister vj, SimdRegister vk) {
+    Emit32(0x70f1'0000 | EncodeVk(vk) | EncodeVj(vj) | EncodeVd(vd));
+  }
+  void VsrlrD(SimdRegister vd, SimdRegister vj, SimdRegister vk) {
+    Emit32(0x70f1'8000 | EncodeVk(vk) | EncodeVj(vj) | EncodeVd(vd));
+  }
+  void VsrlriH(SimdRegister vd, SimdRegister vj, uint32_t shift) {
+    CHECK_LT(shift, 16u);
+    Emit32(0x72a44000 | (shift << 10) | EncodeVj(vj) | EncodeVd(vd));
+  }
+  void VsrlriW(SimdRegister vd, SimdRegister vj, uint32_t shift) {
+    CHECK_LT(shift, 32u);
+    Emit32(0x72a48000 | (shift << 10) | EncodeVj(vj) | EncodeVd(vd));
+  }
+  void VsrlriD(SimdRegister vd, SimdRegister vj, uint32_t shift) {
+    CHECK_LT(shift, 64u);
+    Emit32(0x72a50000 | (shift << 10) | EncodeVj(vj) | EncodeVd(vd));
+  }
+
+  void VssraniBuH(SimdRegister vd, SimdRegister vj, uint32_t shift) {
+    CHECK_LT(shift, 16u);
+    Emit32(0x73644000 | (shift << 10) | EncodeVj(vj) | EncodeVd(vd));
+  }
+  void VssraniHuW(SimdRegister vd, SimdRegister vj, uint32_t shift) {
+    CHECK_LT(shift, 32u);
+    Emit32(0x73648000 | (shift << 10) | EncodeVj(vj) | EncodeVd(vd));
+  }
+  void VssraniWuD(SimdRegister vd, SimdRegister vj, uint32_t shift) {
+    CHECK_LT(shift, 64u);
+    Emit32(0x73650000 | (shift << 10) | EncodeVj(vj) | EncodeVd(vd));
+  }
+  void VssrarniBuH(SimdRegister vd, SimdRegister vj, uint32_t shift) {
+    CHECK_LT(shift, 16u);
+    Emit32(0x736c4000 | (shift << 10) | EncodeVj(vj) | EncodeVd(vd));
+  }
+  void VssrarniHuW(SimdRegister vd, SimdRegister vj, uint32_t shift) {
+    CHECK_LT(shift, 32u);
+    Emit32(0x736c8000 | (shift << 10) | EncodeVj(vj) | EncodeVd(vd));
+  }
+  void VssrarniWuD(SimdRegister vd, SimdRegister vj, uint32_t shift) {
+    CHECK_LT(shift, 64u);
+    Emit32(0x736d0000 | (shift << 10) | EncodeVj(vj) | EncodeVd(vd));
+  }
+  void VssrarniWD(SimdRegister vd, SimdRegister vj, uint32_t shift) {
+    CHECK_LT(shift, 64u);
+    Emit32(0x73690000 | (shift << 10) | EncodeVj(vj) | EncodeVd(vd));
+  }
+
+  void VsltB(SimdRegister vd, SimdRegister vj, SimdRegister vk) {
+    Emit32(0x70060000 | EncodeVk(vk) | EncodeVj(vj) | EncodeVd(vd));
+  }
+  void VsltH(SimdRegister vd, SimdRegister vj, SimdRegister vk) {
+    Emit32(0x70068000 | EncodeVk(vk) | EncodeVj(vj) | EncodeVd(vd));
+  }
+  void VsltD(SimdRegister vd, SimdRegister vj, SimdRegister vk) {
+    Emit32(0x70078000 | EncodeVk(vk) | EncodeVj(vj) | EncodeVd(vd));
+  }
+  void VsleB(SimdRegister vd, SimdRegister vj, SimdRegister vk) {
+    Emit32(0x70020000 | EncodeVk(vk) | EncodeVj(vj) | EncodeVd(vd));
+  }
+  void VsleH(SimdRegister vd, SimdRegister vj, SimdRegister vk) {
+    Emit32(0x70028000 | EncodeVk(vk) | EncodeVj(vj) | EncodeVd(vd));
+  }
+  void VsleW(SimdRegister vd, SimdRegister vj, SimdRegister vk) {
+    Emit32(0x70030000 | EncodeVk(vk) | EncodeVj(vj) | EncodeVd(vd));
+  }
+  void VsleD(SimdRegister vd, SimdRegister vj, SimdRegister vk) {
+    Emit32(0x70038000 | EncodeVk(vk) | EncodeVj(vj) | EncodeVd(vd));
+  }
+  void VminB(SimdRegister vd, SimdRegister vj, SimdRegister vk) {
+    Emit32(0x70720000 | EncodeVk(vk) | EncodeVj(vj) | EncodeVd(vd));
+  }
+  void VminH(SimdRegister vd, SimdRegister vj, SimdRegister vk) {
+    Emit32(0x70728000 | EncodeVk(vk) | EncodeVj(vj) | EncodeVd(vd));
+  }
+  void VminD(SimdRegister vd, SimdRegister vj, SimdRegister vk) {
+    Emit32(0x70738000 | EncodeVk(vk) | EncodeVj(vj) | EncodeVd(vd));
+  }
+  void VminBu(SimdRegister vd, SimdRegister vj, SimdRegister vk) {
+    Emit32(0x70760000 | EncodeVk(vk) | EncodeVj(vj) | EncodeVd(vd));
+  }
+  void VminHu(SimdRegister vd, SimdRegister vj, SimdRegister vk) {
+    Emit32(0x70768000 | EncodeVk(vk) | EncodeVj(vj) | EncodeVd(vd));
+  }
+  void VminWu(SimdRegister vd, SimdRegister vj, SimdRegister vk) {
+    Emit32(0x70770000 | EncodeVk(vk) | EncodeVj(vj) | EncodeVd(vd));
+  }
+  void VminDu(SimdRegister vd, SimdRegister vj, SimdRegister vk) {
+    Emit32(0x70778000 | EncodeVk(vk) | EncodeVj(vj) | EncodeVd(vd));
+  }
+  void VmaxB(SimdRegister vd, SimdRegister vj, SimdRegister vk) {
+    Emit32(0x70700000 | EncodeVk(vk) | EncodeVj(vj) | EncodeVd(vd));
+  }
+  void VmaxH(SimdRegister vd, SimdRegister vj, SimdRegister vk) {
+    Emit32(0x70708000 | EncodeVk(vk) | EncodeVj(vj) | EncodeVd(vd));
+  }
+  void VmaxD(SimdRegister vd, SimdRegister vj, SimdRegister vk) {
+    Emit32(0x70718000 | EncodeVk(vk) | EncodeVj(vj) | EncodeVd(vd));
+  }
+  void VmaxDu(SimdRegister vd, SimdRegister vj, SimdRegister vk) {
+    Emit32(0x70758000 | EncodeVk(vk) | EncodeVj(vj) | EncodeVd(vd));
+  }
+  void VssraniBH(SimdRegister vd, SimdRegister vj, uint32_t shift) {
+    CHECK_LT(shift, 8u);
+    Emit32(0x73604000 | (shift << 10) | EncodeVj(vj) | EncodeVd(vd));
+  }
+  void VssraniHW(SimdRegister vd, SimdRegister vj, uint32_t shift) {
+    CHECK_LT(shift, 16u);
+    Emit32(0x73608000 | (shift << 10) | EncodeVj(vj) | EncodeVd(vd));
+  }
+  void VssraniWD(SimdRegister vd, SimdRegister vj, uint32_t shift) {
+    CHECK_LT(shift, 32u);
+    Emit32(0x73610000 | (shift << 10) | EncodeVj(vj) | EncodeVd(vd));
+  }
+  void Vinsgr2vrB(SimdRegister vd, Register rj, uint32_t lane) {
+    CHECK_LT(lane, 16u);
+    Emit32(0x72eb8000 | (lane << 10) | EncodeRj(rj) | EncodeVd(vd));
+  }
+  void Vinsgr2vrH(SimdRegister vd, Register rj, uint32_t lane) {
+    CHECK_LT(lane, 8u);
+    Emit32(0x72ebc000 | (lane << 10) | EncodeRj(rj) | EncodeVd(vd));
+  }
+  void Vinsgr2vrD(SimdRegister vd, Register rj, uint32_t lane) {
+    CHECK_LT(lane, 2u);
+    Emit32(0x72ebf000 | (lane << 10) | EncodeRj(rj) | EncodeVd(vd));
+  }
+
+  void VsrlB(SimdRegister vd, SimdRegister vj, SimdRegister vk) {
+    Emit32(0x70ea0000 | EncodeVd(vd) | EncodeVj(vj) | EncodeVk(vk));
+  }
+  void VsrlH(SimdRegister vd, SimdRegister vj, SimdRegister vk) {
+    Emit32(0x70ea8000 | EncodeVd(vd) | EncodeVj(vj) | EncodeVk(vk));
+  }
+  void VsrlW(SimdRegister vd, SimdRegister vj, SimdRegister vk) {
+    Emit32(0x70eb0000 | EncodeVd(vd) | EncodeVj(vj) | EncodeVk(vk));
+  }
+  void VsrlD(SimdRegister vd, SimdRegister vj, SimdRegister vk) {
+    Emit32(0x70eb8000 | EncodeVd(vd) | EncodeVj(vj) | EncodeVk(vk));
+  }
+  void VsraB(SimdRegister vd, SimdRegister vj, SimdRegister vk) {
+    Emit32(0x70ec0000 | EncodeVd(vd) | EncodeVj(vj) | EncodeVk(vk));
+  }
+  void VsraH(SimdRegister vd, SimdRegister vj, SimdRegister vk) {
+    Emit32(0x70ec8000 | EncodeVd(vd) | EncodeVj(vj) | EncodeVk(vk));
+  }
+  void VsraW(SimdRegister vd, SimdRegister vj, SimdRegister vk) {
+    Emit32(0x70ed0000 | EncodeVd(vd) | EncodeVj(vj) | EncodeVk(vk));
+  }
+  void VsraD(SimdRegister vd, SimdRegister vj, SimdRegister vk) {
+    Emit32(0x70ed8000 | EncodeVd(vd) | EncodeVj(vj) | EncodeVk(vk));
+  }
+  void VfsqrtS(SimdRegister vd, SimdRegister vj) {
+    Emit32(0x729ce400 | EncodeVd(vd) | EncodeVj(vj));
+  }
+  void VfsqrtD(SimdRegister vd, SimdRegister vj) {
+    Emit32(0x729ce800 | EncodeVd(vd) | EncodeVj(vj));
+  }
+  void VfrintS(SimdRegister vd, SimdRegister vj) {
+    Emit32(0x729d3400 | EncodeVd(vd) | EncodeVj(vj));
+  }
+  void VfrintD(SimdRegister vd, SimdRegister vj) {
+    Emit32(0x729d3800 | EncodeVd(vd) | EncodeVj(vj));
+  }
+  void VfrintrzS(SimdRegister vd, SimdRegister vj) {
+    Emit32(0x729d6400 | EncodeVd(vd) | EncodeVj(vj));
+  }
+  void VfrintrzD(SimdRegister vd, SimdRegister vj) {
+    Emit32(0x729d6800 | EncodeVd(vd) | EncodeVj(vj));
+  }
+  void VffintDL(SimdRegister vd, SimdRegister vj) {
+    Emit32(0x729e0800 | EncodeVd(vd) | EncodeVj(vj));
+  }
+  void VffintDLu(SimdRegister vd, SimdRegister vj) {
+    Emit32(0x729e0c00 | EncodeVd(vd) | EncodeVj(vj));
+  }
+  void VftintWS(SimdRegister vd, SimdRegister vj) {
+    Emit32(0x729e3000 | EncodeVd(vd) | EncodeVj(vj));
+  }
+  void VftintLD(SimdRegister vd, SimdRegister vj) {
+    Emit32(0x729e3400 | EncodeVd(vd) | EncodeVj(vj));
+  }
+  void VftintWuS(SimdRegister vd, SimdRegister vj) {
+    Emit32(0x729e5800 | EncodeVd(vd) | EncodeVj(vj));
+  }
+  void VftintLuD(SimdRegister vd, SimdRegister vj) {
+    Emit32(0x729e5c00 | EncodeVd(vd) | EncodeVj(vj));
+  }
+  void VfmaddD(SimdRegister vd, SimdRegister vj, SimdRegister vk, SimdRegister va) {
+    Emit32(0x09200000 | EncodeVd(vd) | EncodeVj(vj) | EncodeVk(vk) | EncodeVa(va));
+  }
+
+  void VshufB(SimdRegister vd, SimdRegister vj, SimdRegister vk, SimdRegister va) {
+    Emit32(0x0d50'0000 | (va.num_ << 15) | EncodeVk(vk) | EncodeVj(vj) | EncodeVd(vd));
+  }
+  void VandiB(SimdRegister vd, SimdRegister vj, uint32_t immediate) {
+    CHECK_LT(immediate, 256u);
+    Emit32(0x73d0'0000 | (immediate << 10) | EncodeVj(vj) | EncodeVd(vd));
+  }
+  void VseqiB(SimdRegister vd, SimdRegister vj, int32_t immediate) {
+    Emit32(0x7280'0000 | (EncodeSigned(immediate, 5) << 10) | EncodeVj(vj) | EncodeVd(vd));
+  }
+  void VclzB(SimdRegister vd, SimdRegister vj) {
+    Emit32(0x729c'1000 | EncodeVj(vj) | EncodeVd(vd));
+  }
+  void VclzH(SimdRegister vd, SimdRegister vj) {
+    Emit32(0x729c'1400 | EncodeVj(vj) | EncodeVd(vd));
+  }
+  void VclzW(SimdRegister vd, SimdRegister vj) {
+    Emit32(0x729c'1800 | EncodeVj(vj) | EncodeVd(vd));
+  }
+  void Vpickve2grW(Register rd, SimdRegister vj, uint32_t index) {
+    CHECK_LT(index, 4u);
+    Emit32(0x72ef'e000 | (index << 10) | EncodeVj(vj) | EncodeRd(rd));
+  }
+  void Vinsgr2vrW(SimdRegister vd, Register rj, uint32_t index) {
+    CHECK_LT(index, 4u);
+    Emit32(0x72eb'e000 | (index << 10) | EncodeRj(rj) | EncodeVd(vd));
   }
   void Vshuf4iB(SimdRegister vd, SimdRegister vj, uint32_t immediate) {
     CHECK_LT(immediate, 256u);
@@ -599,6 +1259,27 @@ class Assembler : public AssemblerBase {
   void DivD(Register rd, Register rj, Register rk) { Emit3R(0x0022'0000, rd, rj, rk); }
   void DivDU(Register rd, Register rj, Register rk) { Emit3R(0x0023'0000, rd, rj, rk); }
 
+  // LBT operations below produce flags only, leaving both GPR operands intact.
+  // Subtraction produces borrow, not AArch64's no-borrow C.
+  void ArmAddW(Register rj, Register rk, uint32_t condition) {
+    CHECK_LT(condition, 16u);
+    Emit32(0x0037'0010 | EncodeRj(rj) | EncodeRk(rk) | condition);
+  }
+  void ArmSubW(Register rj, Register rk, uint32_t condition) {
+    CHECK_LT(condition, 16u);
+    Emit32(0x0037'8010 | EncodeRj(rj) | EncodeRk(rk) | condition);
+  }
+  void X86AddD(Register rj, Register rk) { Emit32(0x003f'0007 | EncodeRj(rj) | EncodeRk(rk)); }
+  void X86SubD(Register rj, Register rk) { Emit32(0x003f'000b | EncodeRj(rj) | EncodeRk(rk)); }
+  void ArmMfFlag(Register rd, uint32_t mask) {
+    CHECK_LT(mask, 256u);
+    Emit32(0x005c'0040 | (mask << 10) | EncodeRd(rd));
+  }
+  void SetArmJ(Register rd, uint32_t condition) {
+    CHECK_LT(condition, 16u);
+    Emit32(0x0036'c000 | (condition << 10) | EncodeRd(rd));
+  }
+
   void Beq(Register rj, Register rd, int32_t offset) {
     Emit32(0x5800'0000 | EncodeOffset16(offset) | EncodeRj(rj) | EncodeRd(rd));
   }
@@ -607,6 +1288,9 @@ class Assembler : public AssemblerBase {
   }
   void Bltu(Register rj, Register rd, int32_t offset) {
     Emit32(0x6800'0000 | EncodeOffset16(offset) | EncodeRj(rj) | EncodeRd(rd));
+  }
+  void Bgeu(Register rj, Register rd, int32_t offset) {
+    Emit32(0x6c00'0000 | EncodeOffset16(offset) | EncodeRj(rj) | EncodeRd(rd));
   }
   void Beqz(Register rj, int32_t offset) {
     Emit32(0x4000'0000 | EncodeOffset21(offset) | EncodeRj(rj));
@@ -621,24 +1305,22 @@ class Assembler : public AssemblerBase {
   }
 
   void Beq(Register rj, Register rd, const Label& label) {
-    AddFixup(label, FixupKind::kOffset16);
-    Beq(rj, rd, 0);
+    EmitConditionalLabel(0x5800'0000 | EncodeRj(rj) | EncodeRd(rd), label, FixupKind::kOffset16);
   }
   void Bne(Register rj, Register rd, const Label& label) {
-    AddFixup(label, FixupKind::kOffset16);
-    Bne(rj, rd, 0);
+    EmitConditionalLabel(0x5c00'0000 | EncodeRj(rj) | EncodeRd(rd), label, FixupKind::kOffset16);
   }
   void Bltu(Register rj, Register rd, const Label& label) {
-    AddFixup(label, FixupKind::kOffset16);
-    Bltu(rj, rd, 0);
+    EmitConditionalLabel(0x6800'0000 | EncodeRj(rj) | EncodeRd(rd), label, FixupKind::kOffset16);
+  }
+  void Bgeu(Register rj, Register rd, const Label& label) {
+    EmitConditionalLabel(0x6c00'0000 | EncodeRj(rj) | EncodeRd(rd), label, FixupKind::kOffset16);
   }
   void Beqz(Register rj, const Label& label) {
-    AddFixup(label, FixupKind::kOffset21);
-    Beqz(rj, 0);
+    EmitConditionalLabel(0x4000'0000 | EncodeRj(rj), label, FixupKind::kOffset21);
   }
   void Bnez(Register rj, const Label& label) {
-    AddFixup(label, FixupKind::kOffset21);
-    Bnez(rj, 0);
+    EmitConditionalLabel(0x4400'0000 | EncodeRj(rj), label, FixupKind::kOffset21);
   }
   void B(const Label& label) {
     AddFixup(label, FixupKind::kOffset26);
@@ -659,6 +1341,17 @@ class Assembler : public AssemblerBase {
       CHECK_GE(offset64, INT32_MIN);
       CHECK_LE(offset64, INT32_MAX);
       int32_t offset = static_cast<int32_t>(offset64);
+      if (fixup.kind != FixupKind::kOffset26 &&
+          !FitsBranchOffset(offset, fixup.kind == FixupKind::kOffset16 ? 16 : 21)) {
+        // The second word was reserved when the forward branch was emitted.
+        // Relax in place: neither labels nor recovery/relocation PCs move.
+        auto* branch = AddrAs<uint32_t>(fixup.pc);
+        *branch = (*branch ^ 0x0400'0000) |
+                  (fixup.kind == FixupKind::kOffset16 ? EncodeOffset16(8) : EncodeOffset21(8));
+        CHECK_GE(offset, INT32_MIN + 4);
+        *AddrAs<uint32_t>(fixup.pc + 4) = 0x5000'0000 | EncodeOffset26(offset - 4);
+        continue;
+      }
       uint32_t encoded = 0;
       switch (fixup.kind) {
         case FixupKind::kOffset16:
@@ -748,6 +1441,32 @@ class Assembler : public AssemblerBase {
   void Emit1RI20(uint32_t opcode, Register rd, int32_t imm20) {
     Emit32(opcode | (EncodeSigned(imm20, 20) << 5) | EncodeRd(rd));
   }
+  static bool FitsBranchOffset(int32_t offset, unsigned width) {
+    return offset >= -(int64_t{1} << (width + 1)) && offset < (int64_t{1} << (width + 1));
+  }
+
+  void EmitConditionalLabel(uint32_t opcode, const Label& label, FixupKind kind) {
+    const unsigned width = kind == FixupKind::kOffset16 ? 16 : 21;
+    if (label.IsBound()) {
+      const int64_t distance = static_cast<int64_t>(label.position()) - pc();
+      CHECK_GE(distance, INT32_MIN + 4);
+      CHECK_LE(distance, INT32_MAX);
+      const int32_t offset = static_cast<int32_t>(distance);
+      if (FitsBranchOffset(offset, width)) {
+        Emit32(opcode | (width == 16 ? EncodeOffset16(offset) : EncodeOffset21(offset)));
+      } else {
+        Emit32((opcode ^ 0x0400'0000) | (width == 16 ? EncodeOffset16(8) : EncodeOffset21(8)));
+        B(offset - 4);
+      }
+      return;
+    }
+    AddFixup(label, kind);
+    Emit32(opcode);
+    // Forward targets have unknown distance. Keep a slot for a long B so
+    // finalization cannot invalidate published offsets or recovery points.
+    Ori(zero, zero, 0);
+  }
+
   void AddFixup(const Label& label, FixupKind kind) { fixups_.push_back({&label, pc(), kind}); }
 
   ArenaVector<Fixup> fixups_;

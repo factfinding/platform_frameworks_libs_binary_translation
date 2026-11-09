@@ -1,0 +1,7 @@
+{
+  "presubmit": [
+    {
+      "name": "berberis_runtime_arm64_loongarch64_tests"
+    }
+  ]
+}

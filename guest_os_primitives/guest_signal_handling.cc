@@ -42,6 +42,7 @@
 #include "berberis/guest_state/guest_state.h"
 // endregion
 #include "berberis/runtime_primitives/crash_reporter.h"
+#include "berberis/runtime_primitives/guest_breakpoint.h"
 #include "berberis/runtime_primitives/host_function_wrapper_impl.h"
 #include "berberis/runtime_primitives/recovery_code.h"
 
@@ -175,7 +176,7 @@ void HandleHostSignal(int sig, siginfo_t* info, void* context) {
       reinterpret_cast<uintptr_t>(info->si_addr) < 4096 &&
       IsHostCallFaultRecoveryActive()) {
     --g_handle_host_signal_depth;
-    RecoverHostCallFault();
+    RecoverHostCallFault(context);
   }
 #endif
 
@@ -403,6 +404,12 @@ void GuestThread::SetSignalFromHost(const siginfo_t& host_info) {
 
   // Convert host siginfo to guest.
   *guest_info = host_info;
+  if (IsGuestBreakpointSignal(host_info)) {
+    *guest_info = {};
+    guest_info->si_signo = SIGTRAP;
+    guest_info->si_code = TRAP_BRKPT;
+    guest_info->si_addr = ToHostAddr<void>(GetInsnAddr(GetCPUState(*state_)));
+  }
   switch (host_info.si_signo) {
     case SIGILL:
     // region digitalis - BRK raises a synchronous SIGTRAP; like SIGILL/SIGFPE

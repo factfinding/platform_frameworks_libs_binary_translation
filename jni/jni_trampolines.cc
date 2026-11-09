@@ -47,6 +47,8 @@
 #include "berberis/runtime_primitives/runtime_library.h"
 #if defined(__loongarch__) && defined(NATIVE_BRIDGE_GUEST_ARCH_ARM64)
 #include "berberis/runtime_primitives/native_art_hooks.h"
+#include "berberis/runtime_primitives/native_jni_hooks.h"
+#include "berberis/runtime_primitives/native_linker_bridge.h"
 #endif
 
 #include "guest_jni_trampolines.h"
@@ -664,6 +666,29 @@ GuestType<JNIEnv*> ToGuestJNIEnv(JNIEnv* host_jni_env) {
   WrapJNIEnvTableOnce(host_jni_env);
   // endregion
 
+  const JNINativeInterface* guest_table = host_jni_env->functions;
+#if defined(__loongarch__) && defined(NATIVE_BRIDGE_GUEST_ARCH_ARM64)
+  // Xiaohongshu's libtiny installs a CallVoidMethodV hook in the table received
+  // through JNIEnv. Keep ARM64 pointers out of host ART's dispatch table.
+  const char* process = getprogname();
+  // This application renames its process during initialization. Retain the
+  // choice made on the first JNI entry for subsequently attached guest threads.
+  static const bool isolate_clashroyale =
+      strcmp(process, "com.supercell.clashroyale") == 0 ||
+      strncmp(process, "com.supercell.clashroyale:",
+              strlen("com.supercell.clashroyale:")) == 0;
+  if (strcmp(process, "com.xingin.xhs") == 0 ||
+      strncmp(process, "com.xingin.xhs:", strlen("com.xingin.xhs:")) == 0) {
+    guest_table = PrepareGuestJniHookTable(
+        host_jni_env->functions,
+        {[](JNIEnv* env) { return ToGuestAddr(ToGuestJNIEnv(env)); }, GetJMethodShorty});
+  } else if (isolate_clashroyale) {
+    // The game hooks FindClass and calls its saved original entry. The original
+    // trampoline looks up the host table: sharing it would call ARM64 directly.
+    RegisterNativeLinkerBridge();
+    guest_table = IsolateGuestJniTable(host_jni_env->functions);
+  }
+#endif
   std::lock_guard<std::mutex> lock(g_jni_guard_mutex);
   pid_t thread_id = GettidSyscall();
   JNIEnvMapping& mapping = g_jni_env_mappings[thread_id];
@@ -675,6 +700,7 @@ GuestType<JNIEnv*> ToGuestJNIEnv(JNIEnv* host_jni_env) {
 
   mapping.guest_jni_envs.emplace_back(*host_jni_env);
   JNIEnv* guest_jni_env = &mapping.guest_jni_envs.back();
+  guest_jni_env->functions = guest_table;
   auto [unused_it1, host_to_guest_inserted] =
       mapping.host_to_guest_jni_env.try_emplace(host_jni_env, guest_jni_env);
   CHECK(host_to_guest_inserted);

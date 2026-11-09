@@ -16,6 +16,7 @@
 
 #include "berberis/runtime_primitives/translation_cache.h"
 
+#include <algorithm>
 #include <atomic>
 #include <map>
 #include <mutex>  // std::lock_guard, std::mutex
@@ -122,6 +123,49 @@ void TranslationCache::SetTranslatedAndUnlock(GuestAddr pc,
                                               uint32_t guest_size,
                                               GuestCodeEntry::Kind kind,
                                               HostCodePiece code) {
+  SetTranslatedRegionsAndUnlock(pc, entry, guest_size, kind, code, {});
+}
+
+bool TranslationCache::NeedsCachedRegion(GuestAddr pc) {
+  std::lock_guard lock(mutex_);
+  if (GetHostCodePtr(pc)->load() == kEntryNotTranslated) return true;
+  auto* entry = LookupGuestCodeEntryUnsafe(pc);
+  return entry && entry->kind == GuestCodeEntry::Kind::kLiteTranslated;
+}
+
+size_t TranslationCache::PublishCachedRegions(uint64_t epoch,
+                                              std::span<const AdditionalRegion> regions) {
+  std::lock_guard lock(mutex_);
+  if (epoch != invalidation_epoch_.load(std::memory_order_acquire)) return 0;
+  size_t published = 0;
+  for (const auto& region : regions) {
+    CHECK_GT(region.guest_size, 0u);
+    auto* slot = GetHostCodePtrWritable(region.pc);
+    auto* entry = LookupGuestCodeEntryUnsafe(region.pc);
+    if (slot->load() != kEntryNotTranslated) {
+      if (!entry || entry->kind != GuestCodeEntry::Kind::kLiteTranslated) continue;
+    } else {
+      bool added;
+      entry = AddUnsafe(
+          region.pc, slot, {kEntryNotTranslated, 0}, 1, GuestCodeEntry::Kind::kInterpreted, &added);
+    }
+    entry->guest_size = std::max(entry->guest_size, region.guest_size);
+    entry->host_size = region.code.size;
+    entry->kind = GuestCodeEntry::Kind::kLiteOptimized;
+    max_guest_size_ = std::max(max_guest_size_, size_t{entry->guest_size});
+    slot->store(region.code.code);
+    ++published;
+  }
+  return published;
+}
+
+size_t TranslationCache::SetTranslatedRegionsAndUnlock(
+    GuestAddr pc,
+    GuestCodeEntry* entry,
+    uint32_t guest_size,
+    GuestCodeEntry::Kind kind,
+    HostCodePiece code,
+    std::span<const AdditionalRegion> additional) {
   CHECK(kind != GuestCodeEntry::Kind::kUnderProcessing);
   CHECK(kind != GuestCodeEntry::Kind::kGuestWrapped);
   CHECK(kind != GuestCodeEntry::Kind::kHostWrapped);
@@ -136,12 +180,38 @@ void TranslationCache::SetTranslatedAndUnlock(GuestAddr pc,
     // ATTENTION: all transitions from kEntryInvalidating are protected by mutex!
     entry->host_code->store(kEntryNotTranslated);
     guest_entries_.erase(pc);
-    return;
+    return 0;
   }
 
   // Must be translating
   CHECK_EQ(current, kEntryTranslating);
   CHECK(entry->kind == GuestCodeEntry::Kind::kUnderProcessing);
+
+  size_t published = 1;
+  for (const auto& region : additional) {
+    CHECK_NE(region.pc, pc);
+    CHECK_GT(region.guest_size, 0u);
+    auto* slot = GetHostCodePtrWritable(region.pc);
+    auto* secondary = LookupGuestCodeEntryUnsafe(region.pc);
+    if (slot->load() != kEntryNotTranslated) {
+      if (kind != GuestCodeEntry::Kind::kLiteOptimized || !secondary ||
+          secondary->kind != GuestCodeEntry::Kind::kLiteTranslated)
+        continue;
+    } else {
+      bool added;
+      secondary = AddUnsafe(
+          region.pc, slot, {kEntryNotTranslated, 0}, 1, GuestCodeEntry::Kind::kInterpreted, &added);
+    }
+    secondary->host_size = region.code.size;
+    // Another thread may still be executing the old baseline, whose range
+    // can extend past a newly split entry. Keep its invalidation coverage
+    // until this entry is removed, so a tail write still requests a flush.
+    secondary->guest_size = std::max(secondary->guest_size, region.guest_size);
+    secondary->kind = kind;
+    max_guest_size_ = std::max(max_guest_size_, size_t{secondary->guest_size});
+    secondary->host_code->store(region.code.code);
+    ++published;
+  }
 
   // ATTENTION: all transitions from kEntryTranslating are protected by mutex!
   entry->host_code->store(code.code);
@@ -157,6 +227,7 @@ void TranslationCache::SetTranslatedAndUnlock(GuestAddr pc,
   if (max_guest_size_ < guest_size) {
     max_guest_size_ = guest_size;
   }
+  return published;
 }
 
 GuestCodeEntry* TranslationCache::AddAndLockForWrapping(GuestAddr pc) {
@@ -282,8 +353,16 @@ void TranslationCache::InvalidateEntriesBeingTranslatedUnsafe() {
   translating_.clear();
 }
 
+void TranslationCache::NotifyGuestMappingChange() {
+  std::lock_guard<std::mutex> lock(mutex_);
+  invalidation_epoch_.fetch_add(1, std::memory_order_release);
+  // Also close the validation/publication race for an in-flight disk load.
+  InvalidateEntriesBeingTranslatedUnsafe();
+}
+
 bool TranslationCache::InvalidateGuestRange(GuestAddr start, GuestAddr end) {
   std::lock_guard<std::mutex> lock(mutex_);
+  invalidation_epoch_.fetch_add(1, std::memory_order_release);
 
   // Also invalidate all entries being translated, since they may possibly overlap with the
   // start/end invalidation range. Technically, in the current implementation where we only

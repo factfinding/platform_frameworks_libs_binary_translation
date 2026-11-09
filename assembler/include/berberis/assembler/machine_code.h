@@ -23,6 +23,7 @@
 #include <bit>
 #include <cstdint>
 #include <string>
+#include <vector>
 
 #include "berberis/base/arena_alloc.h"
 #include "berberis/base/arena_vector.h"
@@ -57,8 +58,49 @@ using RecoveryMap = ForeverMap<uintptr_t, uintptr_t>;
 // Generated machine code for host architecture. Used by trampolines
 // and JIT translator.
 // NOTE: this class is not intended for concurrent usage by multiple threads.
+// Symbolic references in fixed-width LA64 Li sequences. These are metadata
+// only: ordinary installation still uses the already resolved instructions.
+enum class CodeReferenceKind : uint32_t {
+  kGuestPc,
+  kHostAddress,
+  kDispatchSlot,
+  kDispatchTable,
+  kCounter,
+  kSharedFpHelper,
+};
+struct CodeReference {
+  uint32_t offset;
+  CodeReferenceKind kind;
+  uint64_t value;
+};
+
 class MachineCode {
  public:
+  // Independently callable regions emitted into one allocation. Guest offsets
+  // are relative to the translation ticket, host offsets to this code buffer.
+  struct EntryPoint {
+    uint32_t guest_offset;
+    uint32_t guest_size;
+    uint32_t host_offset;
+    uint32_t host_size;
+    bool operator==(const EntryPoint&) const = default;
+  };
+  const auto& entry_points() const { return entry_points_; }
+  void AddEntryPoint(EntryPoint entry) { entry_points_.push_back(entry); }
+  struct Relocation {
+    uint32_t dst;
+    RelocationType type;
+    uint32_t pc;
+    intptr_t data;
+  };
+  const auto& relocations() const { return relocations_; }
+  const auto& code_references() const { return code_references_; }
+  void RecordCodeReferences(bool enable) { record_code_references_ = enable; }
+  bool recording_code_references() const { return record_code_references_; }
+  void AddCodeReference(uint32_t offset, CodeReferenceKind kind, uint64_t value) {
+    if (record_code_references_) code_references_.push_back({offset, kind, value});
+  }
+
   MachineCode() : code_(&arena_), relocations_(&arena_) {
     // The amount is chosen according to the performance of spec2000 benchmarks.
     code_.reserve(1024);
@@ -122,12 +164,6 @@ class MachineCode {
   void DumpCode(InstructionSize insn_size) const;
 
  private:
-  struct Relocation {
-    uint32_t dst;
-    RelocationType type;
-    uint32_t pc;
-    intptr_t data;
-  };
   using RelocationList = ArenaVector<Relocation>;
 
   [[nodiscard]] uint8_t* AddrOf(uint32_t offset);
@@ -140,6 +176,9 @@ class MachineCode {
   Arena arena_;
   ArenaVector<uint8_t> code_;
   RelocationList relocations_;
+  bool record_code_references_ = false;
+  std::vector<CodeReference> code_references_;
+  std::vector<EntryPoint> entry_points_;
 
   DISALLOW_COPY_AND_ASSIGN(MachineCode);
 };

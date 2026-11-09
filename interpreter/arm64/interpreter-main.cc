@@ -49,10 +49,13 @@ void InterpretInsn(ThreadState* state) {
   interpreter.FinalizeInsn(insn_len);
 }
 
-void InterpretBatch(ThreadState* state,
-                    int max_insns,
-                    TranslationCache* cache,
-                    InterpreterCacheLookupMode cache_lookup_mode) {
+template <bool kObserve>
+__attribute__((always_inline)) static inline void InterpretBatchImpl(
+    ThreadState* state,
+    int max_insns,
+    TranslationCache* cache,
+    InterpreterCacheLookupMode cache_lookup_mode,
+    InterpreterObserver observer) {
   // Create interpreter/decoder ONCE and reuse across instructions.
   // This eliminates per-instruction construction overhead (~60% of cost).
   Interpreter interpreter(state);
@@ -62,6 +65,10 @@ void InterpretBatch(ThreadState* state,
   for (int i = 0; i < max_insns; i++) {
     GuestAddr pc = state->cpu.insn_addr;
     if (pc == 0 || ArePendingSignalsPresent(*state)) break;
+
+    if constexpr (kObserve) {
+      observer.record(observer.context, pc, *ToHostAddr<const uint32_t>(pc), i == 0, observer.tag);
+    }
 
     interpreter.Reset();
     uint8_t insn_len = decoder.Decode(ToHostAddr<const uint16_t>(pc));
@@ -90,12 +97,30 @@ void InterpretBatch(ThreadState* state,
     // non-sequential targets for wrapped host calls and special entries.
     if (cache_lookup_mode == InterpreterCacheLookupMode::kAll || new_pc != pc + insn_len) {
       auto code = cache->GetHostCodePtr(new_pc)->load();
-      if (code != kEntryInterpret && code != kEntryNotTranslated &&
-          code != kEntryTranslating) {
+      if (code != kEntryInterpret && code != kEntryNotTranslated && code != kEntryTranslating) {
         break;
       }
     }
   }
+}
+
+void InterpretBatchObserved(ThreadState* state,
+                            int max_insns,
+                            TranslationCache* cache,
+                            InterpreterCacheLookupMode mode,
+                            InterpreterObserver observer) {
+  if (observer.record) {
+    InterpretBatchImpl<true>(state, max_insns, cache, mode, observer);
+  } else {
+    InterpretBatchImpl<false>(state, max_insns, cache, mode, observer);
+  }
+}
+
+void InterpretBatch(ThreadState* state,
+                    int max_insns,
+                    TranslationCache* cache,
+                    InterpreterCacheLookupMode mode) {
+  InterpretBatchImpl<false>(state, max_insns, cache, mode, {});
 }
 
 }  // namespace berberis

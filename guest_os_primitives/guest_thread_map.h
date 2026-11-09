@@ -31,7 +31,7 @@ class GuestThreadMap {
 
   void ResetThreadTable(pid_t tid, GuestThread* thread);
   void InsertThread(pid_t tid, GuestThread* thread);
-  GuestThread* RemoveThread(pid_t tid);
+  GuestThread* RemoveThread(pid_t tid, bool* last = nullptr);
   GuestThread* FindThread(pid_t tid);
 
   // TODO(b/280551726): Replace template with function that accepts a function arg.

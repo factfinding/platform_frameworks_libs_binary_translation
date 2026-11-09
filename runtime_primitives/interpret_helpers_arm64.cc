@@ -26,6 +26,8 @@
 #include "berberis/base/checks.h"
 #include "berberis/base/tracing.h"
 #include "berberis/guest_state/guest_addr.h"
+#include "berberis/guest_state/guest_state.h"
+#include "berberis/runtime_primitives/guest_breakpoint.h"
 
 namespace berberis {
 
@@ -46,9 +48,9 @@ void UndefinedInsn(GuestAddr pc) {
 #endif
 }
 
-void BreakpointInsn(GuestAddr pc) {
-  // BRK #imm delivers a synchronous SIGTRAP. Mirror UndefinedInsn's self-tgkill,
-  // but with SIGTRAP: the Berberis host signal handler catches it and routes it
+void BreakpointInsn(ThreadState* state) {
+  GuestAddr pc = state->cpu.insn_addr;
+  // BRK #imm delivers a synchronous SIGTRAP. The host signal handler routes it
   // to the guest's SIGTRAP action with the guest PC at the BRK instruction, so a
   // guest debugger or sanitizer trap-handler can read the breakpoint immediate
   // from the faulting instruction. With no guest handler installed the default
@@ -58,7 +60,24 @@ void BreakpointInsn(GuestAddr pc) {
   uint32_t code;
   memcpy(&code, addr, sizeof(code));
   TRACE("BRK arm64 instruction 0x%" PRIx32 " at %p -> SIGTRAP", code, addr);
-#ifdef __GLIBC__
+#if defined(__loongarch__)
+  // The tracer stops us before host signal delivery. Give the ptrace bridge a
+  // stable guest register file while leaving the real host syscall context
+  // untouched, so PTRACE_CONT resumes this function safely.
+  GuestBreakpoint stop{kGuestBreakpointMagic,
+                       reinterpret_cast<uint64_t>(&state->cpu),
+                       pc,
+                       static_cast<uint32_t>(syscall(__NR_gettid)),
+                       static_cast<uint32_t>(syscall(__NR_getpid))};
+  siginfo_t info{};
+  info.si_signo = SIGTRAP;
+  info.si_code = SI_QUEUE;
+  info.si_errno = kGuestBreakpointTag;
+  info.si_pid = stop.pid;
+  info.si_uid = getuid();
+  info.si_value.sival_ptr = &stop;
+  CHECK_EQ(syscall(__NR_rt_tgsigqueueinfo, stop.pid, stop.tid, SIGTRAP, &info), 0);
+#elif defined(__GLIBC__)
   pid_t pid = syscall(__NR_getpid);
   pid_t tid = syscall(__NR_gettid);
   syscall(SYS_tgkill, pid, tid, SIGTRAP);

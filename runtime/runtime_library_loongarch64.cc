@@ -25,6 +25,9 @@ extern "C" void berberis_HandleInterpret(berberis::ThreadState* state);
 extern "C" void berberis_HandleNotTranslated(berberis::ThreadState* state);
 extern "C" const void* berberis_GetDispatchAddress(berberis::ThreadState* state);
 extern "C" void berberis_HandleLiteCounterThresholdReached(berberis::ThreadState* state);
+extern "C" void berberis_HandleLiteRuntime(berberis::ThreadState* state,
+                                           uint64_t operand,
+                                           berberis::LiteRuntimeOperation operation);
 
 // Inline assembly needs an unmangled entry for the C++ host-call dispatcher.
 __attribute__((used, __visibility__("hidden"))) extern "C" void berberis_RunHostCallFromGuest(
@@ -117,6 +120,36 @@ extern "C" {
 
 [[gnu::naked]] [[gnu::noinline]] void berberis_entry_ExitGeneratedCode() {
   END_GENERATED_CODE("jr $ra\n");
+}
+
+[[gnu::naked]] [[gnu::noinline]] void berberis_entry_LiteRuntimeAndExit() {
+  // a1/a2 carry the operand and predecoded operation. END_GENERATED_CODE
+  // preserves them while restoring the caller's frame and residence.
+  END_GENERATED_CODE("b berberis_HandleLiteRuntime\n");
+}
+
+[[gnu::naked]] [[gnu::noinline]] void berberis_entry_LiteRuntime() {
+  // Do not resume inside the old region: the helper may invalidate its code,
+  // change architectural registers, deliver a signal, or create a thread.
+  // clang-format off
+  asm(
+      "st.d $s7, $s8, %[InsnAddr]\n"
+      "addi.w $t0, $zero, %[OutsideGeneratedCode]\n"
+      "st.b $t0, $s8, %[Residence]\n"
+      "move $a0, $s8\n"
+      "bl berberis_HandleLiteRuntime\n"
+      "move $a0, $s8\n"
+      "bl berberis_GetDispatchAddress\n"
+      "move $t1, $a0\n"
+      "ld.d $s7, $s8, %[InsnAddr]\n"
+      "addi.w $t0, $zero, %[InsideGeneratedCode]\n"
+      "st.b $t0, $s8, %[Residence]\n"
+      "jr $t1\n"
+      ::[InsnAddr] "I"(offsetof(ThreadState, cpu.insn_addr)),
+      [Residence] "I"(offsetof(ThreadState, residence)),
+      [OutsideGeneratedCode] "I"(kOutsideGeneratedCode),
+      [InsideGeneratedCode] "I"(kInsideGeneratedCode));
+  // clang-format on
 }
 
 [[gnu::naked]] [[gnu::noinline]] void berberis_entry_Stop() {

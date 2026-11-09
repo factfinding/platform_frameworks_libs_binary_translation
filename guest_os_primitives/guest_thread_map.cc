@@ -42,12 +42,13 @@ void GuestThreadMap::InsertThread(pid_t tid, GuestThread* thread) {
   CHECK(result.second);
 }
 
-GuestThread* GuestThreadMap::RemoveThread(pid_t tid) {
+GuestThread* GuestThreadMap::RemoveThread(pid_t tid, bool* last) {
   std::lock_guard<std::mutex> lock(mutex_);
   auto it = map_.find(tid);
   CHECK(it != map_.end());
   GuestThread* thread = it->second;
   map_.erase(it);
+  if (last) *last = map_.empty();
   return thread;
 }
 

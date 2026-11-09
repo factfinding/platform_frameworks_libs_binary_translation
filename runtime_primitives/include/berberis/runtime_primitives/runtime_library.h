@@ -32,6 +32,13 @@ void berberis_entry_Stop();
 void berberis_entry_NoExec();
 void berberis_entry_HandleLiteCounterThresholdReached();
 
+#if defined(__loongarch__)
+// A runtime boundary finishes the current region before entering C++. Guest
+// register caches are write-through and are reloaded by the next region.
+void berberis_entry_LiteRuntime();
+void berberis_entry_LiteRuntimeAndExit();
+#endif
+
 // TODO(b/232598137): use status variable instead?
 void berberis_entry_NotTranslated();
 void berberis_entry_Translating();
@@ -56,6 +63,12 @@ extern HostCodeAddr kEntryInvalidating;
 extern HostCodeAddr kEntryWrapping;
 
 void InitHostEntries();
+
+enum class LiteRuntimeOperation : uint64_t {
+  kSyscall,
+  kReadCounter,
+  kInvalidateInstructionLine,
+};
 
 void InvalidateGuestRange(GuestAddr start, GuestAddr end);
 

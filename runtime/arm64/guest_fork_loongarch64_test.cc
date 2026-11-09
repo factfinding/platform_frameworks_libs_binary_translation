@@ -27,7 +27,10 @@
 #include "gtest/gtest.h"
 
 #include "berberis/guest_os_primitives/guest_thread.h"
+#include "berberis/guest_state/guest_state.h"
 #include "berberis/guest_state/guest_state_opaque.h"
+#include "berberis/runtime_primitives/code_pool.h"
+#include "berberis/runtime_primitives/host_function_wrapper_impl.h"
 #include "berberis/runtime_primitives/runtime_library.h"
 #include "berberis/runtime_primitives/translation_cache.h"
 
@@ -97,6 +100,66 @@ TEST_F(GuestForkTest, ChildCanTranslateWhileAnotherThreadHeldCacheLock) {
   worker.join();
   ExpectChildSuccess(pid);
   EXPECT_EQ(cache_->GetHostCodePtr(kPc)->load(), kEntryNotTranslated);
+}
+
+void ForkHostCallProbe(HostCode, ThreadState* state) {
+  state->cpu.x[0] = 0x1234;
+}
+
+TEST_F(GuestForkTest, ChildCanInstallWhileAnotherThreadHeldCodePoolLock) {
+  auto* pool = GetDefaultCodePoolInstance();
+  std::atomic<bool> locked{false};
+  std::thread worker([&] {
+    pool->PrepareForFork();
+    locked.store(true);
+    std::this_thread::sleep_for(std::chrono::milliseconds(200));
+    pool->FinishFork();
+  });
+  while (!locked.load()) std::this_thread::yield();
+  pid_t pid = Clone();
+  if (pid == 0) {
+    alarm(2);
+    MachineCode code;
+    constexpr uint32_t nop = 0x03400000;  // ori $zero,$zero,0
+    code.AddSequence(&nop, sizeof(nop));
+    auto installed = pool->Add(&code);
+    _exit(installed != kNullHostCodeAddr ? 0 : 1);
+  }
+  worker.join();
+  ExpectChildSuccess(pid);
+  MachineCode parent_code;
+  constexpr uint32_t nop = 0x03400000;
+  parent_code.AddSequence(&nop, sizeof(nop));
+  EXPECT_NE(pool->Add(&parent_code), kNullHostCodeAddr);
+}
+
+TEST_F(GuestForkTest, ChildCanCallHostWhileAnotherThreadHeldRegistryLock) {
+  constexpr GuestAddr pc = kPc + 0x100;
+  MakeTrampolineCallable(pc, true, ForkHostCallProbe, nullptr, "fork-host-call");
+  std::atomic<bool> locked{false};
+  std::thread worker([&] {
+    PrepareHostCallsForFork();
+    locked.store(true);
+    std::this_thread::sleep_for(std::chrono::milliseconds(200));
+    FinishHostCallsFork();
+  });
+  while (!locked.load()) {
+    std::this_thread::yield();
+  }
+  pid_t pid = Clone();
+  if (pid == 0) {
+    auto* state = thread_->state();
+    state->cpu.insn_addr = pc;
+    state->cpu.x[30] = pc + 4;
+    RunHostCallFromGuest(state);
+    _exit(state->cpu.x[0] == 0x1234 && state->cpu.insn_addr == pc + 4 ? 0 : 1);
+  }
+  worker.join();
+  ExpectChildSuccess(pid);
+  // The parent registry remains usable after releasing its fork lock too.
+  thread_->state()->cpu.insn_addr = pc;
+  RunHostCallFromGuest(thread_->state());
+  EXPECT_EQ(thread_->state()->cpu.x[0], 0x1234u);
 }
 
 TEST_F(GuestForkTest, ChildDiscardsUnfinishedWorkAndPreservesFinishedEntries) {
@@ -177,6 +240,16 @@ TEST_F(GuestForkTest, FailedCloneReleasesCacheLockAndPreservesErrno) {
   ASSERT_NE(entry, nullptr);
   cache_->SetTranslatedAndUnlock(
       kPc, entry, 4, GuestCodeEntry::Kind::kInterpreted, {kEntryInterpret, 0});
+
+  // A failed clone must release the host-call registry as well as the cache.
+  MakeTrampolineCallable(kPc + 0x200, true, ForkHostCallProbe, nullptr, "fork-failure");
+  thread_->state()->cpu.insn_addr = kPc + 0x200;
+  RunHostCallFromGuest(thread_->state());
+  EXPECT_EQ(thread_->state()->cpu.x[0], 0x1234u);
+  MachineCode code;
+  constexpr uint32_t nop = 0x03400000;
+  code.AddSequence(&nop, sizeof(nop));
+  EXPECT_NE(GetDefaultCodePoolInstance()->Add(&code), kNullHostCodeAddr);
 }
 
 }  // namespace

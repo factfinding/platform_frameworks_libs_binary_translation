@@ -59,6 +59,13 @@ class CodePool {
   CodePool(CodePool&&) = delete;
   CodePool& operator=(CodePool&&) = delete;
 
+  // A fork-style guest clone does not run pthread_atfork handlers. Freeze
+  // installation before cloning so a vanished producer cannot leave the child
+  // locked out of Add() or FindRecoveryCode(). Finish in both processes and
+  // on failure; executable-region reset remains the caller's child operation.
+  void PrepareForFork() { mutex_.lock(); }
+  void FinishFork() { mutex_.unlock(); }
+
   [[nodiscard]] HostCodeAddr Add(MachineCode* code) {
     std::lock_guard<std::mutex> lock(mutex_);
 
@@ -127,6 +134,13 @@ class CodePool {
       return it->second;
     }
     return 0;
+  }
+
+  // AOT code already lives in an immutable file mapping. Register its fault
+  // recovery without copying it into the anonymous JIT allocation arena.
+  void RegisterExternalRecovery(uintptr_t fault_addr, uintptr_t recovery_addr) {
+    std::lock_guard<std::mutex> lock(mutex_);
+    recovery_map_[fault_addr] = recovery_addr;
   }
 
   void ResetExecRegion(uint32_t size = ExecRegionFactory::kExecRegionSize) {

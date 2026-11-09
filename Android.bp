@@ -455,6 +455,7 @@ cc_test_host {
         },
     },
 }
+
 // endregion
 
 phony_rule_defaults {
@@ -573,6 +574,7 @@ soong_config_module_type {
         "shared_libs",
     ],
 }
+
 // endregion
 
 soong_config_module_type {
@@ -695,6 +697,7 @@ cc_library_shared {
     ],
     arch: {
         loongarch64: {
+            shared_libs: ["libcrypto"],
             static_libs: [
                 "libberberis_code_gen_lib_arm64",
                 "libberberis_guest_abi_arm64",
@@ -769,6 +772,7 @@ cc_library_shared {
         },
     },
 }
+
 // endregion
 
 python_binary_host {

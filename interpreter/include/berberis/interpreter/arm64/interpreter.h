@@ -36,6 +36,14 @@ enum class InterpreterCacheLookupMode {
 
 void InitInterpreter();
 void InterpretInsn(ThreadState* state);
+// Diagnostic observer, selected once per batch. The ordinary interpreter loop
+// has no per-instruction callback or monitoring branch. Counts are attempts,
+// including instructions that subsequently fault.
+struct InterpreterObserver {
+  void* context = nullptr;
+  void (*record)(void*, GuestAddr, uint32_t, bool, uint32_t) = nullptr;
+  uint32_t tag = 0;
+};
 // Batch interpreter — reuses Interpreter/Decoder objects across instructions
 // to eliminate per-instruction construction overhead (~3x faster).
 void InterpretBatch(
@@ -43,6 +51,11 @@ void InterpretBatch(
     int max_insns,
     TranslationCache* cache,
     InterpreterCacheLookupMode cache_lookup_mode = InterpreterCacheLookupMode::kAll);
+void InterpretBatchObserved(ThreadState* state,
+                            int max_insns,
+                            TranslationCache* cache,
+                            InterpreterCacheLookupMode cache_lookup_mode,
+                            InterpreterObserver observer);
 
 }  // namespace berberis
 

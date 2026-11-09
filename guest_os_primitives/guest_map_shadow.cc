@@ -31,7 +31,10 @@
 #include "berberis/base/mmap.h"
 #include "berberis/base/tracing.h"
 #include "berberis/guest_state/guest_addr.h"
+#include "berberis/runtime_primitives/hot_profile.h"
+#include "berberis/runtime_primitives/persistent_code_cache.h"
 #include "berberis/runtime_primitives/runtime_library.h"  // InvalidateGuestRange
+#include "berberis/runtime_primitives/translation_cache.h"
 
 namespace berberis {
 
@@ -180,6 +183,9 @@ bool GuestMapShadow::IsExecutable(GuestAddr start, size_t size) const {
 }
 
 void GuestMapShadow::SetExecutable(GuestAddr start, size_t size) {
+#if defined(__loongarch__) && defined(NATIVE_BRIDGE_GUEST_ARCH_ARM64)
+  TranslationCache::GetInstance()->NotifyGuestMappingChange();
+#endif
   if (!IsConfigFlagSet(kDeterministicTracing)) {
     TRACE("SetExecutable: %zx..%zx", start, start + size);
   }
@@ -194,9 +200,19 @@ void GuestMapShadow::SetExecutable(GuestAddr start, size_t size) {
     SetExecAddr(pc, 1);
     pc += kGuestPageSize;
   }
+#if defined(__loongarch__) && defined(NATIVE_BRIDGE_GUEST_ARCH_ARM64)
+  RegisterCodeSourceMapping(start, size);
+  NotifyPersistentExecutableMapping(start, size);
+#endif
 }
 
 void GuestMapShadow::ClearExecutable(GuestAddr start, size_t size) {
+#if defined(__loongarch__) && defined(NATIVE_BRIDGE_GUEST_ARCH_ARM64)
+  NotifyCodeSourceMappingChange(start, size);
+#endif
+#if defined(__loongarch__) && defined(NATIVE_BRIDGE_GUEST_ARCH_ARM64)
+  TranslationCache::GetInstance()->NotifyGuestMappingChange();
+#endif
   if (!IsConfigFlagSet(kDeterministicTracing)) {
     TRACE("ClearExecutable: %zx..%zx", start, start + size);
   }

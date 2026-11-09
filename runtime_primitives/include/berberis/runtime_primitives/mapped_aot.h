@@ -1,0 +1,72 @@
+// Copyright (C) 2026 The Android Open Source Project
+// SPDX-License-Identifier: Apache-2.0
+#ifndef BERBERIS_RUNTIME_PRIMITIVES_MAPPED_AOT_H_
+#define BERBERIS_RUNTIME_PRIMITIVES_MAPPED_AOT_H_
+
+#include <memory>
+#include <string>
+#include <vector>
+
+#include "berberis/lite_translator/lite_translate_region.h"
+
+namespace berberis {
+
+struct AotSourceRange {
+  uint64_t offset = 0;
+  uint64_t size = 0;  // Zero means the remainder of a standalone file.
+};
+
+struct AotBuildOptions {
+  AotSourceRange source_range;
+  LiteTranslateParams params;
+  std::vector<uint64_t> entry_vaddrs;
+  uint32_t region_bytes = 512;
+  // A chunk is a PC-relative addressing window, never a total coverage limit.
+  uint32_t chunk_bytes = 8 * 1024 * 1024;
+};
+struct AotBuildStats {
+  uint64_t units = 0, rejected = 0, code_bytes = 0, chunks = 0, file_bytes = 0;
+};
+
+// Both inputs are caller-owned descriptors. No guest code is executed. Output
+// must be a new private staging file; callers publish it only after success.
+bool BuildMappedAot(int source_fd,
+                    int output_fd,
+                    const AotBuildOptions& options,
+                    AotBuildStats* stats,
+                    std::string* error);
+
+// Immutable code mappings are intentionally retained until process exit, like
+// existing CodePool allocations: dispatch and signal recovery may retain PCs.
+class MappedAotImage {
+ public:
+  static std::unique_ptr<MappedAotImage> Open(int artifact_fd,
+                                              int source_fd,
+                                              const LiteTranslateParams& params,
+                                              std::string* error,
+                                              AotSourceRange source_range = {});
+  ~MappedAotImage();
+  bool Lookup(uint64_t file_offset, GuestAddr pc, HostCodePiece* code, size_t* coverage);
+  uint64_t mapped_code_bytes() const;
+
+ private:
+  struct Impl;
+  explicit MappedAotImage(std::unique_ptr<Impl> impl);
+  std::unique_ptr<Impl> impl_;
+};
+
+// Opt-in app-private store/service adapter. Misses always leave the JIT path
+// available; there is no speculative installation byte counter.
+bool TryMappedAot(GuestAddr pc,
+                  const LiteTranslateParams& params,
+                  HostCodePiece* code,
+                  size_t* coverage);
+void PrepareMappedAotForFork();
+void FinishMappedAotFork(bool child);
+
+}  // namespace berberis
+
+// The worker must dynamically link the same runtime DSO as the application.
+// The exact build identity rejects stale helper/data layouts after an upgrade.
+extern "C" __attribute__((visibility("default"))) int BerberisAotMain(int argc, char** argv);
+#endif

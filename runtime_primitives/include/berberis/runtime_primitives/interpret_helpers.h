@@ -25,7 +25,8 @@ void UndefinedInsn(GuestAddr pc);
 
 // region digitalis - BRK #imm software breakpoint: raise a synchronous SIGTRAP
 // so the Berberis host signal handler routes it to the guest's SIGTRAP action.
-void BreakpointInsn(GuestAddr pc);
+struct ThreadState;
+void BreakpointInsn(ThreadState* state);
 // endregion
 
 }  // namespace berberis

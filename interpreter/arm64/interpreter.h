@@ -16,6 +16,8 @@
 
 #include "berberis/interpreter/arm64/interpreter.h"
 
+#include <fenv.h>
+#include <algorithm>
 #include <atomic>
 #include <chrono>
 #include <cmath>
@@ -517,7 +519,7 @@ class Interpreter {
   // architectural behaviour debuggers and sanitizers rely on.
   void Brk(uint16_t /*imm*/) {
     CHECK(!exception_raised_);
-    BreakpointInsn(GetInsnAddr());
+    BreakpointInsn(state_);
     exception_raised_ = true;
   }
 
@@ -1002,9 +1004,9 @@ class Interpreter {
   //   op2=01 (post-index): addr = Xn,       writeback Xn = Xn + imm.
   //   op2=10 (offset):     addr = Xn + imm, no writeback.
   //   op2=11 (pre-index):  addr = Xn + imm, writeback Xn = Xn + imm.
-  // The effective address must be granule-aligned (16 for the 'g' forms,
-  // 32 for the '2g' forms); we mask defensively before zeroing so a
-  // misaligned guest address can't tear a host page.
+  // Both zeroing forms start at a 16-byte granule; STZ2G covers two
+  // consecutive granules. Retain the current non-MTE compatibility policy
+  // of rounding a misaligned address down to one granule.
   void MteLoadStore(const Decoder::MteLoadStoreArgs& args) {
     CHECK(!exception_raised_);
 
@@ -1055,8 +1057,8 @@ class Interpreter {
         break;
       }
       case Decoder::MteLoadStoreOpcode::kStz2g: {
-        // Zero the 32-byte granule containing access_addr.
-        uint64_t aligned = access_addr & ~uint64_t{0x1F};
+        // Zero two consecutive 16-byte granules, including addresses 16 modulo 32.
+        uint64_t aligned = access_addr & ~uint64_t{0x0F};
         for (int i = 0; i < 32; i += 8) {
           if (FaultyStore(ToHostAddr<void>(ApplyTbi(aligned + i)), 8, 0)) {
             HandleMemoryFault(aligned + i);
@@ -3461,6 +3463,15 @@ class Interpreter {
     // uint64_t by 64 is undefined and used to turn UCVTF Dd, Xn, #64 into an
     // unscaled conversion on LoongArch64.  ldexp constructs the power of two
     // exactly across the complete architectural range.
+    if ((args.op == Op::kFcvtzs || args.op == Op::kFcvtzu) && args.ftype <= 1) {
+      uint64_t bits = 0;
+      const unsigned width = args.ftype ? 64 : 32;
+      memcpy(&bits, &state_->cpu.v[args.rn], width / 8);
+      uint64_t value =
+          TruncateFpToInt(bits, width, args.op == Op::kFcvtzu, args.sf ? 64 : 32, args.fbits);
+      if (args.rd != 31) state_->cpu.x[args.rd] = args.sf ? value : uint32_t(value);
+      return;
+    }
     double scale = std::ldexp(1.0, args.fbits);
 
     switch (args.op) {
@@ -3468,14 +3479,16 @@ class Interpreter {
         // Signed integer -> FP, divided by 2^fbits
         int64_t int_val;
         if (args.sf) {
-          int_val = static_cast<int64_t>(state_->cpu.x[args.rn]);
+          int_val = static_cast<int64_t>((args.rn == 31 ? 0 : state_->cpu.x[args.rn]));
         } else {
           int_val = static_cast<int64_t>(static_cast<int32_t>(
-              static_cast<uint32_t>(state_->cpu.x[args.rn])));
+              static_cast<uint32_t>((args.rn == 31 ? 0 : state_->cpu.x[args.rn]))));
         }
         state_->cpu.v[args.rd] = 0;
         if (args.ftype == 0b00) {
-          float result = static_cast<float>(static_cast<double>(int_val) / scale);
+          // Round directly to binary32 before exact power-of-two scaling.
+          // A binary64 intermediate can double-round a 64-bit integer.
+          float result = static_cast<float>(int_val) * std::ldexp(1.0f, -args.fbits);
           memcpy(&state_->cpu.v[args.rd], &result, 4);
         } else if (args.ftype == 0b11) {
           // int / 2^fbits in the FP32 domain, then RNE narrow to fp16. The
@@ -3495,13 +3508,13 @@ class Interpreter {
         // Unsigned integer -> FP, divided by 2^fbits
         uint64_t uint_val;
         if (args.sf) {
-          uint_val = state_->cpu.x[args.rn];
+          uint_val = (args.rn == 31 ? 0 : state_->cpu.x[args.rn]);
         } else {
-          uint_val = static_cast<uint32_t>(state_->cpu.x[args.rn]);
+          uint_val = static_cast<uint32_t>((args.rn == 31 ? 0 : state_->cpu.x[args.rn]));
         }
         state_->cpu.v[args.rd] = 0;
         if (args.ftype == 0b00) {
-          float result = static_cast<float>(static_cast<double>(uint_val) / scale);
+          float result = static_cast<float>(uint_val) * std::ldexp(1.0f, -args.fbits);
           memcpy(&state_->cpu.v[args.rd], &result, 4);
         } else if (args.ftype == 0b11) {
           uint32_t sb = static_cast<uint32_t>(127u - args.fbits) << 23;  // 2^-fbits
@@ -3946,6 +3959,15 @@ class Interpreter {
         // Zero-extend the 32-bit result into Xd (Wd write, upper 32 bits zero).
         state_->cpu.x[args.rd] = static_cast<uint64_t>(result);
       }
+      return;
+    }
+
+    if (rmode == 0b11 && opcode <= 1 && args.ftype <= 1) {
+      uint64_t bits = 0;
+      const unsigned width = args.ftype == 1 ? 64 : 32;
+      memcpy(&bits, &state_->cpu.v[args.rn], width / 8);
+      const uint64_t result = TruncateFpToInt(bits, width, opcode == 1, args.sf ? 64 : 32);
+      if (args.rd < 31) state_->cpu.x[args.rd] = args.sf ? result : uint32_t(result);
       return;
     }
 
@@ -4701,59 +4723,34 @@ class Interpreter {
             });
         break;
 
-      // --- Saturating add/sub ---
-      // SQADD / SQSUB clamp to the per-element signed range, not the lambda's
-      // int64 range. Pre-fix these returned INT64_MIN/MAX which the caller's
-      // mask truncated to garbage; now we capture `esize` so the lambda can
-      // pick the right bounds.
-      case Decoder::AdvSimdThreeSameOpcode::kSqadd: {
-        uint8_t bits_local = esize * 8;
-        int64_t smax = (bits_local == 64) ? INT64_MAX
-                                          : ((1LL << (bits_local - 1)) - 1);
-        int64_t smin = (bits_local == 64) ? INT64_MIN
-                                          : -(1LL << (bits_local - 1));
-        AdvSimdThreeSameElementWiseSigned(src_n, src_m, esize, num_elements, &result,
-            [smax, smin](int64_t a, int64_t b) -> int64_t {
-              int64_t sum = a + b;
-              if (b > 0 && sum < a) return smax;
-              if (b < 0 && sum > a) return smin;
-              if (sum > smax) return smax;
-              if (sum < smin) return smin;
-              return sum;
-            });
-        break;
-      }
+      // Use a wider type for signed/unsigned 64-bit saturation as well.
+      // Only active lanes can contribute to the cumulative saturation flag.
+      case Decoder::AdvSimdThreeSameOpcode::kSqadd:
       case Decoder::AdvSimdThreeSameOpcode::kUqadd:
-        AdvSimdThreeSameElementWise(src_n, src_m, esize, num_elements, &result,
-            [](uint64_t a, uint64_t b, uint8_t es) -> uint64_t {
-              uint64_t sum = a + b;
-              uint64_t mask = (es >= 8) ? ~0ULL : ((1ULL << (es * 8)) - 1);
-              return (sum > mask) ? mask : sum;
-            });
-        break;
-      case Decoder::AdvSimdThreeSameOpcode::kSqsub: {
-        uint8_t bits_local = esize * 8;
-        int64_t smax = (bits_local == 64) ? INT64_MAX
-                                          : ((1LL << (bits_local - 1)) - 1);
-        int64_t smin = (bits_local == 64) ? INT64_MIN
-                                          : -(1LL << (bits_local - 1));
-        AdvSimdThreeSameElementWiseSigned(src_n, src_m, esize, num_elements, &result,
-            [smax, smin](int64_t a, int64_t b) -> int64_t {
-              int64_t diff = a - b;
-              if (b > 0 && diff > a) return smin;
-              if (b < 0 && diff < a) return smax;
-              if (diff > smax) return smax;
-              if (diff < smin) return smin;
-              return diff;
-            });
+      case Decoder::AdvSimdThreeSameOpcode::kSqsub:
+      case Decoder::AdvSimdThreeSameOpcode::kUqsub: {
+        const bool unsign = args.opcode == Decoder::AdvSimdThreeSameOpcode::kUqadd ||
+                            args.opcode == Decoder::AdvSimdThreeSameOpcode::kUqsub;
+        const bool sub = args.opcode == Decoder::AdvSimdThreeSameOpcode::kSqsub ||
+                         args.opcode == Decoder::AdvSimdThreeSameOpcode::kUqsub;
+        const unsigned width = esize * 8;
+        const __int128 low = unsign ? 0 : -(__int128{1} << (width - 1));
+        const __int128 high = (__int128{1} << (width - !unsign)) - 1;
+        result = 0;
+        for (unsigned lane = 0; lane < num_elements; ++lane) {
+          uint64_t a = 0, b = 0;
+          memcpy(&a, reinterpret_cast<const uint8_t*>(&src_n) + lane * esize, esize);
+          memcpy(&b, reinterpret_cast<const uint8_t*>(&src_m) + lane * esize, esize);
+          const __int128 av = unsign ? __int128(a) : __int128(SignExtendElem(a, width));
+          const __int128 bv = unsign ? __int128(b) : __int128(SignExtendElem(b, width));
+          __int128 value = sub ? av - bv : av + bv;
+          if (value < low || value > high) state_->cpu.emulated_fpsr |= 1u << 27;
+          value = std::clamp(value, low, high);
+          const uint64_t lane_value = static_cast<uint64_t>(value);
+          memcpy(reinterpret_cast<uint8_t*>(&result) + lane * esize, &lane_value, esize);
+        }
         break;
       }
-      case Decoder::AdvSimdThreeSameOpcode::kUqsub:
-        AdvSimdThreeSameElementWise(src_n, src_m, esize, num_elements, &result,
-            [](uint64_t a, uint64_t b, uint8_t /*esize*/) -> uint64_t {
-              return (a > b) ? (a - b) : 0;
-            });
-        break;
 
       // --- Shift ---
       case Decoder::AdvSimdThreeSameOpcode::kSshl:
@@ -4811,8 +4808,13 @@ class Interpreter {
                                  args.opcode == Decoder::AdvSimdThreeSameOpcode::kSqrshl ||
                                  args.opcode == Decoder::AdvSimdThreeSameOpcode::kUqrshl);
         AdvSimdThreeSameElementWise(
-            src_n, src_m, esize, num_elements, &result,
-            [is_signed, rounding, saturating](uint64_t a, uint64_t b, uint8_t es) -> uint64_t {
+            src_n,
+            src_m,
+            esize,
+            num_elements,
+            &result,
+            [this, is_signed, rounding, saturating](
+                uint64_t a, uint64_t b, uint8_t es) -> uint64_t {
               const uint32_t bits = es * 8;
               const int32_t shift = static_cast<int8_t>(b & 0xFF);
               // Sign- or zero-extend the element into a wide signed accumulator.
@@ -4835,7 +4837,7 @@ class Interpreter {
                                             : (v < 0 ? -(__int128{1} << 100) : __int128{0}))
                                    : __int128{0};
                 } else {
-                  res = v << lshift;
+                  res = v * (__int128{1} << lshift);
                 }
               } else {
                 const uint32_t rshift = static_cast<uint32_t>(-shift);
@@ -4863,10 +4865,12 @@ class Interpreter {
                 if (is_signed) {
                   const __int128 maxv = (__int128{1} << (bits - 1)) - 1;
                   const __int128 minv = -(__int128{1} << (bits - 1));
+                  if (res > maxv || res < minv) state_->cpu.emulated_fpsr |= 1u << 27;
                   res = res > maxv ? maxv : (res < minv ? minv : res);
                 } else {
                   const __int128 maxv =
                       (bits >= 64) ? static_cast<__int128>(~0ULL) : ((__int128{1} << bits) - 1);
+                  if (res < 0 || res > maxv) state_->cpu.emulated_fpsr |= 1u << 27;
                   res = res < 0 ? __int128{0} : (res > maxv ? maxv : res);
                 }
               }
@@ -4994,12 +4998,23 @@ class Interpreter {
         __int128 round = (args.opcode == Decoder::AdvSimdThreeSameOpcode::kSqrdmulh)
                           ? (static_cast<__int128>(1) << (bits_local - 1))
                           : __int128{0};
-        AdvSimdThreeSameElementWiseSigned(src_n, src_m, esize, num_elements, &result,
-            [smax, smin, round, bits_local](int64_t a, int64_t b) -> int64_t {
+        AdvSimdThreeSameElementWiseSigned(
+            src_n,
+            src_m,
+            esize,
+            num_elements,
+            &result,
+            [this, smax, smin, round, bits_local](int64_t a, int64_t b) -> int64_t {
               __int128 product = (static_cast<__int128>(2) * a * b) + round;
               int64_t high = static_cast<int64_t>(product >> bits_local);
-              if (high > smax) return smax;
-              if (high < smin) return smin;
+              if (high > smax) {
+                state_->cpu.emulated_fpsr |= 1u << 27;
+                return smax;
+              }
+              if (high < smin) {
+                state_->cpu.emulated_fpsr |= 1u << 27;
+                return smin;
+              }
               return high;
             });
         break;
@@ -5407,10 +5422,134 @@ class Interpreter {
     return r;
   }
 
+  // Scalar S/D conversion and sqrt with ARM NaN/FZ semantics. Record new
+  // exceptions in emulated_fpsr and restore the caller's host environment.
+  uint64_t UnaryFpBits(uint64_t bits, unsigned input_width, unsigned output_width, bool root) {
+    const unsigned frac = input_width == 64 ? 52 : 23;
+    const uint64_t sign = uint64_t{1} << (input_width - 1);
+    const uint64_t inf = input_width == 64 ? 0x7ff0000000000000ULL : 0x7f800000;
+    const uint64_t out_inf = output_width == 64 ? 0x7ff0000000000000ULL : 0x7f800000;
+    const uint64_t quiet = uint64_t{1} << (output_width == 64 ? 51 : 22);
+    uint64_t mag = bits & (sign - 1);
+    const uint32_t control = state_->cpu.cached_fpcr;
+    if (mag > inf) {
+      if (!(bits & (uint64_t{1} << (frac - 1)))) state_->cpu.emulated_fpsr |= 1;
+      if (control & (1u << 25)) return out_inf | quiet;
+      if (input_width == output_width) return bits | quiet;
+      const uint64_t payload = bits & ((uint64_t{1} << frac) - 1);
+      return ((bits >> (input_width - 1)) << (output_width - 1)) | out_inf | quiet |
+             (input_width == 64 ? payload >> 29 : payload << 29);
+    }
+    if ((control & (1u << 24)) && mag && mag < (uint64_t{1} << frac)) {
+      state_->cpu.emulated_fpsr |= 0x80;
+      bits &= sign;
+      mag = 0;
+    }
+    if (root && mag && (bits & sign)) {
+      state_->cpu.emulated_fpsr |= 1;
+      return out_inf | quiet;
+    }
+    if (!root && input_width == 64 && (control & (1u << 24)) && mag &&
+        mag < (uint64_t{1023 - 126} << 52)) {
+      state_->cpu.emulated_fpsr |= 8;
+      return (bits >> 63) << 31;
+    }
+    uint64_t result = 0;
+#if defined(__loongarch__)
+    uint32_t saved, flags;
+    constexpr unsigned modes[] = {0, 2, 3, 1};
+    const unsigned fcsr = modes[(control >> 22) & 3] << 8;
+    asm volatile("movfcsr2gr %0, $fcsr0\nmovgr2fcsr $fcsr0, %1"
+                 : "=&r"(saved)
+                 : "r"(fcsr)
+                 : "memory");
+    if (input_width == 64) {
+      double input;
+      memcpy(&input, &bits, 8);
+      if (root) {
+        double output;
+        asm volatile("fsqrt.d %0, %1" : "=f"(output) : "f"(input));
+        memcpy(&result, &output, 8);
+      } else {
+        float output;
+        asm volatile("fcvt.s.d %0, %1" : "=f"(output) : "f"(input));
+        memcpy(&result, &output, 4);
+      }
+    } else {
+      float input;
+      memcpy(&input, &bits, 4);
+      if (root) {
+        float output;
+        asm volatile("fsqrt.s %0, %1" : "=f"(output) : "f"(input));
+        memcpy(&result, &output, 4);
+      } else {
+        double output;
+        asm volatile("fcvt.d.s %0, %1" : "=f"(output) : "f"(input));
+        memcpy(&result, &output, 8);
+      }
+    }
+    asm volatile("movfcsr2gr %0, $fcsr0\nmovgr2fcsr $fcsr0, %1"
+                 : "=&r"(flags)
+                 : "r"(saved)
+                 : "memory");
+    // Read cumulative Flags[20:16], not Cause[28:24].
+    for (unsigned bit = 0; bit < 5; ++bit)
+      state_->cpu.emulated_fpsr |= ((flags >> (16 + bit)) & 1) << (4 - bit);
+#else
+    fenv_t saved;
+    feholdexcept(&saved);
+    constexpr int modes[] = {FE_TONEAREST, FE_UPWARD, FE_DOWNWARD, FE_TOWARDZERO};
+    fesetround(modes[(control >> 22) & 3]);
+    if (input_width == 64) {
+      double input;
+      memcpy(&input, &bits, 8);
+      if (root) {
+        double output = std::sqrt(input);
+        memcpy(&result, &output, 8);
+      } else {
+        volatile float output = static_cast<float>(input);
+        float value = output;
+        memcpy(&result, &value, 4);
+      }
+    } else {
+      float input;
+      memcpy(&input, &bits, 4);
+      if (root) {
+        float output = std::sqrt(input);
+        memcpy(&result, &output, 4);
+      } else {
+        double output = input;
+        memcpy(&result, &output, 8);
+      }
+    }
+    const int flags = fetestexcept(FE_ALL_EXCEPT);
+    fesetenv(&saved);
+    if (flags & FE_INVALID) state_->cpu.emulated_fpsr |= 1;
+    if (flags & FE_DIVBYZERO) state_->cpu.emulated_fpsr |= 2;
+    if (flags & FE_OVERFLOW) state_->cpu.emulated_fpsr |= 4;
+    if (flags & FE_UNDERFLOW) state_->cpu.emulated_fpsr |= 8;
+    if (flags & FE_INEXACT) state_->cpu.emulated_fpsr |= 16;
+#endif
+    // ARM detects tininess before rounding; LA may round a tiny D input
+    // up to the smallest normal S without setting its underflow flag.
+    if (!root && input_width == 64 && mag < (uint64_t{1023 - 126} << 52) &&
+        (result & 0x7fffffff) == 0x00800000)
+      state_->cpu.emulated_fpsr |= 8;
+    return result;
+  }
+
   void FpDataProc1(const Decoder::FpDataProc1Args& args) {
     CHECK(!exception_raised_);
     uint8_t ftype = args.ftype;
     uint8_t opcode = args.opcode;
+    if (ftype <= 1 && (opcode == 3 || (!ftype && opcode == 5) || (ftype && opcode == 4))) {
+      const unsigned width = ftype ? 64 : 32;
+      uint64_t bits = 0;
+      memcpy(&bits, &state_->cpu.v[args.rn], width / 8);
+      state_->cpu.v[args.rd] =
+          UnaryFpBits(bits, width, opcode == 3 ? width : 96 - width, opcode == 3);
+      return;
+    }
 
     if (ftype == 0b00) {
       // Single-precision.
@@ -5741,8 +5880,90 @@ class Interpreter {
   //
   // FP compare: FCMP, FCMPE — set NZCV flags.
   //
+  uint64_t TruncateFpToInt(uint64_t bits,
+                           unsigned width,
+                           bool uns,
+                           unsigned int_width = 0,
+                           unsigned fractional = 0) {
+    if (!int_width) int_width = width;
+    const unsigned frac = width == 64 ? 52 : 23, bias = width == 64 ? 1023 : 127;
+    const uint64_t sign = uint64_t{1} << (width - 1), magnitude = bits & (sign - 1);
+    const uint64_t infinity = width == 64 ? 0x7ff0000000000000ULL : 0x7f800000;
+    const bool negative = bits & sign;
+    if (!magnitude) return 0;
+    if (magnitude > infinity) {
+      state_->cpu.emulated_fpsr |= 1;
+      return 0;
+    }
+    if (magnitude < (uint64_t{bias - fractional} << frac)) {
+      if ((state_->cpu.cached_fpcr & (1u << 24)) && magnitude < (uint64_t{1} << frac))
+        state_->cpu.emulated_fpsr |= 0x80;
+      else
+        state_->cpu.emulated_fpsr |= 0x10;
+      return 0;
+    }
+    uint64_t bound = uint64_t{bias + int_width - (uns ? 0 : 1) - fractional} << frac;
+    const uint64_t int_sign = uint64_t{1} << (int_width - 1);
+    if (!uns && negative) {
+      if (int_width - 1 <= frac)
+        bound += uint64_t{1} << (frac - (int_width - 1));
+      else if (magnitude == bound)
+        return int_sign;
+    }
+    if ((uns && negative) || magnitude >= bound) {
+      state_->cpu.emulated_fpsr |= 1;
+      return uns ? (negative ? 0 : (int_width == 64 ? UINT64_MAX : UINT32_MAX))
+                 : (negative ? int_sign : int_sign - 1);
+    }
+    const unsigned exponent = (magnitude >> frac) - bias + fractional;
+    const uint64_t mantissa = (magnitude & ((uint64_t{1} << frac) - 1)) | (uint64_t{1} << frac);
+    uint64_t result;
+    if (exponent >= frac)
+      result = mantissa << (exponent - frac);
+    else {
+      const unsigned shift = frac - exponent;
+      result = mantissa >> shift;
+      if ((result << shift) != mantissa) state_->cpu.emulated_fpsr |= 0x10;
+    }
+    return negative ? -result : result;
+  }
+
+  // IEEE bit comparison avoids host-dependent NaN/FZ exception behavior.
+  uint16_t CompareFpBits(unsigned rn, unsigned rm, unsigned ftype, bool zero, bool signal) {
+    const unsigned width = ftype == 1 ? 64 : 32;
+    const unsigned frac = width == 64 ? 52 : 23;
+    const uint64_t sign = uint64_t{1} << (width - 1);
+    const uint64_t infinity = width == 64 ? 0x7ff0000000000000ULL : 0x7f800000;
+    uint64_t lhs = 0, rhs = 0;
+    memcpy(&lhs, &state_->cpu.v[rn], width / 8);
+    if (!zero) memcpy(&rhs, &state_->cpu.v[rm], width / 8);
+    for (uint64_t* value : {&lhs, &rhs}) {
+      const uint64_t magnitude = *value & (sign - 1);
+      if ((state_->cpu.cached_fpcr & (1u << 24)) && magnitude &&
+          magnitude < (uint64_t{1} << frac)) {
+        *value &= sign;
+        state_->cpu.emulated_fpsr |= 0x80;
+      }
+    }
+    const uint64_t l = lhs & (sign - 1), r = rhs & (sign - 1);
+    if (l > infinity || r > infinity) {
+      if (signal || (l > infinity && !(l & (uint64_t{1} << (frac - 1)))) ||
+          (r > infinity && !(r & (uint64_t{1} << (frac - 1)))))
+        state_->cpu.emulated_fpsr |= 1;
+      return 3;
+    }
+    if (lhs == rhs || !(l | r)) return 6;
+    bool less = ((lhs ^ rhs) & sign) ? (lhs & sign) : ((lhs < rhs) != bool(lhs & sign));
+    return less ? 8 : 2;
+  }
+
   void FpCompare(const Decoder::FpCompareArgs& args) {
     CHECK(!exception_raised_);
+    if (args.ftype <= 1) {
+      state_->cpu.flags =
+          CompareFpBits(args.rn, args.rm, args.ftype, args.with_zero, args.signal_nans);
+      return;
+    }
     uint16_t flags = 0;
 
     if (args.ftype == 0b00) {
@@ -5837,6 +6058,11 @@ class Interpreter {
       return;
     }
 
+    if (args.ftype <= 1) {
+      state_->cpu.flags = CompareFpBits(args.rn, args.rm, args.ftype, false, args.signal_nans);
+      return;
+    }
+
     uint16_t flags = 0;
     if (args.ftype == 0b00) {
       float src_n;
@@ -5895,12 +6121,64 @@ class Interpreter {
   // AdvSIMD scalar two-reg misc: scalar UCVTF, SCVTF, FCVTZS, FCVTZU.
   //
   void AdvSimdScalarTwoRegMisc(const Decoder::AdvSimdScalarTwoRegMiscArgs& args) {
+    {
+      using Op = Decoder::AdvSimdScalarTwoRegMiscOpcode;
+      const uint64_t value = static_cast<uint64_t>(state_->cpu.v[args.rn]);
+      const int64_t signed_value = static_cast<int64_t>(value);
+      uint64_t result;
+      switch (args.opcode) {
+        case Op::kAbs:
+          result = signed_value < 0 ? uint64_t{0} - value : value;
+          break;
+        case Op::kNeg:
+          result = uint64_t{0} - value;
+          break;
+        case Op::kCmgtZero:
+          result = -(uint64_t{signed_value > 0});
+          break;
+        case Op::kCmgeZero:
+          result = -(uint64_t{signed_value >= 0});
+          break;
+        case Op::kCmltZero:
+          result = -(uint64_t{signed_value < 0});
+          break;
+        case Op::kCmleZero:
+          result = -(uint64_t{signed_value <= 0});
+          break;
+        default:
+          goto other_scalar_misc;
+      }
+      state_->cpu.v[args.rd] = result;
+      return;
+    }
+  other_scalar_misc:
     CHECK(!exception_raised_);
 
     __uint128_t src = state_->cpu.v[args.rn];
     __uint128_t result = 0;
 
     switch (args.opcode) {
+      case Decoder::AdvSimdScalarTwoRegMiscOpcode::kUsqadd: {
+        const unsigned bits = 8u << args.size;
+        const uint64_t mask = ElementMask(1u << args.size);
+        const __int128_t sum =
+            static_cast<__int128_t>(static_cast<uint64_t>(state_->cpu.v[args.rd]) & mask) +
+            SignExtendElem(static_cast<uint64_t>(src) & mask, bits);
+        const __int128_t clamped = std::clamp(sum, __int128_t{0}, __int128_t{mask});
+        if (sum != clamped) state_->cpu.emulated_fpsr |= 1u << 27;
+        result = static_cast<uint64_t>(clamped);
+        break;
+      }
+      case Decoder::AdvSimdScalarTwoRegMiscOpcode::kAbs:
+      case Decoder::AdvSimdScalarTwoRegMiscOpcode::kNeg:
+      case Decoder::AdvSimdScalarTwoRegMiscOpcode::kCmgtZero:
+      case Decoder::AdvSimdScalarTwoRegMiscOpcode::kCmgeZero:
+      case Decoder::AdvSimdScalarTwoRegMiscOpcode::kCmltZero:
+      case Decoder::AdvSimdScalarTwoRegMiscOpcode::kCmleZero:
+        __builtin_unreachable();  // Handled above.
+      case Decoder::AdvSimdScalarTwoRegMiscOpcode::kCmeqZero:
+        result = uint64_t(src) == 0 ? UINT64_MAX : 0;
+        break;
       case Decoder::AdvSimdScalarTwoRegMiscOpcode::kUcvtf: {
         if (args.size == 0) {
           // UCVTF Sd, Sn: uint32 → float32
@@ -6098,6 +6376,7 @@ class Interpreter {
         int64_t out;
         if (signed_val == int_min) {
           out = int_max;  // saturate (single saturating input per ARM ARM)
+          state_->cpu.emulated_fpsr |= 1u << 27;
         } else if (is_neg) {
           out = -signed_val;
         } else {
@@ -6151,6 +6430,7 @@ class Interpreter {
                       (64 - src_esize * 8);
           int64_t smax = static_cast<int64_t>(dst_emask >> 1);
           int64_t smin = -smax - 1;
+          if (s > smax || s < smin) state_->cpu.emulated_fpsr |= 1u << 27;
           if (s > smax) s = smax;
           if (s < smin) s = smin;
           out = static_cast<uint64_t>(s) & dst_emask;
@@ -6493,9 +6773,11 @@ class Interpreter {
           if (sh > 0) {
             // Left shift, saturate if any bit beyond the sign bit gets set.
             if (sh >= bits_local) {
+              if (sa) state_->cpu.emulated_fpsr |= 1u << 27;
               res = (sa > 0) ? smax : ((sa < 0) ? smin : int64_t{0});
             } else {
-              __int128 shifted = static_cast<__int128>(sa) << sh;
+              __int128 shifted = static_cast<__int128>(sa) * (__int128{1} << sh);
+              if (shifted > smax || shifted < smin) state_->cpu.emulated_fpsr |= 1u << 27;
               if (shifted > smax) res = smax;
               else if (shifted < smin) res = smin;
               else res = static_cast<int64_t>(shifted);
@@ -6532,9 +6814,11 @@ class Interpreter {
           uint64_t res;
           if (sh > 0) {
             if (sh >= bits_local) {
+              if (ua) state_->cpu.emulated_fpsr |= 1u << 27;
               res = (ua != 0) ? mask : 0;
             } else {
               __uint128_t shifted = static_cast<__uint128_t>(ua) << sh;
+              if (shifted > mask) state_->cpu.emulated_fpsr |= 1u << 27;
               if (shifted > static_cast<__uint128_t>(mask)) res = mask;
               else res = static_cast<uint64_t>(shifted);
             }
@@ -7045,6 +7329,7 @@ class Interpreter {
           int64_t out;
           if (signed_val == int_min) {
             out = int_max;  // saturate (single saturating input per ARM ARM)
+            state_->cpu.emulated_fpsr |= 1u << 27;
           } else if (is_neg) {
             out = -signed_val;
           } else {
@@ -7591,49 +7876,12 @@ class Interpreter {
           }
           break;
         }
-        uint8_t fp_esize = (args.size & 1) ? 8 : 4;
-        uint8_t fp_count = vec_len / fp_esize;
-        for (uint8_t i = 0; i < fp_count; i++) {
-          if (fp_esize == 4) {
-            float f;
-            memcpy(&f, reinterpret_cast<const uint8_t*>(&src) + i * 4, 4);
-            uint32_t out;
-            if (is_unsigned) {
-              uint32_t v;
-              if (f != f /* NaN */ || f < 0.0f) v = 0u;
-              else if (f >= 4294967296.0f) v = 0xffffffffu;
-              else v = static_cast<uint32_t>(f);  // truncates toward zero
-              out = v;
-            } else {
-              int32_t v;
-              if (f != f) v = 0;
-              else if (f >= 2147483648.0f) v = 0x7fffffff;
-              else if (f < -2147483648.0f) v = static_cast<int32_t>(0x80000000);
-              else v = static_cast<int32_t>(f);
-              memcpy(&out, &v, 4);
-            }
-            memcpy(reinterpret_cast<uint8_t*>(&result) + i * 4, &out, 4);
-          } else {
-            double d;
-            memcpy(&d, reinterpret_cast<const uint8_t*>(&src) + i * 8, 8);
-            uint64_t out;
-            if (is_unsigned) {
-              uint64_t v;
-              if (d != d || d < 0.0) v = 0u;
-              else if (d >= 18446744073709551616.0) v = 0xffffffffffffffffULL;
-              else v = static_cast<uint64_t>(d);
-              out = v;
-            } else {
-              int64_t v;
-              if (d != d) v = 0;
-              else if (d >= 9223372036854775808.0) v = 0x7fffffffffffffffLL;
-              else if (d < -9223372036854775808.0)
-                v = static_cast<int64_t>(0x8000000000000000ULL);
-              else v = static_cast<int64_t>(d);
-              memcpy(&out, &v, 8);
-            }
-            memcpy(reinterpret_cast<uint8_t*>(&result) + i * 8, &out, 8);
-          }
+        const unsigned width = (args.size & 1) ? 64 : 32;
+        for (unsigned i = 0; i < vec_len / (width / 8); ++i) {
+          uint64_t bits = 0;
+          memcpy(&bits, reinterpret_cast<const uint8_t*>(&src) + i * (width / 8), width / 8);
+          uint64_t out = TruncateFpToInt(bits, width, is_unsigned);
+          memcpy(reinterpret_cast<uint8_t*>(&result) + i * (width / 8), &out, width / 8);
         }
         break;
       }
@@ -7947,6 +8195,7 @@ class Interpreter {
             sum = static_cast<__int128_t>(dst_elem) + s_src;
             __int128_t max_u = (bits >= 64) ? ((static_cast<__int128_t>(1) << 64) - 1)
                                             : ((static_cast<__int128_t>(1) << bits) - 1);
+            if (sum < 0 || sum > max_u) state_->cpu.emulated_fpsr |= 1u << 27;
             if (sum < 0) sum = 0;
             else if (sum > max_u) sum = max_u;
           } else {
@@ -7956,6 +8205,7 @@ class Interpreter {
             sum = s_dst + static_cast<__int128_t>(src_elem);
             __int128_t max_s = (static_cast<__int128_t>(1) << (bits - 1)) - 1;
             __int128_t min_s = -(static_cast<__int128_t>(1) << (bits - 1));
+            if (sum > max_s || sum < min_s) state_->cpu.emulated_fpsr |= 1u << 27;
             if (sum > max_s) sum = max_s;
             else if (sum < min_s) sum = min_s;
           }
@@ -8040,11 +8290,13 @@ class Interpreter {
             int64_t s = SignExtendElem(raw, src_esize * 8);
             int64_t smax = static_cast<int64_t>(dst_smax);
             int64_t smin = -smax - 1;
+            if (s > smax || s < smin) state_->cpu.emulated_fpsr |= 1u << 27;
             if (s > smax) s = smax;
             if (s < smin) s = smin;
             out = static_cast<uint64_t>(s) & dst_emask;
           } else {
             // Unsigned saturate to dst_emask.
+            if (raw > dst_emask) state_->cpu.emulated_fpsr |= 1u << 27;
             out = (raw > dst_emask) ? dst_emask : raw;
           }
           (void)dst_smin_bits;  // silence unused warning when only used in is_signed branch above
@@ -8071,14 +8323,7 @@ class Interpreter {
           memcpy(&raw, reinterpret_cast<const uint8_t*>(&src) + i * src_esize, src_esize);
           // Sign-extend the source to int64_t.
           int64_t s = SignExtendElem(raw, src_esize * 8);
-          uint64_t out;
-          if (s < 0) {
-            out = 0;
-          } else if (static_cast<uint64_t>(s) > dst_umax) {
-            out = dst_umax;
-          } else {
-            out = static_cast<uint64_t>(s);
-          }
+          uint64_t out = SatClampUnsigned(s, dst_umax);
           memcpy(reinterpret_cast<uint8_t*>(&result) + dst_offset + i * esize, &out, esize);
         }
         break;
@@ -8099,10 +8344,10 @@ class Interpreter {
           // FP32 -> FP64 widen (2 lanes). FCVTL2 (Q=1) takes the high 2 floats.
           uint8_t src_off = args.q ? 8 : 0;
           for (uint8_t i = 0; i < 2; i++) {
-            float f;
-            memcpy(&f, reinterpret_cast<const uint8_t*>(&src) + src_off + i * 4, 4);
-            double d = static_cast<double>(f);
-            memcpy(reinterpret_cast<uint8_t*>(&result) + i * 8, &d, 8);
+            uint32_t bits;
+            memcpy(&bits, reinterpret_cast<const uint8_t*>(&src) + src_off + i * 4, 4);
+            uint64_t out = UnaryFpBits(bits, 32, 64, false);
+            memcpy(reinterpret_cast<uint8_t*>(&result) + i * 8, &out, 8);
           }
         } else if (args.size == 0b00) {
           // FP16 -> FP32 widen (4 lanes). FCVTL2 (Q=1) takes the high 4 halves.
@@ -8126,10 +8371,10 @@ class Interpreter {
           result = args.q ? state_->cpu.v[args.rd] : static_cast<__uint128_t>(0);
           uint8_t dst_off = args.q ? 8 : 0;
           for (uint8_t i = 0; i < 2; i++) {
-            double d;
-            memcpy(&d, reinterpret_cast<const uint8_t*>(&src) + i * 8, 8);
-            float f = static_cast<float>(d);
-            memcpy(reinterpret_cast<uint8_t*>(&result) + dst_off + i * 4, &f, 4);
+            uint64_t bits;
+            memcpy(&bits, reinterpret_cast<const uint8_t*>(&src) + i * 8, 8);
+            uint32_t out = UnaryFpBits(bits, 64, 32, false);
+            memcpy(reinterpret_cast<uint8_t*>(&result) + dst_off + i * 4, &out, 4);
           }
         } else if (args.size == 0b00) {
           // FP32 -> FP16 narrow (4 lanes), round-to-nearest-even (the _Float16
@@ -8300,12 +8545,22 @@ class Interpreter {
       }
 
       AdvSimdThreeSameElementWiseSigned(
-          src_n, bcast, esize, num_elements, &result,
-          [smax, smin, round, bits_local](int64_t a, int64_t b) -> int64_t {
+          src_n,
+          bcast,
+          esize,
+          num_elements,
+          &result,
+          [this, smax, smin, round, bits_local](int64_t a, int64_t b) -> int64_t {
             __int128 product = (static_cast<__int128>(2) * a * b) + round;
             int64_t high = static_cast<int64_t>(product >> bits_local);
-            if (high > smax) return smax;
-            if (high < smin) return smin;
+            if (high > smax) {
+              state_->cpu.emulated_fpsr |= 1u << 27;
+              return smax;
+            }
+            if (high < smin) {
+              state_->cpu.emulated_fpsr |= 1u << 27;
+              return smin;
+            }
             return high;
           });
 
@@ -9234,11 +9489,12 @@ class Interpreter {
           uint64_t elem = 0;
           memcpy(&elem, reinterpret_cast<const uint8_t*>(&src) + i * esize, esize);
           int64_t signed_val = SignExtendElem(elem, bits);
-          __int128_t wide = static_cast<__int128_t>(signed_val) << shift;
+          __int128_t wide = static_cast<__int128_t>(signed_val) * (__int128_t{1} << shift);
           int64_t clamped;
           if (wide > signed_max) clamped = signed_max;
           else if (wide < signed_min) clamped = signed_min;
           else clamped = static_cast<int64_t>(wide);
+          if (wide != clamped) state_->cpu.emulated_fpsr |= 1u << 27;
           uint64_t r = static_cast<uint64_t>(clamped) & emask;
           memcpy(reinterpret_cast<uint8_t*>(&result) + i * esize, &r, esize);
         }
@@ -9253,6 +9509,7 @@ class Interpreter {
           memcpy(&elem, reinterpret_cast<const uint8_t*>(&src) + i * esize, esize);
           __uint128_t wide = static_cast<__uint128_t>(elem) << shift;
           uint64_t r = (wide > umax) ? umax : static_cast<uint64_t>(wide);
+          if (wide > umax) state_->cpu.emulated_fpsr |= 1u << 27;
           r &= emask;
           memcpy(reinterpret_cast<uint8_t*>(&result) + i * esize, &r, esize);
         }
@@ -9329,6 +9586,7 @@ class Interpreter {
           int64_t shifted = (narrow_rshift >= src_bits)
                                 ? (signed_val >> (src_bits - 1))
                                 : (signed_val >> narrow_rshift);
+          if (shifted < sat_min || shifted > sat_max) state_->cpu.emulated_fpsr |= 1u << 27;
           shifted = SatClampSigned(shifted, sat_min, sat_max);
           uint64_t r = static_cast<uint64_t>(shifted) & narrow_mask;
           memcpy(reinterpret_cast<uint8_t*>(&result) + dst_offset + i * esize, &r, esize);
@@ -9351,7 +9609,10 @@ class Interpreter {
           uint64_t elem = 0;
           memcpy(&elem, reinterpret_cast<const uint8_t*>(&src) + i * src_esize, src_esize);
           uint64_t shifted = (narrow_rshift >= src_bits) ? 0 : (elem >> narrow_rshift);
-          if (shifted > sat_max) shifted = sat_max;
+          if (shifted > sat_max) {
+            state_->cpu.emulated_fpsr |= 1u << 27;
+            shifted = sat_max;
+          }
           uint64_t r = shifted & sat_max;
           memcpy(reinterpret_cast<uint8_t*>(&result) + dst_offset + i * esize, &r, esize);
         }
@@ -9441,6 +9702,7 @@ class Interpreter {
           int64_t signed_val = SignExtendElem(elem, src_bits);
           __int128_t wide = static_cast<__int128_t>(signed_val) + (__int128_t{1} << (narrow_rshift - 1));
           int64_t shifted = static_cast<int64_t>(wide >> narrow_rshift);
+          if (shifted < sat_min || shifted > sat_max) state_->cpu.emulated_fpsr |= 1u << 27;
           shifted = SatClampSigned(shifted, sat_min, sat_max);
           uint64_t r = static_cast<uint64_t>(shifted) & narrow_mask;
           memcpy(reinterpret_cast<uint8_t*>(&result) + dst_offset + i * esize, &r, esize);
@@ -9464,7 +9726,10 @@ class Interpreter {
           memcpy(&elem, reinterpret_cast<const uint8_t*>(&src) + i * src_esize, src_esize);
           __uint128_t wide = static_cast<__uint128_t>(elem) + (__uint128_t{1} << (narrow_rshift - 1));
           uint64_t shifted = static_cast<uint64_t>(wide >> narrow_rshift);
-          if (shifted > sat_max) shifted = sat_max;
+          if (shifted > sat_max) {
+            state_->cpu.emulated_fpsr |= 1u << 27;
+            shifted = sat_max;
+          }
           uint64_t r = shifted & sat_max;
           memcpy(reinterpret_cast<uint8_t*>(&result) + dst_offset + i * esize, &r, esize);
         }
@@ -9763,9 +10028,15 @@ class Interpreter {
   }
 
   // Clamp a signed value to the unsigned [0, max] range (negatives saturate to 0).
-  static uint64_t SatClampUnsigned(int64_t value, uint64_t max) {
-    if (value < 0) return 0;
-    if (static_cast<uint64_t>(value) > max) return max;
+  uint64_t SatClampUnsigned(int64_t value, uint64_t max) {
+    if (value < 0) {
+      state_->cpu.emulated_fpsr |= 1u << 27;
+      return 0;
+    }
+    if (static_cast<uint64_t>(value) > max) {
+      state_->cpu.emulated_fpsr |= 1u << 27;
+      return max;
+    }
     return static_cast<uint64_t>(value);
   }
 
@@ -10307,59 +10578,66 @@ class Interpreter {
   // definite sign for the zero result — FMAX(+0,-0) = +0, FMIN(+0,-0) = -0,
   // independent of operand order — so we disambiguate explicitly via signbit.
   //
-  // Difference between FMAX/FMIN and FMAXNM/FMINNM is only NaN handling:
-  //   - FMAX/FMIN: any NaN input -> default NaN output.
-  //   - FMAXNM/FMINNM: single NaN input -> the other (non-NaN) operand;
-  //                    both-NaN input -> default NaN.
-  // The +0/-0 disambiguation is the same in both families.
+  // ARM propagation checks signaling NaNs before quiet NaNs, retains the
+  // selected payload unless DN is set, and treats signed zero explicitly.
   template <typename FpType>
-  static FpType FmaxScalar(FpType a, FpType b) {
-    if (std::isnan(a) || std::isnan(b)) {
-      return std::numeric_limits<FpType>::quiet_NaN();
+  FpType MinMaxScalar(FpType a, FpType b, bool minimum, bool number) {
+    constexpr unsigned width = sizeof(FpType) * 8, frac = width == 64 ? 52 : 23;
+    constexpr uint64_t sign = uint64_t{1} << (width - 1), quiet = uint64_t{1} << (frac - 1);
+    constexpr uint64_t inf = width == 64 ? 0x7ff0000000000000ULL : 0x7f800000;
+    uint64_t bits[2] = {};
+    memcpy(&bits[0], &a, sizeof(a));
+    memcpy(&bits[1], &b, sizeof(b));
+    for (auto& value : bits) {
+      const auto magnitude = value & (sign - 1);
+      if ((state_->cpu.cached_fpcr & (1u << 24)) && magnitude &&
+          magnitude < (uint64_t{1} << frac)) {
+        value &= sign;
+        state_->cpu.emulated_fpsr |= 0x80;
+      }
     }
-    if (a == FpType{0} && b == FpType{0}) {
-      return std::signbit(a) ? b : a;
+    uint64_t result;
+    for (unsigned phase = 0; phase < 2; ++phase)
+      for (unsigned i = 0; i < 2; ++i) {
+        const bool nan = (bits[i] & (sign - 1)) > inf;
+        if (!nan || (!phase && (bits[i] & quiet))) continue;
+        if (!phase) state_->cpu.emulated_fpsr |= 1;
+        if (phase && number && (bits[1 - i] & (sign - 1)) <= inf)
+          result = bits[1 - i];
+        else
+          result = (state_->cpu.cached_fpcr & (1u << 25)) ? inf | quiet : bits[i] | quiet;
+        FpType output;
+        memcpy(&output, &result, sizeof(output));
+        return output;
+      }
+    const auto ma = bits[0] & (sign - 1), mb = bits[1] & (sign - 1);
+    if (!ma && !mb)
+      result = minimum ? bits[0] | bits[1] : bits[0] & bits[1];
+    else {
+      const uint64_t ka = (bits[0] & sign) ? uint64_t{0} - ma : ma;
+      const uint64_t kb = (bits[1] & sign) ? uint64_t{0} - mb : mb;
+      const bool less = static_cast<int64_t>(ka) < static_cast<int64_t>(kb);
+      result = bits[minimum ? !less : less];
     }
-    return a > b ? a : b;
+    FpType output;
+    memcpy(&output, &result, sizeof(output));
+    return output;
   }
-
   template <typename FpType>
-  static FpType FminScalar(FpType a, FpType b) {
-    if (std::isnan(a) || std::isnan(b)) {
-      return std::numeric_limits<FpType>::quiet_NaN();
-    }
-    if (a == FpType{0} && b == FpType{0}) {
-      return std::signbit(a) ? a : b;
-    }
-    return a < b ? a : b;
+  FpType FmaxScalar(FpType a, FpType b) {
+    return MinMaxScalar(a, b, false, false);
   }
-
   template <typename FpType>
-  static FpType FmaxnmScalar(FpType a, FpType b) {
-    if (std::isnan(a)) {
-      return std::isnan(b) ? std::numeric_limits<FpType>::quiet_NaN() : b;
-    }
-    if (std::isnan(b)) {
-      return a;
-    }
-    if (a == FpType{0} && b == FpType{0}) {
-      return std::signbit(a) ? b : a;
-    }
-    return a > b ? a : b;
+  FpType FminScalar(FpType a, FpType b) {
+    return MinMaxScalar(a, b, true, false);
   }
-
   template <typename FpType>
-  static FpType FminnmScalar(FpType a, FpType b) {
-    if (std::isnan(a)) {
-      return std::isnan(b) ? std::numeric_limits<FpType>::quiet_NaN() : b;
-    }
-    if (std::isnan(b)) {
-      return a;
-    }
-    if (a == FpType{0} && b == FpType{0}) {
-      return std::signbit(a) ? a : b;
-    }
-    return a < b ? a : b;
+  FpType FmaxnmScalar(FpType a, FpType b) {
+    return MinMaxScalar(a, b, false, true);
+  }
+  template <typename FpType>
+  FpType FminnmScalar(FpType a, FpType b) {
+    return MinMaxScalar(a, b, true, true);
   }
 
   static float FpHalfToSingle(uint16_t h) {

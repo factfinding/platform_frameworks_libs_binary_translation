@@ -1,0 +1,64 @@
+// Copyright (C) 2026 The Android Open Source Project
+// SPDX-License-Identifier: Apache-2.0
+#ifndef BERBERIS_OPTIMIZING_TRANSLATOR_RECOVERY_MAP_H_
+#define BERBERIS_OPTIMIZING_TRANSLATOR_RECOVERY_MAP_H_
+#include <cstddef>
+#include <span>
+#include "berberis/optimizing_translator/region_ir.h"
+
+namespace berberis::opt {
+enum class LocationKind : uint8_t { kHome, kGpr, kVector, kSpill, kConstant };
+struct ValueLocation {
+  LocationKind kind = LocationKind::kHome;
+  Type type = Type::kI64;
+  uint32_t index =
+      0;  // Register/architectural slot index, or byte offset in this activation's spills.
+  Bits constant{};
+};
+struct RecoveryRecord {
+  static constexpr uint32_t kFormatVersion = 1;
+  uint32_t format_version = kFormatVersion;
+  uint64_t code_version = 0;  // Runtime code identity, NOT the format version or a guest PC.
+  uint32_t host_begin = 0, host_end = 0;  // Half-open offsets relative to the owning code object.
+  uint64_t guest_pc = 0;  // Instruction to retry; this record describes its pre-access state.
+  std::array<ValueLocation, kStateSlots> slots{};
+};
+struct RecoveryLayout {
+  uint32_t gprs = 32, vectors = 32, spill_bytes = 0;
+};
+struct RecoveryContext {
+  uint64_t code_version;
+  uint32_t host_offset;
+  const GuestState& homes;
+  std::span<const uint64_t> gprs;
+  std::span<const Bits> vectors;
+  std::span<const std::byte> spills;  // Per-activation storage: never a shared TLS scratch area.
+};
+enum class RecoveryStatus { kOk, kWrongVersion, kWrongPC, kInvalidLocation };
+
+// Allocation-to-recovery bridge. Missing live values reject code publication.
+// This is an in-memory model, not a persistent-cache serialization format.
+std::optional<RecoveryRecord> LowerRecovery(
+    const Region& region,
+    uint32_t snapshot,
+    std::span<const std::optional<ValueLocation>> allocation,
+    uint64_t code_version,
+    uint32_t host_begin,
+    uint32_t host_end,
+    RecoveryLayout layout);
+bool ValidateRecovery(const RecoveryRecord& record, RecoveryLayout layout) noexcept;
+// Stack-only reconstruction; every source is read before publishing any state.
+// The caller owns/pins the code object and immutable record for the entire call.
+// Native signal-context decoding and runtime publication are separate integration work.
+RecoveryStatus Restore(const RecoveryRecord& record,
+                       const RecoveryContext& context,
+                       GuestState& destination) noexcept;
+// Sorted, nonoverlapping records. Gaps are legal and mean no recovery recipe.
+bool ValidateRecoveryTable(std::span<const RecoveryRecord> records,
+                           uint64_t code_version,
+                           uint32_t code_bytes,
+                           RecoveryLayout layout) noexcept;
+const RecoveryRecord* FindRecovery(std::span<const RecoveryRecord> records,
+                                   uint32_t host_offset) noexcept;
+}  // namespace berberis::opt
+#endif

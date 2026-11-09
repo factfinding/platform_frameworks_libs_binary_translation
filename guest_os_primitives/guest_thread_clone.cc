@@ -29,7 +29,13 @@
 #include "berberis/guest_state/guest_addr.h"
 #include "berberis/guest_state/guest_state_opaque.h"
 #include "berberis/runtime/execute_guest.h"
+#include "berberis/runtime_primitives/code_pool.h"
+#include "berberis/runtime_primitives/host_function_wrapper_impl.h"
 #include "berberis/runtime_primitives/runtime_library.h"
+#if defined(__loongarch__) && defined(NATIVE_BRIDGE_GUEST_ARCH_ARM64)
+#include "berberis/runtime_primitives/fallback_monitor.h"
+#include "berberis/runtime_primitives/persistent_code_cache.h"
+#endif
 #include "berberis/runtime_primitives/translation_cache.h"
 
 #include "guest_signal_action.h"
@@ -144,6 +150,23 @@ pid_t CloneGuestThread(GuestThread* thread,
     // fork's pthread_atfork handlers are not run by this syscall path. Freeze
     // the cache before copying it, then discard transactions whose producer
     // threads did not survive in the child. Do not change the parent's cache.
+#if defined(__loongarch__) && defined(NATIVE_BRIDGE_GUEST_ARCH_ARM64)
+    PreparePersistentCodeCacheForFork();
+    PrepareFallbackMonitorForFork();
+#endif
+#if defined(__loongarch__)
+    // A vanished thread may otherwise leave the wrapped-host-call registry
+    // locked in the child. Freeze its map as well as the translation cache.
+    // Registration and dispatch release this lock before entering guest/host
+    // code or acquiring the translation-cache publication lock.
+    PrepareHostCallsForFork();
+    // Add() locks before checking the process identity. Resetting executable
+    // regions in the child cannot repair a mutex inherited from a vanished
+    // installing thread. Code installation releases the pool lock before
+    // publishing in TranslationCache, so preserve that order here too.
+    auto* code_pool = GetDefaultCodePoolInstance();
+    code_pool->PrepareForFork();
+#endif
     cache->PrepareForFork();
     // Memory is *not* shared with the child.
     // Run the child on the same host stack as the parent. Thus, can use host local variables.
@@ -153,6 +176,14 @@ pid_t CloneGuestThread(GuestThread* thread,
     long pid = CloneSyscall(flags & ~CLONE_SETTLS, 0, parent_tid, 0, child_tid);
     int saved_errno = errno;
     cache->FinishFork(pid == 0);
+#if defined(__loongarch__)
+    code_pool->FinishFork();
+    FinishHostCallsFork();
+#endif
+#if defined(__loongarch__) && defined(NATIVE_BRIDGE_GUEST_ARCH_ARM64)
+    FinishFallbackMonitorFork(pid == 0);
+    FinishPersistentCodeCacheFork(pid == 0);
+#endif
     if (pid == 0) {
       // Child, reset thread table.
       ResetCurrentGuestThreadAfterFork(thread);

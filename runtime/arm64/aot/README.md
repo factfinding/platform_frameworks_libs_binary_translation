@@ -1,0 +1,313 @@
+# ARM64 → LoongArch64 mapped AOT
+
+This is a file-backed AOT path alongside the existing Lite JIT and interpreter.
+The LA64 product enables the system broker by default; a same-UID private adapter
+is also available for development. It uses Berberis's own decoder, analyses, register allocation and
+instruction lowering. It does not contain Apple code or depend on Rosetta.
+
+## Components
+
+- `GuestCodeView` separates guest virtual addresses from immutable input bytes.
+  Every LA64 decode/analysis/emission pass uses this view when supplied. Existing
+  JIT callers can continue reading live guest memory. Offline compilation requires
+  an explicit target HWCAP and symbolic references and rejects profiling counters.
+- `lite_codegen_options.h` is the single ordered option schema shared by the
+  persistent JIT cache and AOT compatibility key. `runtime_image_identity.h`
+  supplies the common runtime build-ID/helper-address provenance check.
+- `compiler.cc` reads an ARM64 ELF snapshot, discovers roots from its entry,
+  function symbols and explicit entry addresses, then follows direct successors.
+  Each unit is independently callable and includes the complete analysis window.
+  Unsupported roots stay with the JIT/interpreter. A supported prefix can still
+  be emitted. No guest constructors or instructions run in the compiler.
+- `format.cc` defines compatibility, checked I/O, identity and the LA64 binding
+  load encoder. File/index/count offsets are 64 bit. Unit offsets are local to a
+  code window. Code windows are appended as needed; there is no aggregate code
+  size or speculative installation quota.
+- `loader.cc` maps the index read-only. A first lookup maps the containing code
+  window directly from the file as RX, with a separate private anonymous RW
+  binding table. The kernel can reclaim clean code pages. Binding and recovery
+  registration happen only for requested units. The anonymous JIT code pool is
+  not charged or populated with copies of AOT machine code.
+- `runtime.cc` resolves file-backed executable PCs, validates the entire source
+  dependency window and returns a code piece through the existing translation
+  ownership/invalidation/publication protocol. Misses leave the JIT path intact.
+- `service.cc` provides an independent same-UID Unix socket service and a manual
+  compiler command. The client sends a descriptor and a profile, never output
+  paths or process pointers. One forked worker builds at a time. Staging files
+  become read-only and are atomically renamed only after complete generation and
+  syncing. A store lock permits safe restart after a stale socket is left behind.
+
+## App-owned extracted and downloaded libraries
+
+The system runtime automatically classifies a file-backed executable source owned
+by the current app UID as a private source. Discovery occurs on first translation
+lookup, including Native Bridge APK extraction paths and downloaded ELF libraries;
+there is no directory scan, path registration or app integration requirement.
+Only regular read-only descriptors are accepted. Peer credentials, exact file
+ownership and current installed UID membership are checked by the broker. Normal
+app UIDs (including their Android user prefix) are supported; isolated/system UIDs
+and anonymous or non-ELF mappings keep their existing fallback path.
+
+`private_service.cc` maintains a separate asynchronous pipeline. A nobody worker
+copies the file, hashes it, rereads the original and checks inode timestamps/size
+for stability. The broker then closes every writable snapshot descriptor and
+passes a read-only snapshot to the compiler. Original source identity and package
+generation are checked again before publication. No guest code is executed.
+A moving source or failed job leaves the consumer on JIT and is retried with
+backoff; copying/hashing/compilation never run in the foreground consumer or the
+broker request handler. Loader content and live analysis-window validation still
+apply, including the existing guest mapping/invalidation protocol. Already
+executing frames and immutable code mappings are not forcibly unmapped.
+
+Private namespaces use the full UID plus a digest of its registered installed
+source identities. Package replacement, removal and UID recycling invalidate the
+old namespace. Artifacts are keyed by full-file SHA-256 and compiler/runtime
+configuration within that namespace. A bounded metadata identity lookup points
+to the content artifact: a new path/inode is first snapshotted in the background,
+then identical content reuses the same artifact without recompilation. It may
+therefore use JIT on its first execution at a new identity. Changed content gets
+a new artifact; stale aliases cannot match its changed kernel file identity.
+Private output is never shared with another UID or promoted to installed-APK trust.
+APK extractions currently use this private pipeline, not cross-store deduplication.
+
+The broker owns mode-0700 directories and mode-0400 published files. Consumers
+receive only read-only artifact FDs. The source app can continue owning/writing its
+cache files; it cannot edit the broker's snapshots or outputs. SELinux source rules
+add descriptor use/read/getattr only, without app-data directory traversal/open.
+Kernel denials remain authoritative and fall back to JIT; no security mode changes.
+fs-verity uses the same auto/off publication policy as installed-package AOT.
+
+There is one private worker, at most 64 queued descriptors (4 queued per UID), a
+30-second failed-source backoff, a 300-second CPU limit and a 2-GiB per-worker
+writable-data memory limit (preserving Android CFI address reservations). Snapshot creation preserves a 256-MiB free-disk reserve.
+These are job/control resource protections, not a 64-MiB aggregate AOT code limit;
+resource-limited sources continue through JIT. Long-term disk-pressure eviction
+and adaptive merging of newly discovered entry roots remain separate work.
+
+## Binding and invalidation contract
+
+A recorded four-instruction `Li` is rewritten offline to:
+
+```
+pcalau12i rd, binding_page_delta
+ld.d     rd, rd, binding_page_offset
+nop
+nop
+```
+
+The encoded displacement depends only on the code-window layout. The on-disk
+machine code contains no app PCs, dispatch slot pointers or runtime ASLR addresses.
+The loader fills bindings from symbolic guest offsets, dispatch slots/table, and
+runtime-image-relative helper/data offsets. A nonmatching runtime build ID,
+codegen profile or target HWCAP rejects the artifact. The worker must dynamically
+link the same `libberberis_arm64.so` as its consumers; rebuilding that DSO invalidates
+old artifacts, including after code layout changes.
+
+The source digest is checked in bounded-size reads. Each requested unit additionally
+requires matching backing-file identity, a read-only executable source mapping,
+identical live/file/snapshot bytes, intact code checksum and a current invalidation
+epoch. The full analysis window participates in invalidation, even when the emitted
+region stops earlier. Guest remaps, source changes and configuration mismatches
+fall back to JIT. Publication remains inside `TranslationCache`; a concurrent
+invalidator can reject a prepared result.
+
+Normal fork inherits immutable code and private COW bindings. The existing libc
+and raw guest-fork hooks also quiesce the AOT registry. The combined libc hooks
+are registered when the runtime is loaded, before Zygote's first fork, even if
+no guest translation or persistent-cache access has occurred. Lazy registration
+alone would leave that first child with the parent's AOT PID and force JIT for
+its entire lifetime. A fresh-exec/cold-fork regression covers this ordering.
+A different-PID `CLONE_VM`
+caller bypasses it. Mapped executable windows and recovery addresses are retained
+for process lifetime, like current JIT code allocations. Deleting a disk artifact
+must not unmap code used by active frames or signal recovery. Reclaiming virtual
+mappings will require a separate quiescence protocol.
+
+## Android system integration
+
+The product includes `berberis_aot`, `berberis_aot_worker`, the platform-signed
+privileged `BerberisAotManager`, and its permission allowlist. `berberis_aot.rc`
+starts the broker at `post-fs-data`, under UID 1000 with only SETUID/SETGID.
+Android init owns `/dev/socket/berberis_aot` and restarts a failed service.
+The repository `/data/misc/berberis-aot` is mode 0700. Consumers receive read-only
+artifact descriptors over authenticated SOCK_SEQPACKET/SCM_RIGHTS IPC; they never
+traverse the repository. A lookup waits at most 20 ms for the broker response,
+not for compilation, then continues with JIT on a miss or unavailable service.
+
+The package manager component is a persistent system application with no UI. Its
+owner-user process registers PackageManager `PackageMonitor` callbacks for all
+users and runtime receivers for user events. Package changes use the platform
+callback channel instead of depending on the general broadcast queue. It wakes on locked/normal boot, package add/replace/remove/change,
+user changes and coordinator restart. It debounces work through JobScheduler and also
+reconciles every 15 minutes. It queries PackageManager for all installed users,
+split APKs and extracted libraries; broadcast extras are not trusted inventory.
+A full snapshot of UID/path memberships is persisted atomically by the broker.
+Shared UIDs and multiple users retain an artifact until its source loses its last
+membership. Every request also checks the current installed pathname/inode, so a
+replaced source is rejected even before its package event arrives. A restart
+reloads the snapshot; stale source identities and orphan artifacts are collected.
+Unlinking an old artifact does not unmap executable code in an existing process.
+
+Sources can be standalone ARM64 ELFs or stored, 4 KiB-aligned ARM64 library slices
+inside APKs. APK entries are compiled without extraction and identified by the
+container inode plus offset/length. Digests cover the ELF slice. Compressed native
+libraries use the package installer's extracted ELF paths. Source paths are
+restricted to `/data/app`, `/system`, `/system_ext`, `/product`, `/vendor` and
+`/apex`; adopted-storage paths currently fall back to JIT.
+
+Compilation is serialized in a separate executable, dynamically linked to the
+same runtime DSO as its consumers. The child drops to UID/GID 65534, clears
+permitted/effective/inheritable/ambient capabilities, enables no-new-privileges,
+disables dumpability/core files and applies a 300-second CPU budget. It only
+receives source/output fds. SELinux gives it no repository traversal/open or
+execution permission. The broker validates current package identity again after
+compilation, syncs, closes all writable descriptors, optionally enables verity,
+changes the artifact to 0400, atomically publishes it and syncs the directory.
+Compiler failure, disk exhaustion or a missing service leave execution on JIT.
+The system store accepts only its current system-owned codegen/HWCAP profile;
+process-local experimental profiles fall back to JIT or the private adapter. This
+prevents consumers from generating arbitrary profile variants in a shared store.
+Pending compilation metadata is bounded to 1024 jobs; excess demand uses JIT and
+can be retried by demand or the next reconciliation. This is not an artifact
+capacity limit, and the deduplication set contains only queued/active work.
+
+`system/sepolicy/private/berberis_aot.te` defines separate broker/worker domains,
+source access, the socket, read-only consumer mappings and fs-verity ioctl
+allowlists. `coredomain.te` adds narrowly scoped `/vendor/app` source-reading
+exceptions, like the existing ART compiler. Sensitive domains that cannot execute
+data files, isolated applications and SDK sandboxes retain their existing
+restrictions and use JIT. Build the platform policy with the product; merely
+copying the executable onto an older enforcing image is insufficient.
+
+### Automatic SELinux adaptation
+
+SELinux always follows the system's existing mode. There is no translator
+`selinux=off` override, and no call to setenforce, policy loading, domain
+relabeling or filesystem remounting. Disabled and Permissive systems can use
+both AOT and JIT with the same UID, source-validation and file-permission checks.
+Enforcing systems additionally apply the installed platform policy. Failed AOT
+access/mapping uses the existing JIT fallback, which must also be permitted by
+the system policy. No denied file is copied into executable memory to bypass it.
+
+`berberis_aot selinux-status` prints a read-only diagnostic snapshot. The broker,
+worker and private compiler/service log their startup mode to logcat and stderr;
+consumers log once per process to logcat, including after a supported fork.
+`selinux=disabled|permissive|enforcing|unknown`, `scope=global`,
+`policy=follow-system`, `mode_change=never` and `detect_errno` describe the
+observation. Global Enforcing is not proof that an individual domain is enforcing.
+Detection reads a verified selinuxfs enforce file at the Android standard or
+legacy mount. A missing mount is only Disabled when readable `/proc/filesystems`
+also confirms selinuxfs is absent. Hidden mounts, permission/I/O errors and
+malformed values produce Unknown; they do not prevent translation or relax checks.
+Consumer permissions are not expanded merely to obtain diagnostics.
+
+EACCES/EPERM at system connection, source/private-artifact open, index mapping or
+code-window mapping logs the operation and JIT fallback, at most once per
+operation per process. These failures resample the current mode, preserve errno,
+and are not falsely attributed to SELinux: DAC and noexec mounts can also deny
+access. The diagnostic mode is never used to authorize an operation and is not
+polled on every translated block. fs-verity auto/off remains independent.
+
+`AotSelinuxTest.*` covers all four observations, hidden mounts, unavailable or
+malformed interfaces, permission errors, mode changes, errno preservation and
+bounded logging without changing the test machine's security mode. The test
+module is already included in `runtime/arm64/TEST_MAPPING`.
+
+### Optional fs-verity
+
+`persist.berberis.aot_fs_verity` defaults to `auto`; set it to `off` to skip
+verity for new publications. `BERBERIS_AOT_FS_VERITY` overrides the property for
+private tests. The setting is reread for each publication, without restarting the
+broker. Use `setprop persist.berberis.aot_fs_verity auto` to restore probing.
+
+Auto tries the actual target inode, covering kernel, filesystem and superblock
+support. Only EOPNOTSUPP, ENOTTY and ENOSYS select ordinary read-only publication.
+Permission, integrity, space and invalid-argument errors fail that publication;
+they are not interpreted as absence of support. The Merkle block size is set
+explicitly to the smaller of the host page and filesystem block sizes. No kernel
+configuration-file parser, filesystem conversion, partition formatting or
+libfsverity command-line dependency is required.
+
+A broker-owned metadata marker records whether an artifact was sealed. A sealed
+artifact must still pass FS_IOC_MEASURE_VERITY on use, even after switching to
+`off`; loss of its protected state cannot silently downgrade it. fs-verity
+provides immutability and page-in integrity, not publisher authentication by
+itself. Trust in the artifact producer comes from the UID/SELinux/descriptor
+boundary and repository ownership. Without verity, source/configuration/index/
+code validation and this access-control boundary remain in place, but there is
+no kernel Merkle-tree checking of later disk reads. Late corruption of an already
+mapped verity page can cause SIGBUS; this is not a transparent recovery guarantee.
+
+The old 64 MiB JIT-cache installation setting does not constrain this repository
+or its file-backed mappings. The 8 MiB package manifest bound limits control
+metadata only. Disk space, address space, binding metadata and CPU resources are
+still finite; there is no claim of unlimited resources. Old source/build entries
+are collected, but disk-pressure LRU policy and virtual-mapping reclamation remain
+future work.
+
+## Build and private development
+
+Build `libberberis_arm64`, `berberis_aot`, `berberis_aot_worker`,
+`BerberisAotManager`, `selinux_policy`, and
+`berberis_runtime_arm64_loongarch64_tests` with the LA64 product configuration.
+The compiler tool is a separate binary dynamically linked to the runtime DSO.
+
+Run the service under the **same UID** as the consuming process, using a private
+mode-0700 directory. For a private candidate test, place the tool and candidate DSO
+in a private test directory and set `LD_LIBRARY_PATH` to it for both processes.
+
+```
+berberis_aot serve /absolute/private/store
+# Or generate synchronously before launching the application:
+berberis_aot compile /absolute/input.so /absolute/private/store [ENTRY_VADDR ...]
+```
+
+`compile` defaults to the mapped hot tier with integer IR and forward links enabled.
+`--flags=NUMBER` supplies the explicit option mask from `kLiteCodegenOptions`; the
+service automatically receives the consumer's actual profile. Entry arguments are
+ELF virtual addresses, not runtime ASLR addresses or file offsets.
+
+Consumer configuration (read at process startup):
+
+- `BERBERIS_AOT_DIR` / `berberis.aot_dir`: absolute private store path; if absent,
+  use the system broker.
+- `BERBERIS_AOT_SYSTEM` / `persist.berberis.aot_system`: default enabled; `0`
+  disables system lookups and package reconciliation. It does not stop an already
+  active compiler job.
+- `BERBERIS_AOT_SYSTEM_SOCKET`: process-only socket override for isolated tests.
+- `BERBERIS_AOT_DIAGNOSTICS=1` / `berberis.aot_diagnostics=1`: bounded hit diagnostics.
+- Existing `BERBERIS_MODE=lite-translate-or-interpret` and tier options still apply.
+- `BERBERIS_CODE_CACHE=0` can isolate AOT from the old persistent JIT cache in tests.
+  Existing installations and properties are not changed automatically.
+
+The application does not wait for a service compilation. It continues through JIT;
+subsequent missing entries or later processes can consume the completed artifact.
+A missing/busy/crashed service cannot make otherwise supported code unexecutable.
+Remove a private AOT directory setting and set `BERBERIS_AOT_SYSTEM=0` before
+launching a consumer to bypass both AOT adapters.
+
+## Validation and current boundaries
+
+`MappedAotTest.*` checks offline input, guest/host relocation, stale/corrupt inputs,
+analysis-window invalidation, actual deferred-state fault recovery and fresh exec.
+Set `BERBERIS_AOT_STRESS=1` for the >64 MiB generated-code test. It generates real
+machine code in multiple windows and executes the last window without mapping all
+preceding windows. `AotCrossExecTest.Child` is entered by its parent fixture; its
+standalone skip is intentional. Keep the full existing runtime suite and separate
+persistent-cache cross-exec test in regression validation.
+
+`AotVerityTest.*` covers policy parsing, precise unsupported-error classification
+and actual ioctl behavior. To require positive kernel enforcement, set
+`BERBERIS_AOT_TEST_DIRECTORY` to an isolated verity-capable test filesystem and
+`BERBERIS_AOT_TEST_REQUIRE_VERITY=1`. `AotTransportTest.*` checks truncation rejection
+and close-on-exec received descriptors. APK slice execution and unlinking live
+artifacts are included in `MappedAotTest.*`.
+
+Version 1 deliberately uses independently callable regions, not bundle-wide state
+sharing. Anonymous or continuously modified guest code, unresolved indirect targets and
+unrecognized instructions continue through JIT. The private same-UID adapter is
+not a security boundary against that UID. The system broker is trusted to validate
+and publish compiler output; SELinux constrains the unprivileged compiler, but
+this is not a proof that the compiler and loader are free of bugs. Whole-app
+performance, enforcing-policy runtime validation and long-running resource
+behavior must be measured separately from the correctness tests.

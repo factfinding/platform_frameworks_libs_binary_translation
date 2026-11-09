@@ -22,17 +22,108 @@
 #include "berberis/assembler/machine_code.h"
 #include "berberis/base/config.h"
 #include "berberis/guest_state/guest_addr.h"
+#include "berberis/lite_translator/guest_code_view.h"
+#include "berberis/lite_translator/translation_metrics.h"
 #include "berberis/runtime_primitives/host_code.h"
 #include "berberis/runtime_primitives/runtime_library.h"
 
 namespace berberis {
 
+struct TranslationDiagnostics;
+struct FpHelperSharingContext;
+
 struct LiteTranslateParams {
+  // When provided, all decode/analysis/emission passes read this immutable
+  // snapshot. Omission retains the existing live-memory JIT adapter.
+  std::optional<GuestCodeView> source;
+  // Explicit execution-target features for standalone compilation. The legacy
+  // JIT adapter may omit this to select the current host's capabilities.
+  std::optional<uint64_t> target_hwcap;
+  // Emit address placeholders and CodeReferences without consulting the global
+  // dispatch directory. The artifact builder resolves runtime-image provenance.
+  bool symbolic_references = false;
   GuestAddr end_pc = GetGuestAddrRangeEnd();
   bool allow_dispatch = true;
   bool enable_reg_mapping = true;
   bool enable_guest_memory = true;
+  // LoongArch LBT flag computation, additionally gated by host HWCAP.
+  // Disable for software-path differential tests and performance comparisons.
+  bool enable_lbt = true;
+  // Reuse arithmetic flags in mapped regions with known entry edges.
+  // Architectural flags still write through. Disable for differential checks.
+  bool enable_lbt_conditions = true;
+  // Extend flag reuse only through audited, flag-preserving integer lowerings.
+  bool enable_lbt_flag_spans = true;
+  // Branchless cheap select/alias forms in the mapped tier; independently testable.
+  bool enable_branchless_select = true;
   bool enable_self_profiling = false;
+  // Experimental integer IR spans; the runtime opts in only for hot upgrades.
+  bool enable_integer_ir = false;
+  // Private validation only until full instruction/effect coverage is accepted.
+  bool enable_unified_native = false;
+  // Experimental generic RegionIR optimization, separately keyed in AOT/JIT artifacts.
+  bool enable_region_optimization = false;
+  bool enable_machine_ir = false;
+  bool enable_machine_scheduling = false;
+  // Proven input classes remove redundant FP guards; precise fallbacks remain.
+  bool enable_fp_class_analysis = true;
+  bool enable_live_range_splitting = false;
+  bool enable_shared_fp_helpers = true;
+  // Restrict sharing to large guarded leaves reused by distinct regions.
+  // Disable only for explicit forced-sharing tests/experiments.
+  bool enable_fp_helper_cost_model = true;
+  // Per-artifact planning state, not serialized. Null uses bounded JIT history;
+  // symbolic translation without an explicit context conservatively stays local.
+  FpHelperSharingContext* fp_helper_sharing_context = nullptr;
+  // Value-numbered pure integer spans with liveness and bounded allocation.
+  bool enable_value_ir = true;
+  // Mixed integer/memory/FP lifetimes, forward joins and simple backedges,
+  // with architectural checkpoints and bounded allocation.
+  bool enable_extended_value_ir = true;
+  // General dataflow improvements, independently disabled for attribution.
+  bool enable_value_cse = true;
+  bool enable_value_splitting = true;
+  bool enable_loop_joins = true;
+  bool enable_fp_bridges = true;
+  bool enable_fast_value_analysis = true;
+  bool enable_expanded_value_ops = true;
+  bool enable_unified_fp_values = true;
+  bool enable_fp_value_preservation = true;
+  bool enable_value_edge_moves = true;
+  bool enable_compact_dispatch = true;
+  // Pure integer SIMD dataflow inside IR spans.
+  // Independent control for differential tests; ignored unless integer IR is on.
+  bool enable_simd_ir = true;
+  // Ordered FP effect nodes reuse the existing lowering without fast-math.
+  bool enable_fp_ir = true;
+  // Audited full-width FP spans share control state and defer cached results.
+  bool enable_fp_spans = true;
+  // Reuse successful normal-or-zero input checks until a cached value changes.
+  bool enable_fp_guard_reuse = true;
+  // Coalesce cached GPR/SIMD writes within audited IR spans in the hot tier.
+  bool enable_deferred_writeback = true;
+  // Permit ordinary memory IR to retain dirty registers using fault snapshots.
+  // Disable to require synchronization before every potentially faulting access.
+  bool enable_recovery_snapshots = true;
+  // Ordinary integer memory nodes preserve unaffected integer facts.
+  bool enable_memory_ir = true;
+  // Fold known address operands and reuse identical consecutive addresses.
+  bool enable_address_folding = true;
+  // Connect conditional forward edges within an analyzed mapped region.
+  bool enable_forward_links = false;
+  // Collect independently callable hot regions, including call continuations,
+  // inside the same validated source window. Each retains its own entry loads.
+  bool enable_region_bundles = false;
+  // Direct IR and audited legacy effects. Disable to validate against the
+  // emitting analyzer; runtime keeps direct analysis enabled.
+  bool use_direct_integer_ir_analysis = true;
+  // Thread-local RET target -> live dispatch-slot cache. No cached code pointer
+  // can bypass invalidation or a pending-signal check. Independent A/B switch.
+  // Experimental: measured neutral/regressive on 3A6000; opt in only.
+  bool enable_return_cache = false;
+  TranslationMetrics* metrics = nullptr;
+  // Opt-in compile diagnostics; never serialized as a codegen option.
+  TranslationDiagnostics* diagnostics = nullptr;
   uint32_t* counter_location = nullptr;
   uint32_t counter_threshold = config::kGearSwitchThreshold;
   HostCode counter_threshold_callback =
@@ -42,6 +133,15 @@ struct LiteTranslateParams {
 std::tuple<bool, GuestAddr> TryLiteTranslateRegion(GuestAddr start_pc,
                                                    MachineCode* machine_code,
                                                    LiteTranslateParams params);
+
+#if defined(__loongarch__)
+// The returned end bounds all emitted guest ranges. MachineCode::entry_points
+// describes the root and secondary entries; every generated edge still uses
+// the normal dispatch/invalidation protocol.
+std::tuple<bool, GuestAddr> TryLiteTranslateRegionBundle(GuestAddr start_pc,
+                                                         MachineCode* machine_code,
+                                                         LiteTranslateParams params);
+#endif
 
 }  // namespace berberis
 

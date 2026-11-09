@@ -14,13 +14,17 @@
  * limitations under the License.
  */
 
+#include <asm/hwcap.h>
+#include <pthread.h>
 #include <signal.h>
+#include <sys/auxv.h>
 #include <sys/mman.h>
 #include <sys/ucontext.h>
 #include <unistd.h>
 
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
@@ -921,6 +925,56 @@ TEST(LoongArch64RuntimeLibraryTest, LiteTranslatesTestAndBranch) {
   EXPECT_EQ(GetInsnAddr(x63_state.cpu), ToGuestAddr(kTbnzX63Code.data() + 2));
 }
 
+TEST(LoongArch64RuntimeLibraryTest, TestAndBranchAllBitsPreserveCachedSources) {
+  InitHostEntries();
+  for (bool mapped : {false, true}) {
+    for (unsigned rt : {0u, 20u, 31u}) {
+      for (unsigned bit = 0; bit < 64; ++bit) {
+        for (bool nonzero : {false, true}) {
+          SCOPED_TRACE(testing::Message() << "mapped=" << mapped << " rt=" << rt << " bit=" << bit
+                                          << " nonzero=" << nonzero);
+          // Repeated ORR XZR,XZR,Xrt reads make the tested source profitable
+          // to cache without changing any architectural register. The taken
+          // edge exits beyond the translated span; the NOP falls through.
+          std::array<uint32_t, 8> words;
+          words.fill(0xaa0003ffu | (rt << 16));
+          words[4] = 0x36000000u | (uint32_t{nonzero} << 24) | ((bit & 32) << 26) |
+                     ((bit & 31) << 19) | (4u << 5) | rt;
+          words[5] = 0xd503201f;
+          const GuestAddr pc = ToGuestAddr(words.data());
+          MachineCode code;
+          LiteTranslateParams params;
+          params.end_pc = pc + 6 * 4;
+          params.allow_dispatch = false;
+          params.enable_reg_mapping = mapped;
+          auto [ok, end] = TryLiteTranslateRegion(pc, &code, params);
+          ASSERT_TRUE(ok);
+          ASSERT_EQ(end, params.end_pc);
+          ScopedExecRegion exec(&code);
+          const uint64_t mask = uint64_t{1} << bit;
+          for (uint64_t value :
+               {uint64_t{0}, mask, ~mask, ~uint64_t{0}, uint64_t{1} << ((bit + 1) % 64)}) {
+            ThreadState state{};
+            for (unsigned r = 0; r < 31; ++r) state.cpu.x[r] = 0x123456789abcdef0ULL + r;
+            if (rt != 31) state.cpu.x[rt] = value;
+            state.cpu.sp = 0xfedcba9876543210ULL;
+            state.cpu.flags = 0xb;
+            state.cpu.insn_addr = pc;
+            const CPUState initial = state.cpu;
+            SetResidence(state, kOutsideGeneratedCode);
+            berberis_RunGeneratedCode(&state, AsHostCode(exec.GetHostCodeAddr()));
+            const bool set = rt != 31 && (value & mask) != 0;
+            EXPECT_EQ(state.cpu.insn_addr, pc + (set == nonzero ? 8 : 6) * 4);
+            EXPECT_EQ(memcmp(state.cpu.x, initial.x, sizeof(initial.x)), 0);
+            EXPECT_EQ(state.cpu.sp, initial.sp);
+            EXPECT_EQ(state.cpu.flags, initial.flags);
+          }
+        }
+      }
+    }
+  }
+}
+
 TEST(LoongArch64RuntimeLibraryTest, LiteTranslatesBranchWithLink) {
   // bl +8; the link register receives the address after BL.
   constexpr std::array<uint32_t, 3> kGuestCode = {0x9400'0002, 0xd280'0020, 0xd280'0040};
@@ -1100,6 +1154,15 @@ TEST(LoongArch64RuntimeLibraryTest, LiteIndirectDispatchLinksCachedRegion) {
   EXPECT_EQ(GetInsnAddr(state.cpu), exit_pc);
 
   cache->InvalidateGuestRange(target_pc, target_pc + sizeof(uint32_t));
+  ASSERT_TRUE(cache->SetStop(target_pc));
+  state.cpu.x[0] = 17;
+  state.cpu.x[5] = target_pc | UINT64_C(0xabcd000000000000);
+  SetInsnAddr(state.cpu, source_pc);
+  SetResidence(state, kOutsideGeneratedCode);
+  berberis_RunGeneratedCode(&state, AsHostCode(source_exec.GetHostCodeAddr()));
+  EXPECT_EQ(state.cpu.x[0], 17u);  // Re-read the invalidated slot, never a stale host entry.
+  EXPECT_EQ(GetInsnAddr(state.cpu), state.cpu.x[5]);
+  cache->TestingClearStop(target_pc);
 }
 
 TEST(LoongArch64RuntimeLibraryTest, LiteTranslatesShiftedIntegerOperations) {
@@ -1955,6 +2018,15 @@ TEST(LoongArch64RuntimeLibraryTest, LiteTranslatesMteTagAndZero) {
   EXPECT_EQ(state.cpu.x[2], ToGuestAddr(memory.data() + 48) | kTag);
 }
 
+TEST(LoongArch64RuntimeLibraryTest, LiteMteTwoGranulesStartAtSixteenByteBoundary) {
+  constexpr std::array<uint32_t, 1> words{0xd9e00820};  // STZ2G x0,[x1].
+  alignas(32) std::array<uint8_t, 64> data;
+  data.fill(0xa5);
+  ThreadState state{};
+  state.cpu.x[1] = ToGuestAddr(data.data() + 16);
+  TranslateAndRun(words, &state);
+  for (unsigned i = 0; i < 64; ++i) EXPECT_EQ(data[i], i >= 16 && i < 48 ? 0u : 0xa5u) << i;
+}
 TEST(LoongArch64RuntimeLibraryTest, LiteMteZeroStoresHaveRecoveryPoints) {
   // stzg x0, [x1]; stz2g x0, [x2]
   constexpr std::array<uint32_t, 2> kGuestCode = {0xd960'0820, 0xd9e0'0840};
@@ -2316,7 +2388,8 @@ TEST(LoongArch64RuntimeLibraryTest, LiteCachesWriteThroughVectorAccumulator) {
     }
     return count;
   };
-  EXPECT_EQ(count_vector_loads(uncached_code), 15u);
+  // Both the LSX path and its outlined exceptional path reload three sources.
+  EXPECT_EQ(count_vector_loads(uncached_code), 30u);
   EXPECT_EQ(count_vector_loads(cached_code), 3u);
 
   ThreadState state{};
@@ -2595,7 +2668,7 @@ TEST(LoongArch64RuntimeLibraryTest, LiteTbl16BMatchesInterpreterWithAliasedIndex
   }
 }
 
-TEST(LoongArch64RuntimeLibraryTest, LiteTblRejectsWideningAndNarrowingArithmetic) {
+TEST(LoongArch64RuntimeLibraryTest, LiteTblDoesNotMisdecodeWideningAndNarrowingArithmetic) {
   // The four TBL lengths share all fixed bits except bit 21 with SADDL2,
   // SSUBL2, ADDHN2 and SUBHN2. The old mask translated ADDHN2 0x4e2440a6
   // as a table lookup, corrupting AV1 reconstruction pixels.
@@ -2610,8 +2683,23 @@ TEST(LoongArch64RuntimeLibraryTest, LiteTblRejectsWideningAndNarrowingArithmetic
         params.allow_dispatch = false;
         params.enable_reg_mapping = mapping;
         auto [success, stop] = TryLiteTranslateRegion(pc, &code, params);
-        EXPECT_FALSE(success) << std::hex << guest_code[0];
-        EXPECT_EQ(stop, pc);
+        {
+          // All four now have their own lowering. Check their arithmetic
+          // result, preserving this regression against accidental TBL routing.
+          ASSERT_TRUE(success);
+          ASSERT_EQ(stop, params.end_pc);
+          ScopedExecRegion exec(&code);
+          ThreadState reference{}, actual{};
+          for (unsigned reg = 0; reg < 32; ++reg)
+            reference.cpu.v[reg] = (__uint128_t{0x80ff017faacc1199ULL + reg} << 64) |
+                                   (0x0102030405060708ULL * (reg + 1));
+          reference.cpu.insn_addr = pc;
+          actual.cpu = reference.cpu;
+          SetResidence(actual, kOutsideGeneratedCode);
+          InterpretInsn(&reference);
+          berberis_RunGeneratedCode(&actual, AsHostCode(exec.GetHostCodeAddr()));
+          EXPECT_EQ(memcmp(actual.cpu.v, reference.cpu.v, sizeof(actual.cpu.v)), 0);
+        }
       }
     }
   }
@@ -2727,7 +2815,9 @@ TEST(LoongArch64RuntimeLibraryTest, LiteSshll4SMatchesInterpreter) {
 }
 
 TEST(LoongArch64RuntimeLibraryTest, LiteHotFallbackSimdFormsMatchInterpreter) {
-  constexpr std::array<uint32_t, 8> kGuestCode = {
+  // FRECPE is checked against independent ARM results in AntutuFpOracleTest;
+  // the interpreter still implements it as full-precision division.
+  constexpr std::array<uint32_t, 7> kGuestCode = {
       0x0f08'a420,  // sshll v0.8h, v1.8b, #0
       0x0f0f'a420,  // sshll v0.8h, v1.8b, #7
       0x4f08'a420,  // sshll2 v0.8h, v1.16b, #0
@@ -2735,7 +2825,6 @@ TEST(LoongArch64RuntimeLibraryTest, LiteHotFallbackSimdFormsMatchInterpreter) {
       0x0e82'7820,  // zip2 v0.2s, v1.2s, v2.2s
       0x0e84'7863,  // zip2 v3.2s, v3.2s, v4.2s (observed Unity opcode)
       0x4e22'e420,  // fcmeq v0.4s, v1.4s, v2.4s
-      0x4ea1'd820,  // frecpe v0.4s, v1.4s
   };
   constexpr std::array<std::array<__uint128_t, 4>, 3> kInputs = {{
       {MakeUint128(0x7f80'ff00'0180'fe02, 0x55aa'40c0'81ff'807e),
@@ -3385,7 +3474,7 @@ TEST(LoongArch64RuntimeLibraryTest, LiteStructMemoryHasRecoveryPoints) {
     if (insn == 0x4c40'2820 || insn == 0x4c9f'2820) {
       expected_recovery_points = 8;
     } else if (insn == 0x4c40'0820) {
-      expected_recovery_points = 4;
+      expected_recovery_points = 16;  // Word-element forms retain their scalar memory sequence.
     }
     EXPECT_EQ(exec.recovery_map().size(), expected_recovery_points);
   }
@@ -3505,6 +3594,99 @@ TEST(LoongArch64RuntimeLibraryTest, LiteTranslatesIndexedByteMemory) {
   EXPECT_EQ(memory[0], 0xf0u);
   EXPECT_EQ(state.cpu.x[2], 0xf0u);
   EXPECT_EQ(state.cpu.x[0], ToGuestAddr(memory.data() + 1));
+}
+
+TEST(LoongArch64RuntimeLibraryTest, LiteScaledAddressesPreserveTagsExtensionsAndAliases) {
+  InitHostEntries();
+  // LDR B/H/W/X and S/D/Q register-offset forms, with Rm/option/Rn/Rt unset.
+  constexpr std::array<uint32_t, 7> kLoads = {
+      0x3860'0800, 0x7860'0800, 0xb860'0800, 0xf860'0800, 0xbc60'0800, 0xfc60'0800, 0x3ce0'0800};
+  constexpr std::array<uint32_t, 7> kShifts = {0, 1, 2, 3, 2, 3, 4};
+  constexpr std::array<std::array<uint32_t, 3>, 6> kRegisters = {
+      {{0, 1, 2}, {31, 1, 2}, {0, 31, 2}, {0, 1, 0}, {0, 1, 1}, {0, 0, 2}}};
+  for (bool mapped : {false, true}) {
+    for (size_t shape = 0; shape < kLoads.size(); ++shape) {
+      for (bool store : {false, true}) {
+        for (uint32_t option : {2u, 3u, 6u, 7u}) {
+          for (uint32_t scaled : {0u, 1u}) {
+            for (auto regs : kRegisters) {
+              const auto [rn, rm, rt] = std::tuple{regs[0], regs[1], regs[2]};
+              // When base == index, choose 2 * base == the target address.
+              if (rn == rm && (scaled || (option != 3 && option != 7))) continue;
+              alignas(16) std::array<uint8_t, 512> memory;
+              for (size_t i = 0; i < memory.size(); ++i) memory[i] = i * 17 + 0x81;
+              auto expected_memory = memory;
+              const uint32_t shift = scaled ? kShifts[shape] : 0;
+              const int64_t offset = rm == 31 || rn == rm ? 0 : (option >= 6 ? -3 : 3);
+              const size_t position = 256 + offset * (int64_t{1} << shift);
+              const uint64_t address = ToGuestAddr(memory.data() + 256);
+              constexpr uint64_t kTag = 0xab00'0000'0000'0000ULL;
+              ThreadState state{};
+              for (size_t i = 0; i < 31; ++i) state.cpu.x[i] = 0xfedc'ba98'7654'3210ULL + i;
+              for (size_t i = 0; i < 32; ++i) state.cpu.v[i] = MakeUint128(i + 0x1234, UINT64_MAX);
+              if (rn == 31)
+                state.cpu.sp = address | kTag;
+              else
+                state.cpu.x[rn] = (rn == rm ? address / 2 : address) | kTag;
+              if (rm != 31 && rm != rn) {
+                // W extensions must ignore dirty high bits, including SXTW.
+                state.cpu.x[rm] = (option == 2 || option == 6)
+                                      ? 0xdead'beef'0000'0000ULL | uint32_t(offset)
+                                      : uint64_t(offset);
+              }
+              auto expected = state.cpu;
+              const bool simd = shape >= 4;
+              const size_t bytes = size_t{1} << kShifts[shape];
+              if (store) {
+                __uint128_t value = simd ? state.cpu.v[rt] : state.cpu.x[rt];
+                memcpy(expected_memory.data() + position, &value, bytes);
+              } else {
+                __uint128_t value = 0;
+                memcpy(&value, memory.data() + position, bytes);
+                if (simd)
+                  expected.v[rt] = value;
+                else
+                  expected.x[rt] = static_cast<uint64_t>(value);
+              }
+              // Repeated source reads make caching eligible before the final
+              // access, including when the load overwrites the base or index.
+              const uint32_t read_base = 0x9100'0014 | (rn << 5);   // add x20,Rn/SP,#0
+              const uint32_t read_index = 0x8b1f'0015 | (rm << 5);  // add x21,Rm/ZR,xzr
+              const uint32_t access = (kLoads[shape] ^ (store ? 0x0040'0000 : 0)) | (rm << 16) |
+                                      (option << 13) | (scaled << 12) | (rn << 5) | rt;
+              const std::array<uint32_t, 5> guest = {
+                  read_base, read_index, read_base, read_index, access};
+              expected.x[20] = rn == 31 ? state.cpu.sp : state.cpu.x[rn];
+              expected.x[21] = rm == 31 ? 0 : state.cpu.x[rm];
+              GuestAddr start = ToGuestAddr(guest.data());
+              LiteTranslateParams params;
+              params.end_pc = start + sizeof(guest);
+              params.allow_dispatch = false;
+              params.enable_reg_mapping = mapped;
+              params.enable_integer_ir = mapped;
+              MachineCode code;
+              auto [ok, stop] = TryLiteTranslateRegion(start, &code, params);
+              ASSERT_TRUE(ok);
+              ASSERT_EQ(stop, params.end_pc);
+              ScopedExecRegion exec(&code);
+              // Q stores retain two halves; Q loads use one scratch vector.
+              ASSERT_EQ(exec.recovery_map().size(), shape == 6 && store ? 2u : 1u);
+              SetInsnAddr(state.cpu, start);
+              SetResidence(state, kOutsideGeneratedCode);
+              berberis_RunGeneratedCode(&state, AsHostCode(exec.GetHostCodeAddr()));
+              SCOPED_TRACE(testing::Message() << std::hex << access << " mapped=" << mapped);
+              EXPECT_EQ(memory, expected_memory);
+              for (size_t i = 0; i < 31; ++i) EXPECT_EQ(state.cpu.x[i], expected.x[i]) << i;
+              for (size_t i = 0; i < 32; ++i) EXPECT_EQ(state.cpu.v[i], expected.v[i]) << i;
+              EXPECT_EQ(state.cpu.sp, expected.sp);
+              EXPECT_EQ(state.cpu.flags, expected.flags);
+              EXPECT_EQ(GetInsnAddr(state.cpu), params.end_pc);
+            }
+          }
+        }
+      }
+    }
+  }
 }
 
 TEST(LoongArch64RuntimeLibraryTest, LiteTranslatesRegisterOffsetMemory) {
@@ -4288,6 +4470,834 @@ TEST(LoongArch64RuntimeLibraryTest, LiteAllSelectConditionsMatchInterpreter) {
   }
 }
 
+TEST(LoongArch64RuntimeLibraryTest, LiteLbtFlagsFeedConditionsAndCarry) {
+  InitHostEntries();
+  constexpr std::array<uint64_t, 8> kValues = {0,
+                                               1,
+                                               UINT64_MAX,
+                                               0x8000'0000'0000'0000ULL,
+                                               0x7fff'ffff'ffff'ffffULL,
+                                               0xdead'beef'8000'0000ULL,
+                                               0xffff'ffff,
+                                               0x7fff'ffff};
+  for (bool lbt : {false, true}) {
+    for (bool mapped : {false, true}) {
+      for (bool ir : {false, true}) {
+        for (uint32_t sf : {0u, 1u}) {
+          for (uint32_t sub : {0u, 1u}) {
+            for (uint32_t cond = 0; cond < 16; ++cond) {
+              // Repeated sources select caches. Flags from ADDS/SUBS feed ADC,
+              // conditional select, then conditional compare and another ADC.
+              const std::array<uint32_t, 8> guest = {
+                  0x9100'0034,  // add x20,x1,#0
+                  0x9100'0055,  // add x21,x2,#0
+                  0x2b02'0020 | (sf << 31) | (sub << 30),
+                  0x9a02'0023,  // adc x3,x1,x2 (must read architectural C)
+                  0x1a82'0024 | (sf << 31) | (cond << 12),
+                  0x3a42'0025 | (sf << 31) | (sub << 30) | (cond << 12),
+                  0x9a02'0026,  // adc x6,x1,x2
+                  0x1a82'0027 | (sf << 31) | (cond << 12)};
+              const GuestAddr start = ToGuestAddr(guest.data());
+              LiteTranslateParams params;
+              params.end_pc = start + sizeof(guest);
+              params.allow_dispatch = false;
+              params.enable_reg_mapping = mapped;
+              params.enable_integer_ir = ir;
+              params.enable_lbt = lbt;
+              MachineCode code;
+              auto [ok, stop] = TryLiteTranslateRegion(start, &code, params);
+              ASSERT_TRUE(ok);
+              ASSERT_EQ(stop, params.end_pc);
+              ScopedExecRegion exec(&code);
+              for (uint64_t lhs : kValues) {
+                for (uint64_t rhs : kValues) {
+                  ThreadState expected{}, actual{};
+                  expected.cpu.x[1] = lhs;
+                  expected.cpu.x[2] = rhs;
+                  expected.cpu.flags = (lhs ^ rhs) & 15;
+                  actual.cpu = expected.cpu;
+                  SetInsnAddr(expected.cpu, start);
+                  for (size_t i = 0; i < guest.size(); ++i) InterpretInsn(&expected);
+                  SetInsnAddr(actual.cpu, start);
+                  SetResidence(actual, kOutsideGeneratedCode);
+                  berberis_RunGeneratedCode(&actual, AsHostCode(exec.GetHostCodeAddr()));
+                  SCOPED_TRACE(testing::Message()
+                               << "lbt=" << lbt << " mapped=" << mapped << " ir=" << ir
+                               << " sf=" << sf << " sub=" << sub << " cond=" << cond
+                               << " lhs=" << lhs << " rhs=" << rhs);
+                  for (size_t i = 0; i < 31; ++i)
+                    EXPECT_EQ(actual.cpu.x[i], expected.cpu.x[i]) << i;
+                  EXPECT_EQ(actual.cpu.flags, expected.cpu.flags);
+                  EXPECT_EQ(GetInsnAddr(actual.cpu), params.end_pc);
+                }
+              }
+            }
+          }
+        }
+      }
+    }
+  }
+}
+
+// Independent ARM ConditionHolds oracle, with architectural no-borrow C.
+bool SelectConditionHolds(uint32_t condition, uint32_t flags) {
+  const bool n = flags & 8, z = flags & 4, c = flags & 2, v = flags & 1;
+  bool result = false;
+  switch (condition >> 1) {
+    case 0:
+      result = z;
+      break;
+    case 1:
+      result = c;
+      break;
+    case 2:
+      result = n;
+      break;
+    case 3:
+      result = v;
+      break;
+    case 4:
+      result = c && !z;
+      break;
+    case 5:
+      result = n == v;
+      break;
+    case 6:
+      result = !z && n == v;
+      break;
+    case 7:
+      return true;
+  }
+  return result != bool(condition & 1);
+}
+
+TEST(LoongArch64RuntimeLibraryTest, LiteBranchlessSelectAliasesWidthsAndConditions) {
+  InitHostEntries();
+  constexpr std::array<std::array<uint32_t, 3>, 8> kAliases = {{{0, 1, 2},
+                                                                {1, 1, 2},
+                                                                {2, 1, 2},
+                                                                {0, 1, 1},
+                                                                {0, 31, 2},
+                                                                {0, 1, 31},
+                                                                {0, 31, 31},
+                                                                {31, 1, 2}}};
+  for (bool branchless : {false, true}) {
+    for (bool mapped : {false, true}) {
+      for (uint32_t sf : {0u, 1u}) {
+        for (uint32_t kind = 0; kind < 4; ++kind) {
+          for (uint32_t condition = 0; condition < 16; ++condition) {
+            for (const auto& alias : kAliases) {
+              const auto [rd, rn, rm] = alias;
+              const uint32_t insn = 0x1a80'0000 | (sf << 31) | ((kind >> 1) << 30) |
+                                    ((kind & 1) << 10) | (condition << 12) | (rm << 16) |
+                                    (rn << 5) | rd;
+              // Repetition also checks aliases after write-through refreshes a cache.
+              const std::array<uint32_t, 3> guest = {insn, insn, insn};
+              const GuestAddr start = ToGuestAddr(guest.data());
+              LiteTranslateParams params;
+              params.end_pc = start + sizeof(guest);
+              params.allow_dispatch = false;
+              params.enable_reg_mapping = mapped;
+              params.enable_branchless_select = branchless;
+              MachineCode code;
+              auto [ok, stop] = TryLiteTranslateRegion(start, &code, params);
+              ASSERT_TRUE(ok);
+              ASSERT_EQ(stop, params.end_pc);
+              size_t branches = 0, masks = 0;
+              for (size_t offset = 0; offset < code.install_size(); offset += 4) {
+                const uint32_t host = *code.AddrAs<const uint32_t>(offset);
+                branches += (host & 0xfc00'0000u) == 0x4000'0000u;  // BEQZ
+                masks += (host & 0xffff'0000u) == 0x0013'0000u;
+              }
+              const bool cheap =
+                  condition >= 14 || (rn == rm && (rn != 31 || kind == 0 || kind == 3));
+              EXPECT_EQ(branches, branchless && mapped && cheap ? 0u : 3u);
+              // Region-entry software flags keep constant-valued choices branchy.
+              EXPECT_EQ(masks, 0u);
+              ScopedExecRegion exec(&code);
+              for (uint32_t flags = 0; flags < 16; ++flags) {
+                for (uint64_t value :
+                     std::array<uint64_t, 4>{0, 1, UINT64_MAX, 0x8000'0000'ffff'ffffULL}) {
+                  ThreadState actual{}, expected{};
+                  for (uint32_t reg = 0; reg < 31; ++reg) expected.cpu.x[reg] = value + reg;
+                  expected.cpu.flags = flags;
+                  expected.cpu.sp = 0x1234'5678'9abc'def0ULL;
+                  actual.cpu = expected.cpu;
+                  auto oracle = expected.cpu;
+                  for (size_t i = 0; i < guest.size(); ++i) {
+                    uint64_t yes = rn == 31 ? 0 : oracle.x[rn];
+                    uint64_t no = rm == 31 ? 0 : oracle.x[rm];
+                    if (kind == 1) ++no;
+                    if (kind == 2) no = ~no;
+                    if (kind == 3) no = uint64_t{0} - no;
+                    uint64_t value = SelectConditionHolds(condition, flags) ? yes : no;
+                    if (rd != 31) oracle.x[rd] = value & (sf ? UINT64_MAX : UINT32_MAX);
+                  }
+                  SetInsnAddr(expected.cpu, start);
+                  for (size_t i = 0; i < guest.size(); ++i) InterpretInsn(&expected);
+                  SetInsnAddr(actual.cpu, start);
+                  SetResidence(actual, kOutsideGeneratedCode);
+                  berberis_RunGeneratedCode(&actual, AsHostCode(exec.GetHostCodeAddr()));
+                  SCOPED_TRACE(testing::Message()
+                               << std::hex << insn << " flags=" << flags << " mapped=" << mapped
+                               << " branchless=" << branchless);
+                  for (uint32_t reg = 0; reg < 31; ++reg) {
+                    ASSERT_EQ(expected.cpu.x[reg], oracle.x[reg]) << reg;
+                    ASSERT_EQ(actual.cpu.x[reg], oracle.x[reg]) << reg;
+                  }
+                  EXPECT_EQ(actual.cpu.sp, expected.cpu.sp);
+                  EXPECT_EQ(actual.cpu.flags, flags);
+                  EXPECT_EQ(GetInsnAddr(actual.cpu), params.end_pc);
+                }
+              }
+            }
+          }
+        }
+      }
+    }
+  }
+}
+
+TEST(LoongArch64RuntimeLibraryTest, LiteBranchlessConstantChoicesWithHardwareFlags) {
+  InitHostEntries();
+  const unsigned long hwcap = getauxval(AT_HWCAP);
+  for (bool lbt : {false, true}) {
+    for (bool mapped : {false, true}) {
+      for (bool branchless : {false, true}) {
+        for (bool spans : {false, true}) {
+          for (uint32_t sf : {0u, 1u}) {
+            for (uint32_t sub : {0u, 1u}) {
+              for (uint32_t cond = 0; cond < 16; ++cond) {
+                const std::array<uint32_t, 5> guest = {
+                    0x2b02'003f | (sf << 31) | (sub << 30),
+                    0x1a9f'0020 | (sf << 31) | (cond << 12),   // csel r0,r1,zr
+                    0x1a82'03e3 | (sf << 31) | (cond << 12),   // csel r3,zr,r2
+                    0x1a9f'07e4 | (sf << 31) | (cond << 12),   // csinc r4,zr,zr
+                    0x5a9f'03e5 | (sf << 31) | (cond << 12)};  // csinv r5,zr,zr
+                const GuestAddr start = ToGuestAddr(guest.data());
+                LiteTranslateParams params;
+                params.end_pc = start + sizeof(guest);
+                params.allow_dispatch = false;
+                params.enable_reg_mapping = mapped;
+                params.enable_lbt = lbt;
+                params.enable_lbt_flag_spans = spans;
+                params.enable_branchless_select = branchless;
+                MachineCode code;
+                auto [ok, stop] = TryLiteTranslateRegion(start, &code, params);
+                ASSERT_TRUE(ok);
+                ASSERT_EQ(stop, params.end_pc);
+                size_t masks = 0;
+                for (size_t offset = 0; offset < code.install_size(); offset += 4)
+                  masks += (*code.AddrAs<const uint32_t>(offset) & 0xffff'0000u) == 0x0013'0000u;
+                bool hardware = lbt && mapped && (hwcap & HWCAP_LOONGARCH_LBT_ARM) &&
+                                (!sf || (hwcap & HWCAP_LOONGARCH_LBT_X86));
+                EXPECT_EQ(masks, branchless && hardware && cond < 14 ? (spans ? 2u : 1u) : 0u);
+                ScopedExecRegion exec(&code);
+                for (uint64_t lhs :
+                     std::array<uint64_t, 4>{0, 1, UINT64_MAX, 0x8000'0000'8000'0000ULL}) {
+                  for (uint64_t rhs : std::array<uint64_t, 3>{0, 1, UINT64_MAX}) {
+                    ThreadState expected{}, actual{};
+                    expected.cpu.x[1] = lhs;
+                    expected.cpu.x[2] = rhs;
+                    actual.cpu = expected.cpu;
+                    SetInsnAddr(expected.cpu, start);
+                    for (size_t j = 0; j < guest.size(); ++j) InterpretInsn(&expected);
+                    SetInsnAddr(actual.cpu, start);
+                    SetResidence(actual, kOutsideGeneratedCode);
+                    berberis_RunGeneratedCode(&actual, AsHostCode(exec.GetHostCodeAddr()));
+                    for (uint32_t reg = 0; reg < 31; ++reg)
+                      ASSERT_EQ(actual.cpu.x[reg], expected.cpu.x[reg]) << reg << " cond=" << cond;
+                    EXPECT_EQ(actual.cpu.flags, expected.cpu.flags);
+                    EXPECT_EQ(GetInsnAddr(actual.cpu), params.end_pc);
+                  }
+                }
+              }
+            }
+          }
+        }
+      }
+    }
+  }
+}
+
+TEST(LoongArch64RuntimeLibraryTest, LiteLbtFlagSpansAuditPreservingAndStoppingEffects) {
+  InitHostEntries();
+  // Independently assembled fixtures. Only these pure integer families carry facts.
+  const std::vector<std::vector<uint32_t>> gaps = {
+      {0xd280'00e8, 0xf2b5'79a8},  // movz/movk
+      {0x9100'2528, 0xd100'0d08},  // add/sub immediate
+      {0x8b0b'2948, 0xcb4c'1108},  // add/sub shifted register
+      {0x4a4b'2548, 0xaaeb'3148},  // eor W / orn X with rotate
+      {0xd37d'f128, 0x5303'3d28},  // lsl / ubfx
+      {0x9b0b'7d48, 0x1b0b'3148},  // mul X / madd W
+      {0xd503'201f},               // nop
+      {0x9a82'2128},               // csel (also consumes the flags)
+      {0xf940'0268},               // guest memory: stop reuse
+      {0xea0b'015f},               // ands: software flags replace LBT
+      {0xf100'013f},               // cmp #0: software flags replace LBT
+      {0xfa4b'014a}};              // ccmp: conditional hardware/software merge
+  const unsigned long hwcap = getauxval(AT_HWCAP);
+  for (bool spans : {false, true}) {
+    for (bool ir : {false, true}) {
+      for (bool lbt : {false, true}) {
+        for (uint32_t sf : {0u, 1u}) {
+          for (uint32_t sub : {0u, 1u}) {
+            for (uint32_t condition = 0; condition < 16; ++condition) {
+              for (size_t gap = 0; gap < gaps.size(); ++gap) {
+                std::vector<uint32_t> guest = {0x2b02'003f | (sf << 31) | (sub << 30)};
+                guest.insert(guest.end(), gaps[gap].begin(), gaps[gap].end());
+                guest.push_back(0x9a82'0020 | (condition << 12));
+                const GuestAddr start = ToGuestAddr(guest.data());
+                LiteTranslateParams params;
+                params.end_pc = start + guest.size() * 4;
+                params.allow_dispatch = false;
+                params.enable_guest_memory = true;
+                params.enable_reg_mapping = true;
+                params.enable_integer_ir = ir;
+                params.enable_lbt = lbt;
+                params.enable_lbt_flag_spans = spans;
+                MachineCode code;
+                auto [ok, stop] = TryLiteTranslateRegion(start, &code, params);
+                ASSERT_TRUE(ok);
+                ASSERT_EQ(stop, params.end_pc);
+                ScopedExecRegion exec(&code);
+                // One pure gap before the consumer must enable actual SETARMJ;
+                // a memory gap must leave it absent, even though loads preserve NZCV.
+                if (gap == 0 || gap == 8) {
+                  size_t count = 0;
+                  for (size_t offset = 0; offset < code.install_size(); offset += 4)
+                    if ((*code.AddrAs<const uint32_t>(offset) & ~uint32_t{0x3c1f}) == 0x0036'c000)
+                      ++count;
+                  bool enabled = gap == 0 && spans && lbt && condition < 14 &&
+                                 (hwcap & HWCAP_LOONGARCH_LBT_ARM) &&
+                                 (!sf || (hwcap & HWCAP_LOONGARCH_LBT_X86));
+                  EXPECT_EQ(count, enabled ? (sub && (condition >> 1) == 4 ? 2u : 1u) : 0u);
+                }
+                for (uint64_t lhs :
+                     std::array<uint64_t, 4>{0, 1, UINT64_MAX, 0x8000'0000'8000'0000ULL}) {
+                  uint64_t memory = lhs;
+                  ThreadState expected{}, actual{};
+                  for (uint32_t reg = 0; reg < 31; ++reg) expected.cpu.x[reg] = reg * 17;
+                  expected.cpu.x[1] = lhs;
+                  expected.cpu.x[2] = lhs ^ 1;
+                  expected.cpu.x[19] = ToGuestAddr(&memory);
+                  expected.cpu.flags = 0xf;
+                  actual.cpu = expected.cpu;
+                  SetInsnAddr(expected.cpu, start);
+                  for (size_t i = 0; i < guest.size(); ++i) InterpretInsn(&expected);
+                  SetInsnAddr(actual.cpu, start);
+                  SetResidence(actual, kOutsideGeneratedCode);
+                  berberis_RunGeneratedCode(&actual, AsHostCode(exec.GetHostCodeAddr()));
+                  SCOPED_TRACE(testing::Message() << "gap=" << gap << " condition=" << condition
+                                                  << " sf=" << sf << " sub=" << sub << " spans="
+                                                  << spans << " ir=" << ir << " lbt=" << lbt);
+                  for (uint32_t reg = 0; reg < 31; ++reg)
+                    ASSERT_EQ(actual.cpu.x[reg], expected.cpu.x[reg]) << reg;
+                  EXPECT_EQ(actual.cpu.flags, expected.cpu.flags);
+                  EXPECT_EQ(GetInsnAddr(actual.cpu), params.end_pc);
+                }
+              }
+            }
+          }
+        }
+      }
+    }
+  }
+}
+
+TEST(LoongArch64RuntimeLibraryTest, LiteLbtAdjacentConditionsMatchInterpreter) {
+  InitHostEntries();
+  constexpr std::array<uint64_t, 6> kValues = {0,
+                                               1,
+                                               UINT64_MAX,
+                                               0x8000'0000'0000'0000ULL,
+                                               0x7fff'ffff'ffff'ffffULL,
+                                               0xdead'beef'8000'0000ULL};
+  for (bool reuse : {false, true}) {
+    for (bool mapped : {false, true}) {
+      for (bool ir : {false, true}) {
+        for (uint32_t sf : {0u, 1u}) {
+          for (uint32_t sub : {0u, 1u}) {
+            for (uint32_t cond = 0; cond < 16; ++cond) {
+              for (uint32_t consumer = 0; consumer < 6; ++consumer) {
+                const uint32_t select = 0x1a82'0020 | (sf << 31) | (cond << 12) |
+                                        ((consumer >> 1) << 30) | ((consumer & 1) << 10);
+                const std::array<uint32_t, 3> guest = {
+                    0x2b02'0029 | (sf << 31) | (sub << 30),  // adds/subs r9,r1,r2
+                    consumer < 4    ? select
+                    : consumer == 4 ? 0x5400'0060 | cond  // b.cond +12
+                                    : 0x3a42'0025 | (sf << 31) | (sub << 30) | (cond << 12),
+                    0x9a02'0026};  // adc x6,x1,x2, including CCMP's immediate false path
+                const GuestAddr start = ToGuestAddr(guest.data());
+                LiteTranslateParams params;
+                params.end_pc = start + sizeof(guest);
+                params.allow_dispatch = false;
+                params.enable_reg_mapping = mapped;
+                params.enable_integer_ir = ir;
+                params.enable_lbt_conditions = reuse;
+                MachineCode code;
+                auto [ok, stop] = TryLiteTranslateRegion(start, &code, params);
+                ASSERT_TRUE(ok);
+                ASSERT_EQ(stop, params.end_pc);
+                ScopedExecRegion exec(&code);
+                for (uint64_t lhs : kValues) {
+                  for (uint64_t rhs : kValues) {
+                    ThreadState expected{}, actual{};
+                    expected.cpu.x[1] = lhs;
+                    expected.cpu.x[2] = rhs;
+                    expected.cpu.flags = (lhs ^ rhs) & 15;
+                    actual.cpu = expected.cpu;
+                    SetInsnAddr(expected.cpu, start);
+                    for (size_t i = 0;
+                         i < guest.size() && GetInsnAddr(expected.cpu) < params.end_pc;
+                         ++i)
+                      InterpretInsn(&expected);
+                    SetInsnAddr(actual.cpu, start);
+                    SetResidence(actual, kOutsideGeneratedCode);
+                    berberis_RunGeneratedCode(&actual, AsHostCode(exec.GetHostCodeAddr()));
+                    SCOPED_TRACE(testing::Message()
+                                 << "reuse=" << reuse << " mapped=" << mapped << " ir=" << ir
+                                 << " sf=" << sf << " sub=" << sub << " cond=" << cond
+                                 << " consumer=" << consumer << " lhs=" << lhs << " rhs=" << rhs);
+                    for (uint32_t reg = 0; reg < 31; ++reg)
+                      EXPECT_EQ(actual.cpu.x[reg], expected.cpu.x[reg]) << reg;
+                    EXPECT_EQ(actual.cpu.flags, expected.cpu.flags);
+                    EXPECT_EQ(GetInsnAddr(actual.cpu), GetInsnAddr(expected.cpu));
+                  }
+                }
+              }
+            }
+          }
+        }
+      }
+    }
+  }
+}
+
+TEST(LoongArch64RuntimeLibraryTest, LiteLbtConditionReuseExpiresAtEntriesAndMerges) {
+  InitHostEntries();
+  for (bool ir : {false, true}) {
+    for (bool reuse : {false, true}) {
+      for (uint32_t cond = 0; cond < 16; ++cond) {
+        for (uint32_t boundary = 0; boundary < 4; ++boundary) {
+          // The target CSEL must not assume the initial ADDS dominates it.
+          // CMP #0 changes software NZCV without changing hardware flags.
+          std::vector<uint32_t> guest = {
+              0xab02'003f, 0x9a82'0020 | (cond << 12), 0xd100'04a5, 0xf100'00bf, 0x54ff'ffa1};
+          if (boundary == 1)  // NOP separates producer and consumer.
+            guest = {0xeb02'003f, 0xd503'201f, 0x9a82'0020 | (cond << 12)};
+          if (boundary == 2)  // Logical flags have no reusable LBT state.
+            guest = {0xab02'003f, 0xea02'003f, 0x9a82'0020 | (cond << 12)};
+          if (boundary == 3)  // CCMP merges hardware and immediate software flags.
+            guest = {0xeb02'003f, 0xfa42'002a, 0x9a82'0020 | (cond << 12)};
+          const GuestAddr start = ToGuestAddr(guest.data());
+          LiteTranslateParams params;
+          params.end_pc = start + guest.size() * 4;
+          params.allow_dispatch = false;
+          params.enable_reg_mapping = true;
+          params.enable_integer_ir = ir;
+          params.enable_lbt_conditions = reuse;
+          MachineCode code;
+          auto [ok, stop] = TryLiteTranslateRegion(start, &code, params);
+          ASSERT_TRUE(ok);
+          ASSERT_EQ(stop, params.end_pc);
+          ScopedExecRegion exec(&code);
+          for (uint64_t lhs : {0ULL, 1ULL, 0xffff'ffff'ffff'ffffULL, 0x8000'0000'0000'0000ULL}) {
+            for (uint64_t rhs : {0ULL, 1ULL, 0xffff'ffff'ffff'ffffULL}) {
+              ThreadState expected{}, actual{};
+              expected.cpu.x[1] = lhs;
+              expected.cpu.x[2] = rhs;
+              expected.cpu.x[5] = 2;
+              actual.cpu = expected.cpu;
+              SetInsnAddr(expected.cpu, start);
+              for (unsigned steps = 0; steps < 16 && GetInsnAddr(expected.cpu) < params.end_pc;
+                   ++steps)
+                InterpretInsn(&expected);
+              ASSERT_EQ(GetInsnAddr(expected.cpu), params.end_pc);
+              SetInsnAddr(actual.cpu, start);
+              SetResidence(actual, kOutsideGeneratedCode);
+              berberis_RunGeneratedCode(&actual, AsHostCode(exec.GetHostCodeAddr()));
+              SCOPED_TRACE(testing::Message() << "cond=" << cond << " boundary=" << boundary
+                                              << " reuse=" << reuse << " ir=" << ir);
+              for (uint32_t reg = 0; reg < 31; ++reg)
+                EXPECT_EQ(actual.cpu.x[reg], expected.cpu.x[reg]) << reg;
+              EXPECT_EQ(actual.cpu.flags, expected.cpu.flags);
+              EXPECT_EQ(GetInsnAddr(actual.cpu), GetInsnAddr(expected.cpu));
+            }
+          }
+        }
+      }
+    }
+  }
+}
+
+volatile sig_atomic_t g_lbt_signal_count = 0;
+
+void ClobberLbtFlagsInSignal(int) {
+  g_lbt_signal_count = g_lbt_signal_count + 1;
+  // armadd.w $zero,$zero,AL deliberately changes hardware NZCV in the handler.
+  // Kernel sigreturn must restore the interrupted context's LBT state.
+  asm volatile(".word 0x0037001e" ::: "memory");
+}
+
+TEST(LoongArch64RuntimeLibraryTest, LiteLbtAdjacentConditionSurvivesHostSignals) {
+  const unsigned long hwcap = getauxval(AT_HWCAP);
+  if (!(hwcap & HWCAP_LOONGARCH_LBT_ARM) || !(hwcap & HWCAP_LOONGARCH_LBT_X86))
+    GTEST_SKIP() << "Requires both LBT capabilities";
+  InitHostEntries();
+  // cmp x1,x2; csel x3,x1,x2,cs; eor x3,x3,x2; orr x4,x4,x3;
+  // Pure MOV/ADD separate compare and select; cbnz returns to CMP. Every selection
+  // must return x2 when x1=0,x2=1, including across native signal interruption.
+  constexpr std::array<uint32_t, 8> guest = {0xeb02'003f,
+                                             0xd280'00e8,
+                                             0x9100'0508,
+                                             0x9a82'2023,
+                                             0xca02'0063,
+                                             0xaa03'0084,
+                                             0xd100'04a5,
+                                             0xb5ff'ff25};
+  const GuestAddr start = ToGuestAddr(guest.data());
+  LiteTranslateParams params;
+  params.end_pc = start + sizeof(guest);
+  params.allow_dispatch = false;
+  params.enable_reg_mapping = true;
+  MachineCode code;
+  auto [ok, stop] = TryLiteTranslateRegion(start, &code, params);
+  ASSERT_TRUE(ok);
+  ASSERT_EQ(stop, params.end_pc);
+  bool uses_condition = false;
+  for (size_t offset = 0; offset < code.install_size(); offset += 4)
+    uses_condition |= (*code.AddrAs<const uint32_t>(offset) & ~uint32_t{0x3c1f}) == 0x0036'c000;
+  ASSERT_TRUE(uses_condition);
+  ScopedExecRegion exec(&code);
+  ThreadState state{};
+  state.cpu.x[2] = 1;
+  state.cpu.x[5] = 10'000'000;
+  SetInsnAddr(state.cpu, start);
+  SetResidence(state, kOutsideGeneratedCode);
+  struct sigaction action{}, previous{};
+  action.sa_handler = ClobberLbtFlagsInSignal;
+  sigemptyset(&action.sa_mask);
+  ASSERT_EQ(sigaction(SIGUSR1, &action, &previous), 0);
+  g_lbt_signal_count = 0;
+  const pthread_t target = pthread_self();
+  std::atomic<bool> running{true};
+  std::atomic<int> signal_error{0};
+  std::thread sender([&] {
+    while (running.load(std::memory_order_relaxed)) {
+      int result = pthread_kill(target, SIGUSR1);
+      if (result) signal_error.store(result, std::memory_order_relaxed);
+      usleep(100);
+    }
+  });
+  berberis_RunGeneratedCode(&state, AsHostCode(exec.GetHostCodeAddr()));
+  running.store(false, std::memory_order_relaxed);
+  sender.join();
+  const int restore = sigaction(SIGUSR1, &previous, nullptr);
+  EXPECT_EQ(restore, 0);
+  EXPECT_EQ(signal_error.load(), 0);
+  EXPECT_GT(g_lbt_signal_count, 0);
+  EXPECT_EQ(state.cpu.x[4], 0u);
+  EXPECT_EQ(state.cpu.x[5], 0u);
+  EXPECT_EQ(state.cpu.flags, 8u);  // 0-1: N, with architectural C clear.
+  EXPECT_EQ(GetInsnAddr(state.cpu), params.end_pc);
+}
+
+TEST(LoongArch64RuntimeLibraryTest, LiteLbtConditionEmissionRequiresAdjacentKnownFlags) {
+  const unsigned long hwcap = getauxval(AT_HWCAP);
+  for (bool lbt : {false, true}) {
+    for (bool mapped : {false, true}) {
+      for (bool reuse : {false, true}) {
+        for (uint32_t sf : {0u, 1u}) {
+          for (uint32_t sub : {0u, 1u}) {
+            for (uint32_t cond = 0; cond < 16; ++cond) {
+              const std::array<uint32_t, 2> guest = {0x2b02'003f | (sf << 31) | (sub << 30),
+                                                     0x9a82'0020 | (cond << 12)};
+              const GuestAddr start = ToGuestAddr(guest.data());
+              LiteTranslateParams params;
+              params.end_pc = start + sizeof(guest);
+              params.allow_dispatch = false;
+              params.enable_reg_mapping = mapped;
+              params.enable_lbt = lbt;
+              params.enable_lbt_conditions = reuse;
+              MachineCode code;
+              auto [ok, stop] = TryLiteTranslateRegion(start, &code, params);
+              ASSERT_TRUE(ok);
+              ASSERT_EQ(stop, params.end_pc);
+              size_t conditions = 0;
+              for (size_t offset = 0; offset < code.install_size(); offset += 4)
+                if ((*code.AddrAs<const uint32_t>(offset) & ~uint32_t{0x3c1f}) == 0x0036'c000)
+                  ++conditions;
+              bool enabled = lbt && mapped && reuse && (hwcap & HWCAP_LOONGARCH_LBT_ARM) &&
+                             (!sf || (hwcap & HWCAP_LOONGARCH_LBT_X86));
+              size_t count = cond >= 14 ? 0 : sub && (cond >> 1) == 4 ? 2 : 1;
+              EXPECT_EQ(conditions, enabled ? count : 0u);
+            }
+          }
+        }
+      }
+    }
+  }
+}
+
+TEST(LoongArch64RuntimeLibraryTest, LiteLbtEmissionRequiresCapabilityAndOptIn) {
+  constexpr std::array<uint32_t, 4> guest = {0x2b02'0020, 0x6b02'0020, 0xab02'0020, 0xeb02'0020};
+  const GuestAddr start = ToGuestAddr(guest.data());
+  const unsigned long hwcap = getauxval(AT_HWCAP);
+  for (bool lbt : {false, true}) {
+    LiteTranslateParams params;
+    params.end_pc = start + sizeof(guest);
+    params.allow_dispatch = false;
+    params.enable_lbt = lbt;
+    MachineCode code;
+    auto [ok, stop] = TryLiteTranslateRegion(start, &code, params);
+    ASSERT_TRUE(ok);
+    ASSERT_EQ(stop, params.end_pc);
+    size_t exports = 0;
+    for (size_t offset = 0; offset < code.install_size(); offset += 4) {
+      uint32_t insn = *code.AddrAs<const uint32_t>(offset);
+      if ((insn & ~uint32_t{0x3fc1f}) == 0x005c'0040) ++exports;
+    }
+    const size_t supported = (hwcap & HWCAP_LOONGARCH_LBT_ARM)
+                                 ? 2 + 2 * !!(hwcap & HWCAP_LOONGARCH_LBT_X86)
+                                 : 0;
+    EXPECT_EQ(exports, lbt ? supported : 0u);
+  }
+}
+
+TEST(LoongArch64RuntimeLibraryTest, LiteNzcvMatchesWideArithmetic) {
+  InitHostEntries();
+  // ADDS, SUBS, ANDS and BICS x0,x1,x2. W forms clear sf.
+  constexpr std::array<uint32_t, 4> kOpcodes = {0xab02'0020, 0xeb02'0020, 0xea02'0020, 0xea22'0020};
+  constexpr std::array<uint64_t, 10> kValues = {0,
+                                                1,
+                                                2,
+                                                UINT64_MAX,
+                                                UINT64_MAX - 1,
+                                                0x7fff'ffff'ffff'ffffULL,
+                                                0x8000'0000'0000'0000ULL,
+                                                0x7fff'ffff,
+                                                0x8000'0000,
+                                                0xffff'ffff};
+  for (bool lbt : {false, true}) {
+    for (bool mapped : {false, true}) {
+      for (bool ir : {false, true}) {
+        for (uint32_t width : {32u, 64u}) {
+          for (size_t op = 0; op < kOpcodes.size(); ++op) {
+            std::array<uint32_t, 8> guest;
+            guest.fill(kOpcodes[op] & (width == 64 ? UINT32_MAX : 0x7fff'ffff));
+            GuestAddr start = ToGuestAddr(guest.data());
+            LiteTranslateParams params;
+            params.end_pc = start + sizeof(guest);
+            params.allow_dispatch = false;
+            params.enable_reg_mapping = mapped;
+            params.enable_lbt = lbt;
+            params.enable_integer_ir = ir;
+            MachineCode code;
+            auto [ok, stop] = TryLiteTranslateRegion(start, &code, params);
+            ASSERT_TRUE(ok);
+            ASSERT_EQ(stop, params.end_pc);
+            ScopedExecRegion exec(&code);
+            uint64_t random = 0x2387'0129'aa55'7819ULL;
+            auto next = [&]() {
+              random ^= random << 13;
+              random ^= random >> 7;
+              random ^= random << 17;
+              return random;
+            };
+            for (size_t sample = 0; sample < kValues.size() * kValues.size() + 128; ++sample) {
+              uint64_t lhs = sample < 100 ? kValues[sample / 10] : next();
+              uint64_t rhs = sample < 100 ? kValues[sample % 10] : next();
+              ThreadState state{};
+              state.cpu.x[1] = lhs;
+              state.cpu.x[2] = rhs;
+              state.cpu.sp = 0xdead'beef;
+              state.cpu.flags = 0xf;
+              SetInsnAddr(state.cpu, start);
+              SetResidence(state, kOutsideGeneratedCode);
+              berberis_RunGeneratedCode(&state, AsHostCode(exec.GetHostCodeAddr()));
+              EXPECT_EQ(state.cpu.x[1], lhs);
+              EXPECT_EQ(state.cpu.x[2], rhs);
+              const uint64_t mask = width == 64 ? UINT64_MAX : UINT32_MAX;
+              lhs &= mask;
+              rhs &= mask;
+              uint64_t result = (op == 0   ? lhs + rhs
+                                 : op == 1 ? lhs - rhs
+                                 : op == 2 ? lhs & rhs
+                                           : lhs & ~rhs) &
+                                mask;
+              const __int128 modulus = __int128{1} << width;
+              const __int128 sign = modulus / 2;
+              const __int128 a = lhs < sign ? __int128{lhs} : __int128{lhs} - modulus;
+              const __int128 b = rhs < sign ? __int128{rhs} : __int128{rhs} - modulus;
+              const __int128 wide = op == 0 ? a + b : a - b;
+              const bool overflow = op < 2 && (wide < -sign || wide >= sign);
+              const bool carry = op == 0
+                                     ? __uint128_t{lhs} + rhs >= static_cast<__uint128_t>(modulus)
+                                     : op == 1 && lhs >= rhs;
+              const uint32_t flags =
+                  ((result >= sign) << 3) | ((result == 0) << 2) | (carry << 1) | overflow;
+              SCOPED_TRACE(testing::Message() << op << " width=" << width << " sample=" << sample
+                                              << " mapped=" << mapped << " ir=" << ir);
+              EXPECT_EQ(state.cpu.x[0], result);
+              EXPECT_EQ(state.cpu.flags, flags);
+              EXPECT_EQ(state.cpu.sp, 0xdead'beefu);
+              EXPECT_EQ(GetInsnAddr(state.cpu), params.end_pc);
+            }
+          }
+        }
+      }
+    }
+  }
+}
+
+TEST(LoongArch64RuntimeLibraryTest, LiteImmediateNzcvPreservesWidthsAliasesAndSp) {
+  InitHostEntries();
+  constexpr std::array<uint32_t, 9> kImmediates = {0, 1, 2, 255, 256, 2047, 2048, 4094, 4095};
+  constexpr std::array<std::array<uint32_t, 2>, 5> kRegisters = {
+      {{1, 0}, {1, 1}, {1, 31}, {31, 0}, {31, 31}}};
+  for (bool lbt : {false, true}) {
+    for (bool mapped : {false, true}) {
+      for (bool ir : {false, true}) {
+        for (uint32_t width : {32u, 64u}) {
+          for (uint32_t sub : {0u, 1u}) {
+            for (uint32_t shift : {0u, 1u}) {
+              for (uint32_t imm12 : kImmediates) {
+                for (auto regs : kRegisters) {
+                  const uint32_t rn = regs[0], rd = regs[1];
+                  const uint64_t imm = uint64_t{imm12} << (shift * 12);
+                  const uint64_t mask = width == 64 ? UINT64_MAX : UINT32_MAX;
+                  const uint64_t sign = uint64_t{1} << (width - 1);
+                  const uint32_t read_source = 0x9100'0014 | (rn << 5);  // add x20,Rn/SP,#0
+                  const std::array<uint32_t, 3> guest = {read_source,
+                                                         read_source,
+                                                         0x3100'0000 | ((width == 64) << 31) |
+                                                             (sub << 30) | (shift << 22) |
+                                                             (imm12 << 10) | (rn << 5) | rd};
+                  GuestAddr start = ToGuestAddr(guest.data());
+                  LiteTranslateParams params;
+                  params.end_pc = start + sizeof(guest);
+                  params.allow_dispatch = false;
+                  params.enable_reg_mapping = mapped;
+                  params.enable_lbt = lbt;
+                  params.enable_integer_ir = ir;
+                  MachineCode code;
+                  auto [ok, stop] = TryLiteTranslateRegion(start, &code, params);
+                  ASSERT_TRUE(ok);
+                  ASSERT_EQ(stop, params.end_pc);
+                  ScopedExecRegion exec(&code);
+                  const std::array<uint64_t, 13> inputs = {0,
+                                                           1,
+                                                           imm - 1,
+                                                           imm,
+                                                           imm + 1,
+                                                           sign - 1,
+                                                           sign,
+                                                           sign + 1,
+                                                           sign + imm - 1,
+                                                           mask - imm,
+                                                           mask - imm + 1,
+                                                           mask,
+                                                           0xdead'beef'ffff'ffffULL};
+                  for (uint64_t input : inputs) {
+                    ThreadState state{};
+                    state.cpu.x[1] = input;
+                    state.cpu.sp = input;
+                    state.cpu.flags = 0xf;
+                    auto expected = state.cpu;
+                    expected.x[20] = input;
+                    const uint64_t lhs = input & mask;
+                    const uint64_t result = (sub ? lhs - imm : lhs + imm) & mask;
+                    if (rd != 31) expected.x[rd] = result;
+                    const __int128 modulus = __int128{1} << width;
+                    const __int128 signed_lhs =
+                        lhs < sign ? __int128{lhs} : __int128{lhs} - modulus;
+                    const __int128 wide = sub ? signed_lhs - imm : signed_lhs + imm;
+                    const bool overflow = wide < -__int128{sign} || wide >= sign;
+                    // Deliberately use the original operands and widened sum,
+                    // rather than the result/lhs shortcut in the translator.
+                    const bool carry = sub ? lhs >= imm : __uint128_t{lhs} + imm > mask;
+                    expected.flags =
+                        ((result >= sign) << 3) | ((result == 0) << 2) | (carry << 1) | overflow;
+                    SetInsnAddr(state.cpu, start);
+                    SetResidence(state, kOutsideGeneratedCode);
+                    berberis_RunGeneratedCode(&state, AsHostCode(exec.GetHostCodeAddr()));
+                    SCOPED_TRACE(testing::Message() << std::hex << guest[2] << " input=" << input
+                                                    << " mapped=" << mapped << " ir=" << ir);
+                    for (size_t i = 0; i < 31; ++i) EXPECT_EQ(state.cpu.x[i], expected.x[i]) << i;
+                    EXPECT_EQ(state.cpu.sp, expected.sp);
+                    EXPECT_EQ(state.cpu.flags, expected.flags);
+                    EXPECT_EQ(GetInsnAddr(state.cpu), params.end_pc);
+                  }
+                }
+              }
+            }
+          }
+        }
+      }
+    }
+  }
+}
+
+TEST(LoongArch64RuntimeLibraryTest, LiteCachedMultiplyPreservesAliasesAndZeroAccumulator) {
+  InitHostEntries();
+  for (bool mapped : {false, true}) {
+    for (bool ir : {false, true}) {
+      for (uint32_t sf : {0u, 1u}) {
+        for (uint32_t sub : {0u, 1u}) {
+          for (uint32_t rn : {0u, 1u, 31u}) {
+            for (uint32_t rm : {0u, 1u, 31u}) {
+              for (uint32_t ra : {0u, 1u, 31u}) {
+                for (uint32_t rd : {0u, 1u, 31u}) {
+                  std::array<uint32_t, 8> guest;
+                  guest.fill(0x1b00'0000 | (sf << 31) | (sub << 15) | (rm << 16) | (ra << 10) |
+                             (rn << 5) | rd);
+                  GuestAddr start = ToGuestAddr(guest.data());
+                  ThreadState state{};
+                  std::array<uint64_t, 31> expected;
+                  for (size_t i = 0; i < expected.size(); ++i) {
+                    state.cpu.x[i] = expected[i] = 0x8000'0000'ffff'fff1ULL + i * 5;
+                  }
+                  state.cpu.flags = 0xb;
+                  state.cpu.sp = 0xdead'beef;
+                  for (size_t i = 0; i < guest.size(); ++i) {
+                    uint64_t a = rn == 31 ? 0 : expected[rn];
+                    uint64_t b = rm == 31 ? 0 : expected[rm];
+                    uint64_t c = ra == 31 ? 0 : expected[ra];
+                    uint64_t result = sub ? c - a * b : c + a * b;
+                    if (rd != 31) expected[rd] = sf ? result : uint32_t(result);
+                  }
+                  LiteTranslateParams params;
+                  params.end_pc = start + sizeof(guest);
+                  params.allow_dispatch = false;
+                  params.enable_reg_mapping = mapped;
+                  params.enable_integer_ir = ir;
+                  MachineCode code;
+                  auto [ok, stop] = TryLiteTranslateRegion(start, &code, params);
+                  ASSERT_TRUE(ok);
+                  ASSERT_EQ(stop, params.end_pc);
+                  ScopedExecRegion exec(&code);
+                  SetInsnAddr(state.cpu, start);
+                  SetResidence(state, kOutsideGeneratedCode);
+                  berberis_RunGeneratedCode(&state, AsHostCode(exec.GetHostCodeAddr()));
+                  SCOPED_TRACE(testing::Message()
+                               << std::hex << guest[0] << " mapped=" << mapped << " ir=" << ir);
+                  for (size_t i = 0; i < expected.size(); ++i) {
+                    EXPECT_EQ(state.cpu.x[i], expected[i]) << i;
+                  }
+                  EXPECT_EQ(state.cpu.sp, 0xdead'beefu);
+                  EXPECT_EQ(state.cpu.flags, 0xbu);
+                  EXPECT_EQ(GetInsnAddr(state.cpu), params.end_pc);
+                }
+              }
+            }
+          }
+        }
+      }
+    }
+  }
+}
+
 TEST(LoongArch64RuntimeLibraryTest, LiteShiftedOperandsPreserveWidthAndFlags) {
   // ADD/ADDS/SUB/SUBS and all logical shifted-register variants.
   constexpr std::array<uint32_t, 12> kOpcodes = {0x0b00'0000,
@@ -4812,6 +5822,62 @@ void RecoverDemandCacheTestFault(int signo, siginfo_t*, void* context) {
   uc->uc_mcontext.sc_pc = g_demand_recovery_pc;
 }
 
+TEST(LoongArch64RuntimeLibraryTest, LiteLd2FaultCommitsNeitherVectorNorWriteback) {
+  InitHostEntries();
+  // ld2 {v31.4s,v0.4s},[x1],#32 (GNU/LLVM independently assembled).
+  constexpr uint32_t insn = 0x4cdf883f;
+  for (bool mapping : {false, true}) {
+    for (unsigned fault_index = 0; fault_index < 2; ++fault_index) {
+      const GuestAddr pc = ToGuestAddr(&insn);
+      MachineCode code;
+      LiteTranslateParams params;
+      params.end_pc = pc + 4;
+      params.allow_dispatch = false;
+      params.enable_reg_mapping = mapping;
+      ASSERT_TRUE(std::get<0>(TryLiteTranslateRegion(pc, &code, params)));
+      ScopedExecRegion exec(&code);
+      ASSERT_EQ(exec.recovery_map().size(), 2u);
+      auto fault = exec.recovery_map().begin();
+      // recovery_map need not iterate in PC order.
+      auto low = fault, high = fault;
+      for (auto it = exec.recovery_map().begin(); it != exec.recovery_map().end(); ++it) {
+        if (it->first < low->first) low = it;
+        if (it->first > high->first) high = it;
+      }
+      fault = fault_index ? high : low;
+      g_demand_fault_pc = fault->first;
+      g_demand_recovery_pc = fault->second;
+      g_demand_fault_seen = 0;
+      size_t page = getpagesize();
+      void* memory =
+          mmap(nullptr, page * 2, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+      ASSERT_NE(memory, MAP_FAILED);
+      ASSERT_EQ(mprotect(static_cast<char*>(memory) + page, page, PROT_NONE), 0);
+      ThreadState state{};
+      state.cpu.x[1] = (ToGuestAddr(memory) + page - fault_index * 16) | 0xab00'0000'0000'0000ULL;
+      for (unsigned r = 0; r < 32; ++r) state.cpu.v[r] = MakeUint128(123 + r, 456 + r);
+      const auto initial = state.cpu;
+      SetInsnAddr(state.cpu, pc);
+      SetResidence(state, kOutsideGeneratedCode);
+      struct sigaction action{}, previous{};
+      action.sa_sigaction = RecoverDemandCacheTestFault;
+      action.sa_flags = SA_SIGINFO;
+      sigemptyset(&action.sa_mask);
+      ASSERT_EQ(sigaction(SIGSEGV, &action, &previous), 0);
+      berberis_RunGeneratedCode(&state, AsHostCode(exec.GetHostCodeAddr()));
+      int restored = sigaction(SIGSEGV, &previous, nullptr);
+      int unmapped = munmap(memory, page * 2);
+      ASSERT_EQ(restored, 0);
+      ASSERT_EQ(unmapped, 0);
+      EXPECT_EQ(g_demand_fault_seen, 1);
+      EXPECT_EQ(state.cpu.x[1], initial.x[1]);
+      for (unsigned r = 0; r < 32; ++r) EXPECT_EQ(state.cpu.v[r], initial.v[r]);
+      EXPECT_EQ(state.cpu.insn_addr, pc);
+      EXPECT_EQ(GetResidence(state), kOutsideGeneratedCode);
+    }
+  }
+}
+
 TEST(LoongArch64RuntimeLibraryTest, LiteDemandCachePreservesStateAtMemoryFault) {
   constexpr std::array<uint32_t, 5> kCode = {
       0xd100'43ff,  // sub sp,sp,#16
@@ -4860,6 +5926,76 @@ TEST(LoongArch64RuntimeLibraryTest, LiteDemandCachePreservesStateAtMemoryFault) 
   EXPECT_EQ(state.cpu.x[2], 0x5678u);
   EXPECT_EQ(GetInsnAddr(state.cpu), start_pc + 4);
   EXPECT_EQ(GetResidence(state), kOutsideGeneratedCode);
+}
+
+TEST(LoongArch64RuntimeLibraryTest, LiteScaledAddressFaultPreservesFlagsAndCachedSources) {
+  // Repeated sources select caches. ADDS commits C|Z, consumed by CSEL before
+  // the faulting load. The negative scaled index addresses the guard page.
+  constexpr std::array<uint32_t, 8> kCode = {
+      0x9100'0014,  // add x20,x0,#0
+      0x8b1f'0035,  // add x21,x1,xzr
+      0x9100'0014,  // add x20,x0,#0
+      0x8b1f'0035,  // add x21,x1,xzr
+      0xab03'0044,  // adds x4,x2,x3
+      0xd280'00f7,  // mov x23,#7: preserve flags across a non-adjacent consumer
+      0x9a83'2056,  // csel x22,x2,x3,cs
+      0xf861'7800,  // ldr x0,[x0,x1,lsl #3]
+  };
+  InitHostEntries();
+  for (bool lbt : {false, true}) {
+    for (bool mapped : {false, true}) {
+      GuestAddr start = ToGuestAddr(kCode.data());
+      LiteTranslateParams params;
+      params.end_pc = start + sizeof(kCode);
+      params.allow_dispatch = false;
+      params.enable_reg_mapping = mapped;
+      params.enable_lbt = lbt;
+      params.enable_integer_ir = mapped;
+      MachineCode code;
+      auto [ok, stop] = TryLiteTranslateRegion(start, &code, params);
+      ASSERT_TRUE(ok);
+      ASSERT_EQ(stop, params.end_pc);
+      ScopedExecRegion exec(&code);
+      ASSERT_EQ(exec.recovery_map().size(), 1u);
+      auto [fault, recovery] = *exec.recovery_map().begin();
+      g_demand_fault_pc = fault;
+      g_demand_recovery_pc = recovery;
+      g_demand_fault_seen = 0;
+      void* guard = mmap(nullptr, 4096, PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+      ASSERT_NE(guard, MAP_FAILED);
+      ThreadState state{};
+      const uint64_t base = (ToGuestAddr(guard) + 16) | 0xab00'0000'0000'0000ULL;
+      state.cpu.x[0] = base;
+      state.cpu.x[1] = uint64_t(-2);
+      state.cpu.x[2] = UINT64_MAX;
+      state.cpu.x[3] = 1;
+      state.cpu.x[4] = 0xdead'beef;
+      SetInsnAddr(state.cpu, start);
+      SetResidence(state, kOutsideGeneratedCode);
+      struct sigaction action{}, previous{};
+      action.sa_sigaction = RecoverDemandCacheTestFault;
+      action.sa_flags = SA_SIGINFO;
+      sigemptyset(&action.sa_mask);
+      ASSERT_EQ(sigaction(SIGSEGV, &action, &previous), 0);
+      berberis_RunGeneratedCode(&state, AsHostCode(exec.GetHostCodeAddr()));
+      int restore_result = sigaction(SIGSEGV, &previous, nullptr);
+      int unmap_result = munmap(guard, 4096);
+      EXPECT_EQ(restore_result, 0);
+      EXPECT_EQ(unmap_result, 0);
+      EXPECT_EQ(g_demand_fault_seen, 1);
+      EXPECT_EQ(state.cpu.x[0], base);
+      EXPECT_EQ(state.cpu.x[1], uint64_t(-2));
+      EXPECT_EQ(state.cpu.x[2], UINT64_MAX);
+      EXPECT_EQ(state.cpu.x[3], 1u);
+      EXPECT_EQ(state.cpu.x[4], 0u);
+      EXPECT_EQ(state.cpu.x[20], base);
+      EXPECT_EQ(state.cpu.x[21], uint64_t(-2));
+      EXPECT_EQ(state.cpu.x[22], UINT64_MAX);
+      EXPECT_EQ(state.cpu.flags, 6u);
+      EXPECT_EQ(GetInsnAddr(state.cpu), start + 7 * sizeof(uint32_t));
+      EXPECT_EQ(GetResidence(state), kOutsideGeneratedCode);
+    }
+  }
 }
 
 TEST(LoongArch64RuntimeLibraryTest, LiteDirectCachedWordArithmeticSourcesPreserveAliasing) {
@@ -5198,6 +6334,130 @@ void RunSimdFallbackCode(const std::array<uint32_t, N>& guest, ThreadState* stat
   berberis_RunGeneratedCode(state, AsHostCode(exec.GetHostCodeAddr()));
 }
 
+TEST(LoongArch64RuntimeLibraryTest, LiteUsraAllVectorWidthsShiftsAndAliases) {
+  constexpr std::array<uint64_t, 6> kValues = {0,
+                                               1,
+                                               UINT64_MAX,
+                                               0x8000'8000'8000'8000ULL,
+                                               0x7654'3210'fedc'ba98ULL,
+                                               0xaaaa'5555'ffff'0001ULL};
+  for (uint32_t width : {8u, 16u, 32u, 64u}) {
+    const __uint128_t mask = (static_cast<__uint128_t>(1) << width) - 1;
+    for (uint32_t q : {0u, 1u}) {
+      if (width == 64 && !q) continue;
+      for (uint32_t shift = 1; shift <= width; ++shift) {
+        for (uint32_t rd : {0u, 1u, 31u}) {
+          const uint32_t rn = rd == 31 ? 31 : 1;
+          const uint32_t insn =
+              0x2f00'1400u | (q << 30) | ((2 * width - shift) << 16) | (rn << 5) | rd;
+          // Repeated accumulator/source reads exercise actual SIMD caching.
+          const std::array<uint32_t, 3> guest = {insn, insn, insn};
+          for (uint64_t input : kValues) {
+            ThreadState initial{}, expected{};
+            for (uint32_t reg = 0; reg < 32; ++reg)
+              initial.cpu.v[reg] = MakeUint128(input + reg, ~input ^ (reg * 17));
+            initial.cpu.flags = 0xb;
+            expected.cpu = initial.cpu;
+            SetInsnAddr(expected.cpu, ToGuestAddr(guest.data()));
+            __uint128_t sum = initial.cpu.v[rd];
+            for (size_t iteration = 0; iteration < guest.size(); ++iteration) {
+              const __uint128_t src = rn == rd ? sum : initial.cpu.v[rn];
+              __uint128_t result = 0;
+              for (uint32_t lane = 0; lane < (q ? 128u : 64u) / width; ++lane) {
+                const __uint128_t a = (sum >> (lane * width)) & mask;
+                const __uint128_t b = (src >> (lane * width)) & mask;
+                result |= ((a + (b >> shift)) & mask) << (lane * width);
+              }
+              sum = result;
+              InterpretInsn(&expected);
+              ASSERT_EQ(expected.cpu.v[rd], sum);
+            }
+            for (bool mapping : {false, true}) {
+              ThreadState actual{};
+              actual.cpu = initial.cpu;
+              RunSimdFallbackCode(guest, &actual, mapping);
+              SCOPED_TRACE(testing::Message()
+                           << std::hex << insn << " input=" << input << " mapping=" << mapping);
+              for (uint32_t reg = 0; reg < 32; ++reg) {
+                EXPECT_EQ(actual.cpu.v[reg], expected.cpu.v[reg]) << reg;
+                if (reg < 31) EXPECT_EQ(actual.cpu.x[reg], expected.cpu.x[reg]) << reg;
+              }
+              EXPECT_EQ(actual.cpu.flags, initial.cpu.flags);
+            }
+          }
+        }
+      }
+    }
+  }
+}
+
+TEST(LoongArch64RuntimeLibraryTest, LiteUaddlvAllVectorWidthsAndAliases) {
+  for (uint32_t size : {0u, 1u, 2u}) {
+    const uint32_t width = 8u << size;
+    const __uint128_t mask = (static_cast<__uint128_t>(1) << width) - 1;
+    for (uint32_t q : {0u, 1u}) {
+      if (size == 2 && !q) continue;
+      for (uint32_t rd : {0u, 1u, 31u}) {
+        const uint32_t rn = rd == 31 ? 31 : 1;
+        const uint32_t insn = 0x2e30'3800u | (q << 30) | (size << 22) | (rn << 5) | rd;
+        const std::array<uint32_t, 3> guest = {insn, insn, insn};
+        uint64_t random = 0xc96a'987f'310b'daa5ULL;
+        for (uint32_t seed = 0; seed < 36; ++seed) {
+          ThreadState initial{}, expected{};
+          for (uint32_t reg = 0; reg < 32; ++reg) {
+            random ^= random << 13;
+            random ^= random >> 7;
+            random ^= random << 17;
+            const uint64_t lo = seed == 0 ? 0 : seed == 1 ? UINT64_MAX : random;
+            initial.cpu.v[reg] = MakeUint128(lo, ~lo);
+          }
+          if (seed == 2) initial.cpu.v[rn] = ~static_cast<__uint128_t>(0);
+          initial.cpu.flags = seed & 15;
+          expected.cpu = initial.cpu;
+          SetInsnAddr(expected.cpu, ToGuestAddr(guest.data()));
+          __uint128_t src = initial.cpu.v[rn];
+          for (size_t iteration = 0; iteration < guest.size(); ++iteration) {
+            __uint128_t sum = 0;
+            for (uint32_t lane = 0; lane < (q ? 128u : 64u) / width; ++lane)
+              sum += (src >> (lane * width)) & mask;
+            InterpretInsn(&expected);
+            ASSERT_EQ(expected.cpu.v[rd], sum);
+            if (rn == rd) src = sum;
+          }
+          for (bool mapping : {false, true}) {
+            ThreadState actual{};
+            actual.cpu = initial.cpu;
+            RunSimdFallbackCode(guest, &actual, mapping);
+            SCOPED_TRACE(testing::Message() << std::hex << insn << " seed=" << seed);
+            for (uint32_t reg = 0; reg < 32; ++reg) {
+              EXPECT_EQ(actual.cpu.v[reg], expected.cpu.v[reg]) << reg;
+              if (reg < 31) EXPECT_EQ(actual.cpu.x[reg], expected.cpu.x[reg]) << reg;
+            }
+            EXPECT_EQ(actual.cpu.flags, initial.cpu.flags);
+          }
+        }
+      }
+    }
+  }
+}
+
+TEST(LoongArch64RuntimeLibraryTest, LiteUsraAndUaddlvRejectOtherAndReservedForms) {
+  for (uint32_t insn : {0x2f40'1420u, 0x2f7f'1420u, 0x2eb0'3820u, 0x2ef0'3820u, 0x6ef0'3820u}) {
+    const std::array<uint32_t, 1> guest = {insn};
+    const GuestAddr start = ToGuestAddr(guest.data());
+    for (bool mapping : {false, true}) {
+      LiteTranslateParams params;
+      params.end_pc = start + sizeof(guest);
+      params.allow_dispatch = false;
+      params.enable_reg_mapping = mapping;
+      MachineCode code;
+      auto [ok, stop] = TryLiteTranslateRegion(start, &code, params);
+      EXPECT_FALSE(ok) << std::hex << insn;
+      EXPECT_EQ(stop, start);
+    }
+  }
+}
+
 TEST(LoongArch64RuntimeLibraryTest, LiteVectorShift32AllImmediatesAndAliases) {
   constexpr std::array<uint32_t, 6> kInputs = {
       0, 1, 0x8000'0000, 0xffff'ffff, 0x8123'4567, 0x5555'aaaa};
@@ -5295,13 +6555,15 @@ TEST(LoongArch64RuntimeLibraryTest, LiteFmax4SZeroNanInfinityAndAliases) {
       for (uint32_t b : kBits) {
         const std::array<uint32_t, 1> guest = {0x4e22'f420u | rd};
         ThreadState initial{};
+        initial.cpu.cached_fpcr = 1u << 25;  // DN requests canonical NaNs.
         initial.cpu.v[1] = MakeUint32x4(a, b, a, b);
         initial.cpu.v[2] = MakeUint32x4(b, a, a, b);
         ThreadState interpreted{};
         interpreted.cpu = initial.cpu;
         SetInsnAddr(interpreted.cpu, ToGuestAddr(guest.data()));
         InterpretInsn(&interpreted);
-        // Independently require default NaN and operand-order-independent +0.
+        // DN=1 requires default NaN and operand-order-independent +0.
+        // DN=0 payload propagation is covered by the independent ARM oracle.
         uint32_t expected_low;
         if ((a & 0x7fff'ffff) > 0x7f80'0000 || (b & 0x7fff'ffff) > 0x7f80'0000) {
           expected_low = 0x7fc0'0000;
@@ -5364,16 +6626,9 @@ TEST(LoongArch64RuntimeLibraryTest, LiteSimdFallbackDestinationsStayCoherentInCa
 }
 
 TEST(LoongArch64RuntimeLibraryTest, LiteSimdFallbackRejectsUnauditedForms) {
-  // Neighboring 8H, 2D, scalar and FP16 encodings must still exit precisely.
-  for (uint32_t insn : {0x4f1f'5420u,
-                        0x4f7f'5420u,
-                        0x5f7f'5420u,
-                        0x6f1f'0420u,
-                        0x6f7f'0420u,
-                        0x4e62'f420u,
-                        0x0e22'f420u,
-                        0x4e42'f420u,
-                        0x4e62'8c20u}) {
+  // Reserved floating-point shapes still exit precisely. The legal scalar
+  // shift, 2S/2D FMAX and 8H CMTST forms have independent oracle coverage.
+  for (uint32_t insn : {0x4e42'f420u}) {
     const std::array<uint32_t, 1> guest = {insn};
     for (bool mapping : {false, true}) {
       LiteTranslateParams params;
@@ -5547,7 +6802,9 @@ TEST(LoongArch64RuntimeLibraryTest, LiteFaddp2SUsesSourceCache) {
     }
     return count;
   };
-  EXPECT_EQ(count_vector_loads(uncached_code), 10u);
+  // Each of the five instructions loads two inputs in its fast path and
+  // again in its outlined exact path. Cached sources need only the prologue.
+  EXPECT_EQ(count_vector_loads(uncached_code), 20u);
   EXPECT_EQ(count_vector_loads(cached_code), 2u);
 
   ThreadState state{};
@@ -5972,8 +7229,14 @@ TEST(LoongArch64RuntimeLibraryTest, LiteModifiedImmediateDoesNotAliasSshll8H) {
     auto [success, stop_pc] = TryLiteTranslateRegion(start_pc, &code, params);
 
     SCOPED_TRACE(testing::Message() << "insn=" << std::hex << insn);
-    EXPECT_FALSE(success);
-    EXPECT_EQ(stop_pc, start_pc);
+    ASSERT_TRUE(success);
+    EXPECT_EQ(stop_pc, start_pc + 4);
+    ThreadState state{};
+    state.cpu.v[insn & 31] = MakeUint128(UINT64_MAX, UINT64_MAX);
+    TranslateAndRun(one_insn, &state);
+    const uint64_t lane = (((insn >> 16) & 7) << 5 | ((insn >> 5) & 31)) << 8;
+    const uint64_t half = lane * 0x0001000100010001ULL;
+    EXPECT_EQ(state.cpu.v[insn & 31], MakeUint128(half, (insn & (1u << 30)) ? half : 0));
   }
 }
 
@@ -6162,7 +7425,7 @@ TEST(LoongArch64RuntimeLibraryTest, LiteHotMoviConstantsMatchInterpreter) {
 TEST(LoongArch64RuntimeLibraryTest, LiteFmlaFmls2DDoNotAlias4S) {
   // The checkasm forward transform uses FMLA V0.2D,V4.2D,V5.2D (0x4e65cc80).
   // Interpreting its double lanes as four floats corrupts test coefficients.
-  // Keep unaudited double arithmetic in the interpreter, with either cache mode.
+  // Both widths have independent ARM execution coverage; retain the exact decoder regression.
   for (uint32_t op : {0x4e60'cc00u, 0x4ee0'cc00u}) {
     for (uint32_t rd : {0u, 4u, 5u, 31u}) {
       for (bool mapping : {false, true}) {
@@ -6174,8 +7437,22 @@ TEST(LoongArch64RuntimeLibraryTest, LiteFmlaFmls2DDoNotAlias4S) {
         params.allow_dispatch = false;
         params.enable_reg_mapping = mapping;
         auto [success, stop] = TryLiteTranslateRegion(pc, &code, params);
-        EXPECT_FALSE(success) << std::hex << guest_code[0];
-        EXPECT_EQ(stop, pc);
+        ASSERT_TRUE(success) << std::hex << guest_code[0];
+        EXPECT_EQ(stop, params.end_pc);
+        ScopedExecRegion exec(&code);
+        ThreadState state{};
+        const double a[2] = {1.5, -2.0}, b[2] = {3.0, 0.25};
+        memcpy(&state.cpu.v[4], a, 16);
+        memcpy(&state.cpu.v[5], b, 16);
+        double before[2];
+        memcpy(before, &state.cpu.v[rd], 16);
+        state.cpu.insn_addr = pc;
+        SetResidence(state, kOutsideGeneratedCode);
+        berberis_RunGeneratedCode(&state, AsHostCode(exec.GetHostCodeAddr()));
+        double result[2];
+        memcpy(result, &state.cpu.v[rd], 16);
+        for (unsigned i = 0; i < 2; ++i)
+          EXPECT_EQ(result[i], before[i] + (op == 0x4e60'cc00u ? 1 : -1) * a[i] * b[i]);
       }
     }
   }

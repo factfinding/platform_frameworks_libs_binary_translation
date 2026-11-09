@@ -50,6 +50,13 @@ void RunHostCallFromGuest(ThreadState* state);
 #if defined(__loongarch__)
 bool IsHostCallFaultRecoveryActive();
 [[noreturn]] void RecoverHostCallFault();
+// Signal handlers must pass their original ucontext for audited memory leaves.
+[[noreturn]] void RecoverHostCallFault(void* context);
+
+// Freeze the wrapped-call registry across a fork-style guest clone. Finish in
+// both parent and child (also on clone failure) before allowing host calls.
+void PrepareHostCallsForFork();
+void FinishHostCallsFork();
 #endif
 
 inline void WrapHostFunctionImpl(HostCode func, TrampolineFunc trampoline_func, const char* name) {

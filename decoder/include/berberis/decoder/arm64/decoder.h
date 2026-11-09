@@ -23,6 +23,8 @@
 #include <type_traits>
 
 #include "berberis/base/checks.h"
+#include "berberis/decoder/arm64/integer_immediates.h"
+#include "berberis/decoder/arm64/integer_registers.h"
 
 namespace berberis {
 
@@ -1507,23 +1509,45 @@ class Decoder {
   // AdvSIMD scalar two-reg misc opcodes.
   //
   enum class AdvSimdScalarTwoRegMiscOpcode : uint8_t {
-    kScvtf,   // SCVTF  (scalar): signed int → float                       (opcode=11101, U=0; size ∈ {S,D})
-    kUcvtf,   // UCVTF  (scalar): unsigned int → float                     (opcode=11101, U=1; size ∈ {S,D})
-    kFcvtzs,  // FCVTZS (scalar): float → signed int, round toward zero    (opcode=11011, U=0; size ∈ {S,D})
-    kFcvtzu,  // FCVTZU (scalar): float → unsigned int, round toward zero  (opcode=11011, U=1; size ∈ {S,D})
+    kUsqadd,
+    kAbs,
+    kNeg,
+    kCmgtZero,
+    kCmgeZero,
+    kCmltZero,
+    kCmleZero,
+    kScvtf,  // SCVTF  (scalar): signed int → float                       (opcode=11101, U=0; size ∈
+             // {S,D})
+    kUcvtf,  // UCVTF  (scalar): unsigned int → float                     (opcode=11101, U=1; size ∈
+             // {S,D})
+    kFcvtzs,  // FCVTZS (scalar): float → signed int, round toward zero    (opcode=11011, U=0; size
+              // ∈ {S,D})
+    kFcvtzu,  // FCVTZU (scalar): float → unsigned int, round toward zero  (opcode=11011, U=1; size
+              // ∈ {S,D})
     // scalar FRECPE / FRSQRTE.
-    kFrecpe,  // FRECPE  (scalar): FP reciprocal estimate                  (opcode=11101, U=0; size ∈ {10, 11})
-    kFrsqrte, // FRSQRTE (scalar): FP reciprocal square-root estimate      (opcode=11101, U=1; size ∈ {10, 11})
+    kFrecpe,   // FRECPE  (scalar): FP reciprocal estimate                  (opcode=11101, U=0; size
+               // ∈ {10, 11})
+    kFrsqrte,  // FRSQRTE (scalar): FP reciprocal square-root estimate      (opcode=11101, U=1; size
+               // ∈ {10, 11})
     // scalar FCVTAS / FCVTAU.
-    kFcvtas,  // FCVTAS (scalar): float → signed int, round-to-nearest ties-away (opcode=11100, U=0; size ∈ {00, 01})
-    kFcvtau,  // FCVTAU (scalar): float → unsigned int, round-to-nearest ties-away (opcode=11100, U=1; size ∈ {00, 01})
+    kFcvtas,  // FCVTAS (scalar): float → signed int, round-to-nearest ties-away (opcode=11100, U=0;
+              // size ∈ {00, 01})
+    kFcvtau,  // FCVTAU (scalar): float → unsigned int, round-to-nearest ties-away (opcode=11100,
+              // U=1; size ∈ {00, 01})
     // scalar twins of vector SQABS / SQNEG / SQXTUN / FCVTXN.
-    kSqabs,   // SQABS  (scalar): saturating signed absolute value         (opcode=00111, U=0; size ∈ {B,H,S,D})
-    kSqneg,   // SQNEG  (scalar): saturating signed negate                 (opcode=00111, U=1; size ∈ {B,H,S,D})
-    kSqxtun,  // SQXTUN (scalar): signed→unsigned saturating extract narrow (opcode=10010, U=1; size ∈ {B,H,S})
-    kSqxtn,   // SQXTN  (scalar): signed saturating extract narrow         (opcode=10100, U=0; size ∈ {B,H,S})
-    kUqxtn,   // UQXTN  (scalar): unsigned saturating extract narrow       (opcode=10100, U=1; size ∈ {B,H,S})
-    kFcvtxn,  // FCVTXN (scalar): FP64→FP32 round-to-odd narrow             (opcode=10110, U=1; size=01)
+    kSqabs,  // SQABS  (scalar): saturating signed absolute value         (opcode=00111, U=0; size ∈
+             // {B,H,S,D})
+    kSqneg,  // SQNEG  (scalar): saturating signed negate                 (opcode=00111, U=1; size ∈
+             // {B,H,S,D})
+    kSqxtun,  // SQXTUN (scalar): signed→unsigned saturating extract narrow (opcode=10010, U=1; size
+              // ∈ {B,H,S})
+    kSqxtn,  // SQXTN  (scalar): signed saturating extract narrow         (opcode=10100, U=0; size ∈
+             // {B,H,S})
+    kUqxtn,  // UQXTN  (scalar): unsigned saturating extract narrow       (opcode=10100, U=1; size ∈
+             // {B,H,S})
+    kFcvtxn,    // FCVTXN (scalar): FP64→FP32 round-to-odd narrow             (opcode=10110, U=1;
+                // size=01)
+    kCmeqZero,  // CMEQ Dd,Dn,#0 (opcode=01001, U=0, size=11).
   };
 
   struct AdvSimdScalarTwoRegMiscArgs {
@@ -2065,23 +2089,15 @@ class Decoder {
   }
 
   void DecodeAddSubImmediate() {
-    bool sf = GetBits<31, 1>();
-    bool is_sub = GetBits<30, 1>();
-    bool set_flags = GetBits<29, 1>();
-    uint8_t shift = GetBits<22, 1>();  // 0 or 1 (shift left by 0 or 12)
-    uint32_t imm12 = GetBits<10, 12>();
-    uint8_t rn = GetBits<5, 5>();
-    uint8_t rd = GetBits<0, 5>();
-
-    uint32_t imm = shift ? (imm12 << 12) : imm12;
-
+    auto decoded = arm64::DecodeAddSubImmediate(code_);
+    if (!decoded) return Undefined();
     const AddSubImmArgs args = {
-        .dst = rd,
-        .src = rn,
-        .imm = imm,
-        .is_64bit = sf,
-        .is_sub = is_sub,
-        .set_flags = set_flags,
+        .dst = decoded->dst,
+        .src = decoded->src,
+        .imm = decoded->imm,
+        .is_64bit = decoded->is_64bit,
+        .is_sub = decoded->is_sub,
+        .set_flags = decoded->set_flags,
     };
     insn_consumer_->AddSubImm(args);
   }
@@ -2130,48 +2146,22 @@ class Decoder {
   }
 
   void DecodeMoveWide() {
-    bool sf = GetBits<31, 1>();
-    uint8_t opc = GetBits<29, 2>();
-    uint8_t hw = GetBits<21, 2>();
-    uint16_t imm16 = GetBits<5, 16>();
-    uint8_t rd = GetBits<0, 5>();
-
-    // Validate: for 32-bit, hw must be 0 or 1. opc=01 is reserved.
-    if (!sf && (hw >= 2)) {
-      return Undefined();
-    }
-    if (opc == 0b01) {
-      return Undefined();
-    }
-
+    auto decoded = arm64::DecodeMoveWide(code_);
+    if (!decoded) return Undefined();
     const MoveWideArgs args = {
-        .opcode = MoveWideOpcode{opc},
-        .dst = rd,
-        .imm = imm16,
-        .shift = static_cast<uint8_t>(hw * 16),
-        .is_64bit = sf,
+        .opcode = MoveWideOpcode{decoded->opcode},
+        .dst = decoded->dst,
+        .imm = decoded->imm,
+        .shift = decoded->shift,
+        .is_64bit = decoded->is_64bit,
     };
     insn_consumer_->MoveWide(args);
   }
 
   void DecodeBitfield() {
-    bool sf = GetBits<31, 1>();
-    uint8_t opc = GetBits<29, 2>();
-    bool n = GetBits<22, 1>();
-    uint8_t immr = GetBits<16, 6>();
-    uint8_t imms = GetBits<10, 6>();
-    uint8_t rn = GetBits<5, 5>();
-    uint8_t rd = GetBits<0, 5>();
-
-    // opc=11 is reserved.
-    if (opc == 0b11) {
-      return Undefined();
-    }
-
-    // N must match sf.
-    if (sf != n) {
-      return Undefined();
-    }
+    auto decoded = arm64::DecodeBitfield(code_);
+    if (!decoded) return Undefined();
+    const auto [rd, rn, immr, imms, opc, sf] = *decoded;
 
     const BitfieldArgs args = {
         .opcode = BitfieldOpcode{opc},
@@ -2204,8 +2194,6 @@ class Decoder {
       case 0b101:
         // Both CBZ/CBNZ and TBZ/TBNZ have op0=x01.
         // Distinguish by bit25: 0=CBZ/CBNZ, 1=TBZ/TBNZ.
-        // // Compare and branch: CBZ/CBNZ.
-        // DecodeCompareAndBranch();
         if (GetBits<25, 1>()) {
           DecodeTestAndBranch();
         } else {
@@ -2214,14 +2202,10 @@ class Decoder {
         break;
       case 0b011:
       case 0b111:
-        // // Test and branch: TBZ/TBNZ.
-        // DecodeTestAndBranch();
-        // Same dispatch as above — both x01 and x11 can reach here.
-        if (GetBits<25, 1>()) {
-          DecodeTestAndBranch();
-        } else {
-          DecodeCompareAndBranch();
-        }
+        // Bit 30 is fixed to zero for compare/test-and-branch. In particular,
+        // trap words such as 0xf4ccffcc must raise an undefined-instruction
+        // exception instead of branching to an unrelated address.
+        Undefined();
         break;
       case 0b110: {
         // This group contains: Unconditional branch (register), Exception generation, System.
@@ -5594,6 +5578,32 @@ class Decoder {
     AdvSimdScalarTwoRegMiscOpcode op;
 
     switch (opcode) {
+      case 0b00011:
+        if (!u) return Undefined();
+        op = AdvSimdScalarTwoRegMiscOpcode::kUsqadd;
+        break;
+      case 0b01011:
+        if (size != 3) return Undefined();
+        op = u ? AdvSimdScalarTwoRegMiscOpcode::kNeg : AdvSimdScalarTwoRegMiscOpcode::kAbs;
+        break;
+      case 0b01000:
+        if (size != 3) return Undefined();
+        op =
+            u ? AdvSimdScalarTwoRegMiscOpcode::kCmgeZero : AdvSimdScalarTwoRegMiscOpcode::kCmgtZero;
+        break;
+      case 0b01010:
+        if (u || size != 3) return Undefined();
+        op = AdvSimdScalarTwoRegMiscOpcode::kCmltZero;
+        break;
+      case 0b01001:
+        if (u && size == 3) {
+          op = AdvSimdScalarTwoRegMiscOpcode::kCmleZero;
+          break;
+        }
+
+        if (u || size != 3) return Undefined();
+        op = AdvSimdScalarTwoRegMiscOpcode::kCmeqZero;
+        break;
       case 0b11101:
         // opcode=11101 splits on bit23 of the `size` field:
         //   bit23=0 (size ∈ {00, 01}): SCVTF (U=0) / UCVTF (U=1) —
@@ -7248,19 +7258,9 @@ class Decoder {
   }
 
   void DecodeLogicalShiftedReg() {
-    bool sf = GetBits<31, 1>();
-    uint8_t opc = GetBits<29, 2>();
-    uint8_t shift = GetBits<22, 2>();
-    bool n = GetBits<21, 1>();
-    uint8_t rm = GetBits<16, 5>();
-    uint8_t imm6 = GetBits<10, 6>();
-    uint8_t rn = GetBits<5, 5>();
-    uint8_t rd = GetBits<0, 5>();
-
-    // For 32-bit, imm6 must be < 32.
-    if (!sf && (imm6 >= 32)) {
-      return Undefined();
-    }
+    auto decoded = arm64::DecodeShiftedRegister(code_, true);
+    if (!decoded) return Undefined();
+    const auto [rd, rn, rm, shift, imm6, sf, opc, set_flags, n] = *decoded;
 
     const LogicalShiftedRegArgs args = {
         .opcode = LogicalShiftedRegOpcode{opc},
@@ -7276,24 +7276,10 @@ class Decoder {
   }
 
   void DecodeAddSubShiftedReg() {
-    bool sf = GetBits<31, 1>();
-    bool is_sub = GetBits<30, 1>();
-    bool set_flags = GetBits<29, 1>();
-    uint8_t shift = GetBits<22, 2>();
-    uint8_t rm = GetBits<16, 5>();
-    uint8_t imm6 = GetBits<10, 6>();
-    uint8_t rn = GetBits<5, 5>();
-    uint8_t rd = GetBits<0, 5>();
-
-    // shift == 11 is reserved.
-    if (shift == 0b11) {
-      return Undefined();
-    }
-
-    // For 32-bit, imm6 must be < 32.
-    if (!sf && (imm6 >= 32)) {
-      return Undefined();
-    }
+    auto decoded = arm64::DecodeShiftedRegister(code_, false);
+    if (!decoded) return Undefined();
+    const auto [rd, rn, rm, shift, imm6, sf, opc, set_flags, n] = *decoded;
+    const bool is_sub = opc != 0;
 
     const AddSubShiftedRegArgs args = {
         .dst = rd,

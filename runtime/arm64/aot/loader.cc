@@ -1,0 +1,243 @@
+// Copyright (C) 2026 The Android Open Source Project
+// SPDX-License-Identifier: Apache-2.0
+#include <fcntl.h>
+#include <sys/mman.h>
+#include <sys/stat.h>
+#include <sys/syscall.h>
+#include <sys/uio.h>
+#include <unistd.h>
+
+#include <algorithm>
+#include <cstring>
+#include <map>
+#include <mutex>
+#include <set>
+
+#include "berberis/guest_os_primitives/guest_map_shadow.h"
+#include "berberis/lite_translator/shared_fp_helper.h"
+#include "berberis/runtime_primitives/code_pool.h"
+#include "berberis/runtime_primitives/hot_profile.h"
+#include "berberis/runtime_primitives/translation_cache.h"
+#include "format.h"
+#include "selinux.h"
+
+namespace berberis {
+using namespace aot;
+struct MappedAotImage::Impl {
+  int fd = -1, source_fd = -1;
+  const uint8_t* index = nullptr;
+  size_t file_size = 0;
+  Header header{};
+  AotSourceRange source_range;
+  RuntimeIdentity identity;
+  const Unit* units = nullptr;
+  const Chunk* chunks = nullptr;
+  std::map<uint64_t, uint8_t*> maps;
+  std::set<uint64_t> bound;
+  std::optional<uint64_t> bias;
+  uint64_t mapped_bytes = 0;
+  std::mutex mutex;
+  ~Impl() {
+    if (index) munmap(const_cast<uint8_t*>(index), file_size);
+    if (fd >= 0) close(fd);
+    if (source_fd >= 0) close(source_fd);
+    // Code and binding mappings remain alive: CodePool recovery and active
+    // generated frames can outlive the directory entry and this index object.
+  }
+};
+MappedAotImage::MappedAotImage(std::unique_ptr<Impl> impl) : impl_(std::move(impl)) {}
+MappedAotImage::~MappedAotImage() = default;
+uint64_t MappedAotImage::mapped_code_bytes() const {
+  std::lock_guard lock(impl_->mutex);
+  return impl_->mapped_bytes;
+}
+
+std::unique_ptr<MappedAotImage> MappedAotImage::Open(int artifact_fd,
+                                                     int source_fd,
+                                                     const LiteTranslateParams& params,
+                                                     std::string* error,
+                                                     AotSourceRange source_range) {
+  auto fail = [&](const char* why) -> std::unique_ptr<MappedAotImage> {
+    *error = why;
+    return {};
+  };
+  auto p = std::make_unique<Impl>();
+  p->source_range = source_range;
+  struct stat st{};
+  if (getpagesize() != kPage || fstat(artifact_fd, &st) || !S_ISREG(st.st_mode) ||
+      st.st_size < static_cast<int64_t>(sizeof(Header)))
+    return fail("invalid artifact file");
+  p->fd = fcntl(artifact_fd, F_DUPFD_CLOEXEC, 0);
+  p->source_fd = fcntl(source_fd, F_DUPFD_CLOEXEC, 0);
+  if (p->fd < 0 || p->source_fd < 0) return fail("descriptor duplication failed");
+  p->file_size = st.st_size;
+  if (!ReadAt(p->fd, &p->header, sizeof(Header), 0)) return fail("truncated artifact header");
+  const auto& h = p->header;
+  if (h.magic != kMagic || h.reserved || h.file_bytes != p->file_size || !h.units || !h.chunks ||
+      h.index_offset % 8 || h.index_offset < kPage || h.units > p->file_size / sizeof(Unit) ||
+      h.chunks > p->file_size / sizeof(Chunk) ||
+      !Range(h.index_offset, h.units * sizeof(Unit), p->file_size) ||
+      h.chunks_offset != h.index_offset + h.units * sizeof(Unit) ||
+      !Range(h.chunks_offset, h.chunks * sizeof(Chunk), p->file_size) ||
+      h.chunks_offset + h.chunks * sizeof(Chunk) != p->file_size)
+    return fail("invalid artifact index layout");
+  if (p->identity.build_id.empty() || Configuration(params, p->identity) != h.config_hash)
+    return fail("incompatible runtime/configuration");
+  Hash source_hash{};
+  uint64_t source_size = 0;
+  if (!FileDigest(source_fd, &source_hash, &source_size, source_range))
+    return fail("source digest failed");
+  if (source_size != h.source_bytes || source_hash != h.source_hash)
+    return fail("source identity mismatch");
+  void* mapped = mmap(nullptr, p->file_size, PROT_READ, MAP_PRIVATE, p->fd, 0);
+  if (mapped == MAP_FAILED) {
+    LogAotAccessFailure(AotAccessOperation::kIndexMap, errno);
+    return fail("index mapping failed");
+  }
+  p->index = static_cast<const uint8_t*>(mapped);
+  if (Digest(std::span(p->index + h.index_offset, p->file_size - h.index_offset)) != h.index_hash)
+    return fail("index checksum mismatch");
+  p->units = reinterpret_cast<const Unit*>(p->index + h.index_offset);
+  p->chunks = reinterpret_cast<const Chunk*>(p->index + h.chunks_offset);
+  for (uint64_t i = 0; i < h.chunks; ++i) {
+    const auto& c = p->chunks[i];
+    if (c.reserved || !c.code_bytes || c.code_bytes % kPage || c.binding_bytes % kPage ||
+        c.file_offset < kPage || c.file_offset % kPage ||
+        c.code_bytes + c.binding_bytes >= (1ull << 30) || c.code_bytes >= (1ull << 30) ||
+        c.binding_bytes >= (1ull << 30) || !Range(c.file_offset, c.code_bytes, h.index_offset))
+      return fail("invalid code window");
+  }
+  for (uint64_t i = 0; i < h.units; ++i) {
+    const auto& u = p->units[i];
+    if (u.reserved || u.chunk >= h.chunks || (i && p->units[i - 1].file_offset >= u.file_offset) ||
+        !u.source_size || u.source_size > 1024 || !u.guest_size || u.guest_size > u.source_size ||
+        !u.code_size ||
+        (u.file_offset | u.vaddr | u.code_offset | u.code_size | u.source_size | u.guest_size) %
+            4 ||
+        (u.file_offset & 4095) != (u.vaddr & 4095) || u.refs_offset % 8 || u.recovery_offset % 4 ||
+        u.binding_offset % 8 || !Range(u.file_offset, u.source_size, source_size) ||
+        !Range(u.source_offset, u.source_size, h.index_offset) ||
+        !Range(u.refs_offset, uint64_t(u.refs) * sizeof(Reference), h.index_offset) ||
+        !Range(u.recovery_offset, uint64_t(u.recovery) * sizeof(Recovery), h.index_offset))
+      return fail("invalid translation unit");
+    const auto& c = p->chunks[u.chunk];
+    if (!Range(u.code_offset, u.code_size, c.code_bytes) ||
+        !Range(u.binding_offset, uint64_t(u.refs) * 8, c.binding_bytes))
+      return fail("translation unit exceeds window");
+  }
+  return std::unique_ptr<MappedAotImage>(new MappedAotImage(std::move(p)));
+}
+
+bool MappedAotImage::Lookup(uint64_t file_offset,
+                            GuestAddr pc,
+                            HostCodePiece* code,
+                            size_t* coverage) {
+  auto& p = *impl_;
+  if (file_offset < p.source_range.offset) return false;
+  const uint64_t relative_offset = file_offset - p.source_range.offset;
+  std::lock_guard lock(p.mutex);
+  auto it = std::lower_bound(
+      p.units, p.units + p.header.units, relative_offset, [](const Unit& u, uint64_t offset) {
+        return u.file_offset < offset;
+      });
+  if (it == p.units + p.header.units || it->file_offset != relative_offset) return false;
+  const auto& u = *it;
+  if ((pc & 4095) != (u.vaddr & 4095) || pc > UINT64_MAX - u.source_size) return false;
+  const uint64_t bias = pc - u.vaddr;
+  if (p.bias && *p.bias != bias) return false;
+  auto [executable, available] =
+      GuestMapShadow::GetInstance()->GetExecutableRegionSize(pc, u.source_size);
+  if (!executable || available < u.source_size) return false;
+  HotProfileRecord captured;
+  struct stat source_stat{};
+  if (!CaptureCodeSourceRecord(pc, u.source_size, &captured) ||
+      captured.file_offset != file_offset || fstat(p.source_fd, &source_stat) ||
+      captured.mapping_device != uint64_t(source_stat.st_dev) ||
+      captured.mapping_inode != uint64_t(source_stat.st_ino))
+    return false;
+  Bytes backing(u.source_size);
+  if (!ReadAt(p.source_fd, backing.data(), backing.size(), file_offset) ||
+      captured.bytes != backing ||
+      memcmp(backing.data(), p.index + u.source_offset, backing.size()))
+    return false;
+  const auto& c = p.chunks[u.chunk];
+  const auto bytes = std::span(p.index + c.file_offset + u.code_offset, u.code_size);
+  if (Digest(bytes) != u.code_hash) return false;
+  auto refs = std::span(reinterpret_cast<const Reference*>(p.index + u.refs_offset), u.refs);
+  auto recovery =
+      std::span(reinterpret_cast<const Recovery*>(p.index + u.recovery_offset), u.recovery);
+  std::vector<uint64_t> values;
+  for (const auto& r : refs) {
+    if ((r.code_offset & 3) || !Range(r.code_offset, kBindingCodeBytes, u.code_size)) return false;
+    uint64_t value = 0;
+    switch (static_cast<CodeReferenceKind>(r.kind)) {
+      case CodeReferenceKind::kGuestPc:
+        value = pc + r.value;
+        break;
+      case CodeReferenceKind::kHostAddress:
+        value = p.identity.anchor + r.value;
+        if (!p.identity.Contains(value)) return false;
+        break;
+      case CodeReferenceKind::kSharedFpHelper:
+        value = ResolveSharedFpHelper(r.value);
+        if (!value) return false;
+        break;
+      case CodeReferenceKind::kDispatchSlot:
+        value = reinterpret_cast<uintptr_t>(
+            TranslationCache::GetInstance()->GetHostCodePtr(pc + r.value));
+        break;
+      case CodeReferenceKind::kDispatchTable:
+        if (r.value) return false;
+        value = reinterpret_cast<uintptr_t>(TranslationCache::GetInstance()->main_table_ptr());
+        break;
+      default:
+        return false;
+    }
+    values.push_back(value);
+  }
+  for (auto r : recovery)
+    if ((r.fault | r.target) % 4 || r.fault >= u.code_size || r.target >= u.code_size) return false;
+  if (!p.maps.contains(u.chunk)) {
+    const uint64_t size = c.code_bytes + c.binding_bytes;
+    void* reservation = mmap(nullptr, size, PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    if (reservation == MAP_FAILED) return false;
+    auto* base = static_cast<uint8_t*>(reservation);
+    if (mmap(base,
+             c.code_bytes,
+             PROT_READ | PROT_EXEC,
+             MAP_PRIVATE | MAP_FIXED,
+             p.fd,
+             c.file_offset) == MAP_FAILED ||
+        (c.binding_bytes && mmap(base + c.code_bytes,
+                                 c.binding_bytes,
+                                 PROT_READ | PROT_WRITE,
+                                 MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED,
+                                 -1,
+                                 0) == MAP_FAILED)) {
+      const int failure = errno;
+      munmap(base, size);
+      LogAotAccessFailure(AotAccessOperation::kCodeMap, failure);
+      return false;
+    }
+    // MAP_FIXED only replaces our own PROT_NONE reservation, never another VMA.
+    p.maps.emplace(u.chunk, base);
+    p.mapped_bytes += c.code_bytes;
+  }
+  auto* base = p.maps.at(u.chunk);
+  uint64_t number = it - p.units;
+  if (!p.bound.contains(number)) {
+    memcpy(base + c.code_bytes + u.binding_offset, values.data(), values.size() * 8);
+    auto* pool = GetDefaultCodePoolInstance();
+    for (auto r : recovery)
+      pool->RegisterExternalRecovery(reinterpret_cast<uintptr_t>(base + u.code_offset + r.fault),
+                                     reinterpret_cast<uintptr_t>(base + u.code_offset + r.target));
+    __builtin___clear_cache(reinterpret_cast<char*>(base + u.code_offset),
+                            reinterpret_cast<char*>(base + u.code_offset + u.code_size));
+    p.bound.insert(number);
+    p.bias = bias;
+  }
+  *code = {AsHostCodeAddr(base + u.code_offset), u.code_size};
+  *coverage = u.source_size;
+  return true;
+}
+}  // namespace berberis

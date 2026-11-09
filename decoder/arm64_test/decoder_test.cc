@@ -74,6 +74,8 @@ class Recorder {
                        // field (0..3) — documented per family at the use site.
   int opcode = -1;     // handler-specific opcode enum, cast to int.
   int sysreg = -1;     // SystemReg value (MRS/MSR).
+  int shift_type = -1, shift_amount = -1, immr = -1, imms = -1;
+  bool invert = false, set_flags = false;
   int atomic_op = -1;  // AtomicOp value (exclusive / LSE atomics).
   bool is_store = false, is_signed = false, is_64bit_target = false;
   bool q = false, u = false, is_fp16 = false, is_adrp = false, scalar = false;
@@ -217,8 +219,12 @@ class Recorder {
   void AdvSimdScalarThreeSame(const Decoder::AdvSimdScalarThreeSameArgs&) {
     name = "AdvSimdScalarThreeSame";
   }
-  void AdvSimdScalarTwoRegMisc(const Decoder::AdvSimdScalarTwoRegMiscArgs&) {
+  void AdvSimdScalarTwoRegMisc(const Decoder::AdvSimdScalarTwoRegMiscArgs& a) {
     name = "AdvSimdScalarTwoRegMisc";
+    opcode = static_cast<int>(a.opcode);
+    rd = a.rd;
+    rn = a.rn;
+    size = a.size;
   }
   void AdvSimdScalarPairwise(const Decoder::AdvSimdScalarPairwiseArgs&) {
     name = "AdvSimdScalarPairwise";
@@ -251,7 +257,15 @@ class Recorder {
     rd = a.dst;
     is_adrp = a.is_adrp;
   }
-  void Bitfield(const Decoder::BitfieldArgs&) { name = "Bitfield"; }
+  void Bitfield(const Decoder::BitfieldArgs& a) {
+    name = "Bitfield";
+    rd = a.dst;
+    rn = a.src;
+    opcode = int(a.opcode);
+    immr = a.immr;
+    imms = a.imms;
+    is_64bit_target = a.is_64bit;
+  }
   void Extr(uint8_t, uint8_t, uint8_t, uint8_t, bool) { name = "Extr"; }
   void BranchImm(const Decoder::BranchImmArgs&) { name = "BranchImm"; }
   void BranchCond(const Decoder::BranchCondArgs&) { name = "BranchCond"; }
@@ -270,8 +284,28 @@ class Recorder {
     rn = a.src;
     sysreg = static_cast<int>(a.sysreg);
   }
-  void LogicalShiftedReg(const Decoder::LogicalShiftedRegArgs&) { name = "LogicalShiftedReg"; }
-  void AddSubShiftedReg(const Decoder::AddSubShiftedRegArgs&) { name = "AddSubShiftedReg"; }
+  void LogicalShiftedReg(const Decoder::LogicalShiftedRegArgs& a) {
+    name = "LogicalShiftedReg";
+    rd = a.dst;
+    rn = a.src1;
+    rm = a.src2;
+    opcode = int(a.opcode);
+    shift_type = int(a.shift_type);
+    shift_amount = a.shift_amount;
+    is_64bit_target = a.is_64bit;
+    invert = a.invert;
+  }
+  void AddSubShiftedReg(const Decoder::AddSubShiftedRegArgs& a) {
+    name = "AddSubShiftedReg";
+    rd = a.dst;
+    rn = a.src1;
+    rm = a.src2;
+    opcode = a.is_sub;
+    shift_type = int(a.shift_type);
+    shift_amount = a.shift_amount;
+    is_64bit_target = a.is_64bit;
+    set_flags = a.set_flags;
+  }
   void AddSubExtendedReg(const Decoder::AddSubExtendedRegArgs&) { name = "AddSubExtendedReg"; }
   void AddSubWithCarry(uint8_t, uint8_t, uint8_t, bool, bool, bool) { name = "AddSubWithCarry"; }
   void ConditionalSelect(const Decoder::ConditionalSelectArgs&) { name = "ConditionalSelect"; }
@@ -323,6 +357,24 @@ Recorder Decode(uint32_t enc) {
   Dec dec(&rec);
   dec.Decode(reinterpret_cast<const uint16_t*>(&enc));
   return rec;
+}
+
+TEST(Arm64DecoderTest, CompareAndTestBranchRejectReservedBit30) {
+  // Preserve both register widths, both conditions, and both branch classes.
+  for (uint32_t code : {0x3400000cU,
+                        0x3500000cU,
+                        0xb400000cU,
+                        0xb500000cU,
+                        0x3600000cU,
+                        0x3700000cU,
+                        0xb600000cU,
+                        0xb700000cU}) {
+    SCOPED_TRACE(code);
+    EXPECT_STREQ(Decode(code).name, (code & (1U << 25)) ? "TestAndBranch" : "CompareAndBranch");
+    EXPECT_STREQ(Decode(code | (1U << 30)).name, "Undefined");
+  }
+  // Observed at a runtime-patched C++ exception entry in Instagram.
+  EXPECT_STREQ(Decode(0xf4ccffcc).name, "Undefined");
 }
 
 // ============================================================================
@@ -786,6 +838,86 @@ TEST(Arm64DecoderTest, ReservedUndefined) {
     SCOPED_TRACE(r.note);
     EXPECT_STREQ(rec.name, "Undefined");
   }
+}
+
+TEST(Arm64DecoderTest, SharedIntegerRegisterAssemblerFixtures) {
+  // NDK 28 Clang, aarch64-linux-android35. Constants are assembled independently
+  // of the shared decoder and the randomized execution oracle.
+  struct Fixture {
+    uint32_t code;
+    bool logical;
+    int dst, src1, src2, shift, amount, opcode;
+    bool wide, invert, flags;
+  };
+  const Fixture cases[] = {
+      {0x8b02fc20, false, 0, 1, 2, 0, 63, 0, true, false, false},   // add x0,x1,x2,lsl63
+      {0x4b457c83, false, 3, 4, 5, 1, 31, 1, false, false, false},  // sub w3,w4,w5,lsr31
+      {0x8b9fffff, false, 31, 31, 31, 2, 63, 0, true, false, false},
+      {0x6b827c22, false, 2, 1, 2, 2, 31, 1, false, false, true},
+      {0x0a487ce6, true, 6, 7, 8, 1, 31, 0, false, false, false},
+      {0xaacaffe9, true, 9, 31, 10, 3, 63, 1, true, false, false},
+      {0xcaad058b, true, 11, 12, 13, 2, 1, 2, true, true, false},
+      {0xeae30c44, true, 4, 2, 3, 3, 3, 3, true, true, true},
+  };
+  for (const auto& f : cases) {
+    auto rec = Decode(f.code);
+    EXPECT_STREQ(rec.name, f.logical ? "LogicalShiftedReg" : "AddSubShiftedReg");
+    EXPECT_EQ(rec.rd, f.dst);
+    EXPECT_EQ(rec.rn, f.src1);
+    EXPECT_EQ(rec.rm, f.src2);
+    EXPECT_EQ(rec.shift_type, f.shift);
+    EXPECT_EQ(rec.shift_amount, f.amount);
+    EXPECT_EQ(rec.opcode, f.opcode);
+    EXPECT_EQ(rec.is_64bit_target, f.wide);
+    auto d = arm64::DecodeShiftedRegister(f.code, f.logical);
+    ASSERT_TRUE(d);
+    EXPECT_EQ(d->invert, f.invert);
+    EXPECT_EQ(d->set_flags, f.flags);
+  }
+  struct BitFixture {
+    uint32_t code;
+    int dst, src, r, s, opc;
+    bool wide;
+  };
+  for (auto f : {BitFixture{0x53010020, 0, 1, 1, 0, 2, false},    // lsl w0,w1,31
+                 BitFixture{0xd37ffc62, 2, 3, 63, 63, 2, true},   // lsr x2,x3,63
+                 BitFixture{0x131f7ca4, 4, 5, 31, 31, 0, false},  // asr w4,w5,31
+                 BitFixture{0xd340fce6, 6, 7, 0, 63, 2, true},    // shift by zero
+                 BitFixture{0xb37c0c85, 5, 4, 60, 3, 1, true},    // bfi
+                 BitFixture{0x33105fe6, 6, 31, 16, 23, 1, false}}) {
+    auto rec = Decode(f.code);
+    EXPECT_STREQ(rec.name, "Bitfield");
+    EXPECT_EQ(rec.rd, f.dst);
+    EXPECT_EQ(rec.rn, f.src);
+    EXPECT_EQ(rec.immr, f.r);
+    EXPECT_EQ(rec.imms, f.s);
+    EXPECT_EQ(rec.opcode, f.opc);
+    EXPECT_EQ(rec.is_64bit_target, f.wide);
+  }
+}
+
+TEST(Arm64DecoderTest, SharedIntegerRegisterReservedEncodings) {
+  for (uint32_t code : {0x0bc00000u,
+                        0x0b008000u,
+                        0x0a008000u,
+                        0x13400000u,
+                        0x93000000u,
+                        0x13200000u,
+                        0x13008000u,
+                        0x73000000u}) {
+    EXPECT_STREQ(Decode(code).name, "Undefined") << std::hex << code;
+  }
+}
+
+TEST(Arm64DecoderTest, ScalarCmeqZeroEncodingAndReservedWidths) {
+  auto decoded = Decode(0x5ee09820);  // GNU/LLVM: cmeq d0,d1,#0
+  EXPECT_STREQ(decoded.name, "AdvSimdScalarTwoRegMisc");
+  EXPECT_EQ(decoded.opcode, int(Recorder::Decoder::AdvSimdScalarTwoRegMiscOpcode::kCmeqZero));
+  EXPECT_EQ(decoded.rd, 0);
+  EXPECT_EQ(decoded.rn, 1);
+  EXPECT_EQ(decoded.size, 3);
+  for (uint32_t word : {0x5e209820u, 0x5e609820u, 0x5ea09820u})
+    EXPECT_STREQ(Decode(word).name, "Undefined");
 }
 
 }  // namespace

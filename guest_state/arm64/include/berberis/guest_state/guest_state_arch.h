@@ -28,6 +28,18 @@
 
 namespace berberis {
 
+#if defined(__loongarch__)
+// A return-directory hint owns no executable address. The validated high
+// 24 address bits select a stable allocated child table; every hit uses the
+// actual low 24 bits and reloads its live dispatch slot. Shared default child
+// tables must never be retained because their parent is replaced on allocation.
+struct ReturnCacheEntry {
+  uint64_t region = UINT64_MAX;  // Impossible normalized key, including target 0.
+  uintptr_t table = 0;
+};
+static_assert(sizeof(ReturnCacheEntry) == 16);
+#endif
+
 // Guest CPU state + interface to access guest memory.
 struct ThreadState {
   CPUState cpu;
@@ -59,6 +71,13 @@ struct ThreadState {
 
   // Point to the guest thread memory start position.
   void* thread_state_storage;
+
+#if defined(__loongarch__)
+  // Thread-owned, disposable lookup hints. Existing architectural field offsets
+  // remain unchanged. Guest signal delivery happens at synchronized exits;
+  // host handlers must not mutate these hints during generated execution.
+  ReturnCacheEntry return_cache{};
+#endif
 };
 
 inline constexpr unsigned kNumGuestRegs = std::size(CPUState{}.x);
@@ -89,9 +108,8 @@ inline constexpr int8_t kFlagCarryBit = FlagBitIndex(CPUState::kFlagCarry);
 inline constexpr int8_t kFlagOverflowBit = FlagBitIndex(CPUState::kFlagOverflow);
 
 // Mask selecting the four NZCV bits within cpu.flags (== 0xC101 on x86_64).
-inline constexpr uint16_t kFlagsNZCVMask =
-    static_cast<uint16_t>(CPUState::kFlagNegative | CPUState::kFlagZero | CPUState::kFlagCarry |
-                          CPUState::kFlagOverflow);
+inline constexpr uint16_t kFlagsNZCVMask = static_cast<uint16_t>(
+    CPUState::kFlagNegative | CPUState::kFlagZero | CPUState::kFlagCarry | CPUState::kFlagOverflow);
 
 // ARM FCMP result encodings (ARM ARM C6.2.70) as cpu.flags words:
 //   greater   N0 Z0 C1 V0 -> C

@@ -39,6 +39,7 @@ class ScopedFd {
   ScopedFd& operator=(const ScopedFd&) = delete;
   ScopedFd& operator=(ScopedFd&&) = delete;
   ~ScopedFd() { reset(-1); }
+  int Get() const { return fd_; }
 
  private:
   void reset(int fd) {

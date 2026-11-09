@@ -1,0 +1,3537 @@
+// Copyright (C) 2026 The Android Open Source Project
+// SPDX-License-Identifier: Apache-2.0
+#include "berberis/lite_translator/unified_native.h"
+
+#include <asm/hwcap.h>
+#include <sys/auxv.h>
+
+#include <algorithm>
+#include <array>
+#include <atomic>
+#include <bit>
+#include <vector>
+
+#include "berberis/assembler/loongarch64.h"
+#include "berberis/guest_state/guest_state.h"
+#include "berberis/lite_translator/precise_fp_lane.h"
+#include "berberis/lite_translator/shared_fp_helper.h"
+#include "berberis/lite_translator/translation_diagnostics.h"
+#include "berberis/optimizing_translator/fp_class_analysis.h"
+#include "berberis/optimizing_translator/fp_helper_key.h"
+#include "berberis/optimizing_translator/live_range_split.h"
+#include "berberis/optimizing_translator/machine_ir.h"
+#include "berberis/optimizing_translator/native_allocation.h"
+#include "berberis/optimizing_translator/region_optimizer.h"
+#include "berberis/optimizing_translator/vector_crypto.h"
+#include "berberis/runtime_primitives/code_pool.h"
+#include "berberis/runtime_primitives/translation_cache.h"
+
+namespace berberis {
+namespace {
+using namespace opt;
+using A = loongarch64::Assembler;
+using R = loongarch64::Register;
+using V = loongarch64::SimdRegister;
+// No Lite fixed-cache, ABI-preserved, thread, or guest-PC register is stolen.
+constexpr std::array<R, 15> kRegisters = {A::a0,
+                                          A::a1,
+                                          A::a2,
+                                          A::a3,
+                                          A::a4,
+                                          A::a5,
+                                          A::a6,
+                                          A::a7,
+                                          A::t2,
+                                          A::t3,
+                                          A::t4,
+                                          A::t5,
+                                          A::t6,
+                                          A::t7,
+                                          A::t8};
+R Physical(unsigned index) {
+  for (auto r : kRegisters)
+    if (r.GetPhysicalIndex() == index) return r;
+  UNREACHABLE();
+}
+// vr0..vr3 are scratch; FP activations preserve and borrow vr4/vr5. vr6..vr8
+// belong to Lite's fixed cache, and
+// vr24..vr31 are host ABI-preserved. Helpers are not admitted in this region.
+constexpr std::array<V, 15> kVectorRegisters = {A::vr9,
+                                                A::vr10,
+                                                A::vr11,
+                                                A::vr12,
+                                                A::vr13,
+                                                A::vr14,
+                                                A::vr15,
+                                                A::vr16,
+                                                A::vr17,
+                                                A::vr18,
+                                                A::vr19,
+                                                A::vr20,
+                                                A::vr21,
+                                                A::vr22,
+                                                A::vr23};
+V VectorPhysical(unsigned index) {
+  for (auto r : kVectorRegisters)
+    if (r.GetPhysicalIndex() == index) return r;
+  UNREACHABLE();
+}
+constexpr auto kNativeSlots = [] {
+  std::array<unsigned, kStateSlots> slots{};
+  for (unsigned i = 0; i < slots.size(); ++i) slots[i] = i;
+  return slots;
+}();
+static_assert(CPUState::kFlagNegative == 8 && CPUState::kFlagZero == 4 &&
+              CPUState::kFlagCarry == 2 && CPUState::kFlagOverflow == 1);
+bool HasScalarMinMaxFast(const FpDescriptor& f, unsigned width) {
+  const bool minimum = f.operation == FpOperation::kMin || f.operation == FpOperation::kMinNum;
+  if ((!minimum && f.operation != FpOperation::kMax && f.operation != FpOperation::kMaxNum) ||
+      f.lanes != 1 || f.absolute || f.zero || f.pair || f.general || f.from_general || f.indexed ||
+      f.reduction || f.conditional || (width != 32 && width != 64))
+    return false;
+  return true;
+}
+bool HasVectorFloatFast(const FpDescriptor& f, unsigned width) {
+  const bool fused = f.operation == FpOperation::kFma;
+  if (f.lanes <= 1 || f.absolute || f.zero || f.pair || f.general || f.from_general ||
+      f.reduction || f.conditional || f.negate_addend || (width != 32 && width != 64) ||
+      (!fused && f.operation != FpOperation::kMul && f.operation != FpOperation::kAdd &&
+       f.operation != FpOperation::kSub))
+    return false;
+  return true;
+}
+bool HasFloatingPoint(const Region& r) {
+  for (const auto& b : r.blocks)
+    for (const auto& n : b.nodes)
+      if (n.op == Op::kFloat) return true;
+  return false;
+}
+bool NeedsHardwareFpEnvironment(const Region& r) {
+  for (const auto& b : r.blocks)
+    for (const auto& n : b.nodes)
+      if (n.op == Op::kFloat && n.fp.operation != FpOperation::kToInt) return true;
+  return false;
+}
+bool HasAtomic(const Region& r) {
+  for (const auto& b : r.blocks)
+    for (const auto& n : b.nodes)
+      if (n.op == Op::kAtomic || n.op == Op::kStoreExclusive) return true;
+  return false;
+}
+bool HasRepeatedFpPair(const Region& r) {
+  for (const auto& b : r.blocks) {
+    std::vector<std::array<uint32_t, 3>> pairs;
+    for (const auto& n : b.nodes) {
+      if (n.op != Op::kFloat || n.fp.lanes <= 1) continue;
+      const std::array<uint32_t, 3> pair{n.inputs[0], n.inputs[1], n.width};
+      if (std::find(pairs.begin(), pairs.end(), pair) != pairs.end()) return true;
+      pairs.push_back(pair);
+    }
+  }
+  return false;
+}
+constexpr unsigned kFpScratchBytes = 320;
+unsigned FrameBytes(const Region& r, const NativeAllocation& plan) {
+  // A small leaf with no spills, memory effects or cyclic home copies needs
+  // neither private temporaries nor a recovery frame. Keep all other cases
+  // on the general frame path, including software arithmetic flags.
+  if (!plan.spill_bytes && r.blocks.size() == 2 && r.snapshots.empty()) {
+    const auto& block = r.blocks[1];
+    bool leaf = block.runtime == RuntimeOperation::kNone;
+    for (const auto& n : block.nodes)
+      if (HasMemoryEffect(n.op) || n.op == Op::kFloat || n.op == Op::kAddFlags ||
+          n.op == Op::kSubFlags)
+        leaf = false;
+    for (const auto& edge : block.successors) {
+      if (edge.target != kInvalid) leaf = false;
+      for (unsigned slot = 0; slot < kStateSlots; ++slot) {
+        const auto& loc = *plan.locations[edge.arguments[slot]];
+        if (loc.kind == LocationKind::kHome && loc.index != slot) leaf = false;
+      }
+    }
+    if (leaf) return 0;
+  }
+  return (plan.spill_bytes + 32 + (HasFloatingPoint(r) ? kFpScratchBytes : 0) +
+          (HasAtomic(r) ? 64 : 0) + 15) &
+         ~15u;
+}
+int Home(unsigned slot) {
+  if (slot == kThreadPointerSlot) return offsetof(ThreadState, tls);
+  if (slot == kReservationAddressSlot) return offsetof(ThreadState, cpu.reservation_address);
+  if (slot == kReservationLowSlot) return offsetof(ThreadState, cpu.reservation_value);
+  if (slot == kReservationHighSlot) return offsetof(ThreadState, cpu.reservation_value) + 8;
+  if (slot == kFpcrSlot) return offsetof(ThreadState, cpu.cached_fpcr);
+  if (slot == kFpsrSlot) return offsetof(ThreadState, cpu.emulated_fpsr);
+  if (slot == kNzcvSlot) return offsetof(ThreadState, cpu) + offsetof(CPUState, flags);
+  if (slot >= 32 && slot < 64)
+    return offsetof(ThreadState, cpu) + offsetof(CPUState, v) + (slot - 32) * 16;
+  CHECK_LT(slot, 32u);
+  return offsetof(ThreadState, cpu) +
+         (slot == 31 ? offsetof(CPUState, sp) : offsetof(CPUState, x) + slot * 8);
+}
+// One mathematical body for local and process-wide leaves. The explicit
+// frame base is independent of the caller's spill layout and never changes sp.
+void EmitFpLeaf(A& as, const FpDescriptor& descriptor, unsigned width, bool hardware_environment,
+                R frame, int base, const PreciseFpLane::HostAddress& address) {
+  as.Vld(A::vr9, frame, base + 192);
+  as.Vld(A::vr10, frame, base + 208);
+  as.Vld(A::vr11, frame, base + 224);
+  as.LdWU(A::t6, frame, base + 256);
+  as.LdWU(A::t7, frame, base + 264);
+  if (hardware_environment) {
+    // ARM RMode 0,1,2,3 -> host 0,2,3,1; clear host flags and disable traps.
+    as.BstrpickD(A::t0, A::t6, 23, 22);
+    as.SlliD(A::t0, A::t0, 1);
+    as.LiOptimized(A::t1, 0x78);
+    as.SrlD(A::t1, A::t1, A::t0);
+    as.Andi(A::t1, A::t1, 3);
+    as.SlliD(A::t1, A::t1, 8);
+    as.Movgr2fcsr(A::t1);
+  }
+  arm64::MathFpInsn x;
+  x.width = width;
+  x.absolute = descriptor.absolute;
+  x.general = descriptor.general;
+  x.uns = descriptor.uns;
+  x.exact = descriptor.exact;
+  x.rounding = descriptor.rounding;
+  x.int_width = descriptor.int_width;
+  x.fractional = descriptor.fractional;
+  switch (descriptor.operation) {
+    case FpOperation::kCompareFlags:
+    case FpOperation::kConvert:
+      break;
+    case FpOperation::kAbs:
+      x.op = arm64::MathFpOp::kAbs;
+      break;
+    case FpOperation::kNeg:
+      x.op = arm64::MathFpOp::kNeg;
+      break;
+    case FpOperation::kEq:
+      x.op = arm64::MathFpOp::kEq;
+      break;
+    case FpOperation::kGt:
+      x.op = arm64::MathFpOp::kGt;
+      break;
+    case FpOperation::kGe:
+      x.op = arm64::MathFpOp::kGe;
+      break;
+    case FpOperation::kLt:
+      x.op = arm64::MathFpOp::kLt;
+      break;
+    case FpOperation::kLe:
+      x.op = arm64::MathFpOp::kLe;
+      break;
+    case FpOperation::kAbsDiff:
+      x.op = arm64::MathFpOp::kAbsDiff;
+      break;
+    case FpOperation::kDiv:
+    case FpOperation::kMul:
+      x.op = arm64::MathFpOp::kMul;
+      break;
+    case FpOperation::kNegMul:
+      x.op = arm64::MathFpOp::kNegMul;
+      break;
+    case FpOperation::kAdd:
+      x.op = arm64::MathFpOp::kAdd;
+      break;
+    case FpOperation::kSub:
+      x.op = arm64::MathFpOp::kSub;
+      break;
+    case FpOperation::kFma:
+      x.op = arm64::MathFpOp::kFma;
+      break;
+    case FpOperation::kFms:
+      x.op = arm64::MathFpOp::kFms;
+      break;
+    case FpOperation::kSqrt:
+      x.op = arm64::MathFpOp::kSqrt;
+      break;
+    case FpOperation::kMax:
+      x.op = arm64::MathFpOp::kMax;
+      break;
+    case FpOperation::kMin:
+      x.op = arm64::MathFpOp::kMin;
+      break;
+    case FpOperation::kMaxNum:
+      x.op = arm64::MathFpOp::kMaxNum;
+      break;
+    case FpOperation::kMinNum:
+      x.op = arm64::MathFpOp::kMinNum;
+      break;
+    case FpOperation::kRecps:
+      x.op = arm64::MathFpOp::kRecps;
+      break;
+    case FpOperation::kRsqrts:
+      x.op = arm64::MathFpOp::kRsqrts;
+      break;
+    case FpOperation::kRsqrte:
+      x.op = arm64::MathFpOp::kRsqrte;
+      break;
+    case FpOperation::kRecpe:
+      x.op = arm64::MathFpOp::kRecpe;
+      break;
+    case FpOperation::kRound:
+      x.op = arm64::MathFpOp::kRound;
+      break;
+    case FpOperation::kToInt:
+      x.op = arm64::MathFpOp::kToInt;
+      break;
+    case FpOperation::kFromInt:
+      x.op = arm64::MathFpOp::kFromInt;
+      break;
+    default:
+      UNREACHABLE();
+  }
+  auto lane = [&](V source, unsigned index, R dest) {
+    if (index)
+      as.VbsrlV(A::vr0, source, index * (width / 8));
+    else
+      as.VorV(A::vr0, source, source);
+    as.Movfr2grD(dest, A::vr0);
+    if (width == 32) as.BstrpickD(dest, dest, 31, 0);
+  };
+  const bool conversion = descriptor.operation == FpOperation::kConvert;
+  const bool narrow = conversion && width > descriptor.output_width;
+  if (narrow && descriptor.high)
+    as.VorV(A::vr12, A::vr11, A::vr11);
+  else
+    as.VxorV(A::vr12, A::vr12, A::vr12);
+  for (unsigned i = 0; i < (descriptor.reduction ? 3u : descriptor.lanes); ++i) {
+    if (conversion) {
+      const unsigned out = descriptor.output_width;
+      const unsigned input_lane = i + (descriptor.high && !narrow ? 64 / width : 0);
+      as.VbsrlV(A::vr0, A::vr9, input_lane * (width / 8));
+      as.Movfr2grD(A::t0, A::vr0);
+      if (width < 64) as.BstrpickD(A::t0, A::t0, width - 1, 0);
+      PreciseFpLane precise(as, {});
+      if (width == 16)
+        precise.HalfWidenLane(out);
+      else if (out == 16)
+        precise.HalfNarrowLane(width);
+      else
+        precise.EmitUnaryFpLane(width, out, false);
+      const unsigned output_lane = i + (descriptor.high && narrow ? 64 / out : 0);
+      if (out == 64)
+        as.Vinsgr2vrD(A::vr12, A::t0, output_lane);
+      else if (out == 32)
+        as.Vinsgr2vrW(A::vr12, A::t0, output_lane);
+      else
+        as.Vinsgr2vrH(A::vr12, A::t0, output_lane);
+      continue;
+    }
+    if (descriptor.reduction) {
+      const V source = i < 2 ? A::vr9 : A::vr12;
+      const unsigned first = i < 2 ? 2 * i : 0;
+      lane(source, first, A::t0);
+      lane(source, first + 1, A::t1);
+    } else if (descriptor.pair) {
+      const unsigned pairs = std::max(1u, unsigned(descriptor.lanes) / 2);
+      const V source = i < pairs ? A::vr9 : A::vr10;
+      lane(source, 2 * (i % pairs), A::t0);
+      lane(source, 2 * (i % pairs) + 1, A::t1);
+    } else {
+      if (descriptor.from_general)
+        as.Movfr2grD(A::t0, A::vr9);
+      else
+        lane(A::vr9, i, A::t0);
+      if (descriptor.zero)
+        as.Move(A::t1, A::zero);
+      else
+        lane(A::vr10, descriptor.indexed ? descriptor.element : i, A::t1);
+    }
+    lane(A::vr11, i, A::t2);
+    if (descriptor.negate_addend) {
+      as.LiOptimized(A::t3, uint64_t{1} << (width - 1));
+      as.Xor(A::t2, A::t2, A::t3);
+    }
+    PreciseFpLane precise(as, address);
+    if (descriptor.operation == FpOperation::kCompareFlags) {
+      auto* done = as.MakeLabel();
+      if (descriptor.conditional) {
+        auto* compare = as.MakeLabel();
+        as.Bnez(A::t2, *compare);
+        as.LiOptimized(A::t0, descriptor.fallback_nzcv);
+        as.B(*done);
+        as.Bind(compare);
+      }
+      precise.CompareFlags(width, descriptor.exact);
+      as.Bind(done);
+    } else if (descriptor.from_general)
+      precise.EmitFromGeneral(width, descriptor.int_width, descriptor.uns, descriptor.fractional);
+    else if (descriptor.operation == FpOperation::kDiv)
+      precise.EmitDivide(width);
+    else
+      precise.Emit(x);
+    if (descriptor.reduction && i == 2) {
+      as.VxorV(A::vr12, A::vr12, A::vr12);
+      as.Vinsgr2vrW(A::vr12, A::t0, 0);
+    } else if (width == 64 || x.general)
+      as.Vinsgr2vrD(A::vr12, A::t0, i);
+    else
+      as.Vinsgr2vrW(A::vr12, A::t0, i);
+  }
+  as.Vst(A::vr12, frame, base + 240);
+  as.StW(A::t7, frame, base + 264);
+  // The activation owns host FCSR. All normal/runtime/recovery exits restore
+  // it; guest memory accesses keep exact SSA snapshots while the mode is live.
+  as.Jirl(A::zero, A::ra, 0);
+}
+
+class Emitter {
+ public:
+  Emitter(const Region& r, const NativeAllocation& plan, MachineCode* code,
+          const LiteTranslateParams& p, const opt::MachineIR* machine = nullptr)
+      : region_(r),
+        plan_(plan),
+        machine_(machine),
+        code_(code),
+        params_(p),
+        as_(code),
+        costs_(p.diagnostics, code, r.source_begin),
+        frame_(FrameBytes(r, plan)) {
+    const unsigned long hwcap = p.target_hwcap ? *p.target_hwcap : getauxval(AT_HWCAP);
+    cache_fp_pair_ = HasRepeatedFpPair(r);
+    if (p.enable_fp_class_analysis && HasFloatingPoint(r)) {
+      // Avoid a whole-region dataflow pass for integer-only code and ordinary
+      // unknown FP inputs. Bit-copy-only zero proofs can be added later; this
+      // gate only forgoes opportunities, never changes the fallback semantics.
+      bool seed = false;
+      for (const auto& block : r.blocks)
+        for (const auto& n : block.nodes)
+          seed |= n.op == Op::kConstant || n.op == Op::kInsert16 ||
+                  (n.op == Op::kXor && n.inputs[0] == n.inputs[1]);
+      if (seed) fp_classes_ = opt::AnalyzeFpClasses(r);
+    }
+    unaligned_vector_load_ = (hwcap & HWCAP_LOONGARCH_UAL) != 0;
+    lbt_arm_ = p.enable_lbt && (hwcap & HWCAP_LOONGARCH_LBT_ARM);
+    lbt_x86_ = lbt_arm_ && (hwcap & HWCAP_LOONGARCH_LBT_X86);
+  }
+  void Run() {
+    for (unsigned i = 0; i < region_.blocks.size(); ++i) labels_.push_back(as_.MakeLabel());
+    if (frame_) as_.AddiD(A::sp, A::sp, -int(frame_));
+    if (NeedsHardwareFpEnvironment(region_)) {
+      as_.Movfcsr2gr(A::t0);
+      as_.StD(A::t0, A::sp, FpBase() + 272);
+      as_.Vst(A::vr4, A::sp, FpBase() + 288);
+      if (cache_fp_pair_) as_.Vst(A::vr5, A::sp, FpBase() + 304);
+      LoadHome(kFpcrSlot, A::t0);
+      SetFpEnvironment(true);
+    }
+    costs_.Area(CodeArea::kBody);
+    // Only an external entry imports homes. Internal edges pass the block
+    // arguments directly into their assigned locations, including root loops.
+    Transfer(Locations(region_.blocks[0].successors[0].arguments), 1);
+    for (unsigned b = 1; b < region_.blocks.size(); ++b) {
+      const auto& block = region_.blocks[b];
+      as_.Bind(labels_[b]);
+      hardware_flags_ = kInvalid;  // No flag-state assumption at a CFG join.
+      known_fpcr_ = kInvalid;
+      cached_fp_pair_ = {kInvalid, kInvalid, 0};
+      memory_ordered_ = false;
+      for (unsigned i = 0; i < block.nodes.size(); ++i) {
+        if (machine_ && !machine_->blocks[b][i].barrier)
+          EmitMachine(machine_->blocks[b][i]);
+        else
+          Emit(block.nodes[i], block);
+      }
+      if (block.runtime != RuntimeOperation::kNone) {
+        Read(*plan_.locations[block.runtime_operand], A::t0);
+        as_.StD(A::t0, A::sp, plan_.spill_bytes + 24);
+        Materialize(Locations(block.successors[0].arguments));
+        as_.LdD(A::a1, A::sp, plan_.spill_bytes + 24);
+        LiteRuntimeOperation operation = LiteRuntimeOperation::kSyscall;
+        if (block.runtime == RuntimeOperation::kReadCounter)
+          operation = LiteRuntimeOperation::kReadCounter;
+        if (block.runtime == RuntimeOperation::kInvalidateInstructionLine)
+          operation = LiteRuntimeOperation::kInvalidateInstructionLine;
+        as_.LiOptimized(A::a2, static_cast<uint64_t>(operation));
+        as_.AddiD(A::s7, A::s7, block.runtime_pc - region_.source_begin);
+        RestoreFpEnvironment();
+        if (frame_) as_.AddiD(A::sp, A::sp, frame_);
+        auto* entry = params_.allow_dispatch && config::kLinkJumpsBetweenRegions
+                          ? berberis_entry_LiteRuntime
+                          : berberis_entry_LiteRuntimeAndExit;
+        const auto address = reinterpret_cast<uint64_t>(entry);
+        Reference(A::t0, address, CodeReferenceKind::kHostAddress, address);
+        as_.Jirl(A::zero, A::t0, 0);
+      } else if (block.dynamic_target != kInvalid) {
+        // Read the target before materializing potentially aliased homes.
+        // s7 is reserved for the dispatch PC; state copies and FP restoration
+        // never use it, so no activation store/reload is needed here.
+        Read(*plan_.locations[block.dynamic_target], A::s7);
+        Materialize(Locations(block.successors[0].arguments));
+        RestoreFpEnvironment();
+        if (frame_) as_.AddiD(A::sp, A::sp, frame_);
+        IndirectDispatch(block.is_return);
+      } else if (block.condition != kInvalid) {
+        R condition = Input(block.condition, A::t0);
+        if (block.condition_width == 32) {
+          as_.BstrpickD(A::t0, condition, 31, 0);
+          condition = A::t0;
+        }
+        const unsigned fallthrough = block.successors[1].target == b + 1 ? 1 : 0;
+        const unsigned side = 1 - fallthrough;
+        auto* label = as_.MakeLabel();
+        if (side)
+          as_.Bne(condition, A::zero, *label);
+        else
+          as_.Beq(condition, A::zero, *label);
+        side_exits_.push_back({label, b, side});
+        EdgeExit(
+            block, block.successors[fallthrough], block.successors[fallthrough].target == b + 1);
+      } else
+        EdgeExit(block, block.successors[0], block.successors[0].target == b + 1);
+    }
+    // Keep normal fallthrough contiguous. Side edges retain their own parallel
+    // copies, while pending-signal materialization is always out of the hot path.
+    costs_.Area(CodeArea::kControl);
+    for (const auto& side : side_exits_) {
+      as_.Bind(side.label);
+      const auto& block = region_.blocks[side.block];
+      EdgeExit(block, block.successors[side.edge]);
+    }
+    for (const auto& pending : pending_exits_) {
+      as_.Bind(pending.label);
+      Materialize(pending.values);
+      Exit(pending.pc, false);
+    }
+    costs_.Area(CodeArea::kRecovery);
+    for (const auto& recovery : recoveries_) {
+      as_.Bind(recovery.label);
+      Materialize(recovery.record.slots);
+      Exit(recovery.record.guest_pc, false);
+    }
+    costs_.Area(CodeArea::kFpCold);
+    for (const auto& site : fp_call_sites_) {
+      as_.Bind(site.slow);
+      FloatSlow(*site.node, *site.block);
+      as_.B(*site.resume);
+    }
+    // Local semantic routines are deduplicated by operation/shape. They never
+    // decode or dispatch guest instructions and contain no guest memory access.
+    for (const auto& body : fp_bodies_) EmitFpBody(body);
+    as_.Finalize();
+    costs_.Finish();
+  }
+
+ private:
+  struct Recovery {
+    A::Label* label;
+    RecoveryRecord record;
+  };
+  void LoadHome(unsigned slot, R dst) {
+    if (slot == kFpcrSlot || slot == kFpsrSlot)
+      as_.LdWU(dst, A::s8, Home(slot));
+    else if (slot == kNzcvSlot)
+      as_.LdHU(dst, A::s8, Home(slot));
+    else
+      as_.LdD(dst, A::s8, Home(slot));
+  }
+  void StoreHome(unsigned slot, R src) {
+    if (slot == kFpcrSlot || slot == kFpsrSlot)
+      as_.StW(src, A::s8, Home(slot));
+    else if (slot == kNzcvSlot)
+      as_.StH(src, A::s8, Home(slot));
+    else
+      as_.StD(src, A::s8, Home(slot));
+  }
+  void Read(const ValueLocation& loc, R dst) {
+    switch (loc.kind) {
+      case LocationKind::kHome:
+        LoadHome(loc.index, dst);
+        break;
+      case LocationKind::kGpr:
+        if (dst != Physical(loc.index)) as_.Move(dst, Physical(loc.index));
+        break;
+      case LocationKind::kSpill:
+        as_.LdD(dst, A::sp, loc.index);
+        break;
+      case LocationKind::kConstant:
+        as_.LiOptimized(dst, loc.constant.low);
+        break;
+      default:
+        UNREACHABLE();
+    }
+  }
+  R Input(ValueId id, R scratch) {
+    const auto& loc = *plan_.locations[id];
+    if (loc.kind == LocationKind::kGpr) return Physical(loc.index);
+    Read(loc, scratch);
+    return scratch;
+  }
+  void Reference(R reg, uint64_t address, CodeReferenceKind kind, uint64_t value) {
+    code_->AddCodeReference(as_.pc(), kind, value);
+    if (params_.symbolic_references) {
+      as_.Pcalau12i(reg, 0);
+      as_.LdD(reg, reg, 0);
+    } else
+      as_.Li(reg, address);
+  }
+  void Exit(uint64_t pc, bool dispatch) {
+    const int64_t delta = static_cast<int64_t>(pc - region_.source_begin);
+    if (delta >= -2048 && delta <= 2047)
+      as_.AddiD(A::s7, A::s7, delta);
+    else
+      Reference(A::s7, pc, CodeReferenceKind::kGuestPc, pc - region_.source_begin);
+    RestoreFpEnvironment();
+    if (frame_) as_.AddiD(A::sp, A::sp, frame_);
+    if (dispatch && params_.allow_dispatch && config::kLinkJumpsBetweenRegions) {
+      auto* pending = as_.MakeLabel();
+      as_.LdBU(A::t0, A::s8, offsetof(ThreadState, pending_signals_status));
+      as_.AddiD(A::t1, A::zero, kPendingSignalsPresent);
+      as_.Beq(A::t0, A::t1, *pending);
+      uint64_t slot =
+          params_.symbolic_references
+              ? 0
+              : reinterpret_cast<uint64_t>(TranslationCache::GetInstance()->GetHostCodePtr(pc));
+      Reference(A::t0, slot, CodeReferenceKind::kDispatchSlot, pc - region_.source_begin);
+      as_.LdD(A::t0, A::t0, 0);
+      as_.Jirl(A::zero, A::t0, 0);
+      as_.Bind(pending);
+    }
+    Reference(
+        A::t0, kEntryExitGeneratedCode, CodeReferenceKind::kHostAddress, kEntryExitGeneratedCode);
+    as_.Jirl(A::zero, A::t0, 0);
+  }
+  void IndirectDispatch(bool is_return) {
+    if (params_.allow_dispatch && config::kLinkJumpsBetweenRegions) {
+      auto* pending = as_.MakeLabel();
+      as_.LdBU(A::t0, A::s8, offsetof(ThreadState, pending_signals_status));
+      as_.AddiD(A::t1, A::zero, kPendingSignalsPresent);
+      as_.Beq(A::t0, A::t1, *pending);
+      const bool cache_return = is_return && params_.enable_return_cache;
+      constexpr size_t cache_offset = offsetof(ThreadState, return_cache);
+      static_assert(cache_offset + sizeof(ThreadState::return_cache) <= 2048);
+      if (cache_return) {
+        auto* miss = as_.MakeLabel();
+        as_.BstrpickD(A::t4, A::s7, 47, 24);
+        as_.LdD(A::t3, A::s8, cache_offset);
+        as_.LdD(A::t2, A::s8, cache_offset + 8);
+        as_.Bne(A::t3, A::t4, *miss);
+        as_.BstrpickD(A::t1, A::s7, 23, 0);
+        as_.AlslD(A::t1, A::t1, A::t2, 3);
+        as_.LdD(A::t0, A::t1, 0);
+        as_.Jirl(A::zero, A::t0, 0);
+        as_.Bind(miss);
+      }
+      uint64_t table =
+          params_.symbolic_references
+              ? 0
+              : reinterpret_cast<uint64_t>(TranslationCache::GetInstance()->main_table_ptr());
+      Reference(A::t0, table, CodeReferenceKind::kDispatchTable, 0);
+      // Match the authoritative table's low-48-bit key, preserving the full
+      // guest target in s7. Read live slots so invalidation remains effective.
+      as_.BstrpickD(A::t1, A::s7, 47, 24);
+      as_.AlslD(A::t0, A::t1, A::t0, 3);
+      as_.LdD(A::t0, A::t0, 0);
+      if (cache_return) as_.Move(A::t2, A::t0);
+      as_.BstrpickD(A::t1, A::s7, 23, 0);
+      as_.AlslD(A::t0, A::t1, A::t0, 3);
+      as_.LdD(A::t0, A::t0, 0);
+      if (cache_return) {
+        auto* dispatch = as_.MakeLabel();
+        Reference(A::t3, kEntryNotTranslated, CodeReferenceKind::kHostAddress, kEntryNotTranslated);
+        as_.Beq(A::t0, A::t3, *dispatch);
+        // Retain only allocated directory pages, whose lifetime matches the
+        // translation cache. Never cache an executable address or default page.
+        as_.StD(A::t2, A::s8, cache_offset + 8);
+        as_.StD(A::t4, A::s8, cache_offset);
+        as_.Bind(dispatch);
+      }
+      as_.Jirl(A::zero, A::t0, 0);
+      as_.Bind(pending);
+    }
+    Reference(
+        A::t0, kEntryExitGeneratedCode, CodeReferenceKind::kHostAddress, kEntryExitGeneratedCode);
+    as_.Jirl(A::zero, A::t0, 0);
+  }
+  static bool SameLocation(const ValueLocation& a, const ValueLocation& b) {
+    return a.kind == b.kind && a.type == b.type && a.index == b.index;
+  }
+  void Write(const ValueLocation& dst, R src) {
+    if (dst.kind == LocationKind::kHome)
+      StoreHome(dst.index, src);
+    else if (dst.kind == LocationKind::kSpill)
+      as_.StD(src, A::sp, dst.index);
+    else if (dst.kind == LocationKind::kGpr) {
+      if (Physical(dst.index) != src) as_.Move(Physical(dst.index), src);
+    } else
+      UNREACHABLE();
+  }
+  void ReadVector(const ValueLocation& loc, V dst) {
+    CHECK(loc.type == Type::kV128);
+    switch (loc.kind) {
+      case LocationKind::kHome:
+        as_.Vld(dst, A::s8, Home(loc.index));
+        break;
+      case LocationKind::kVector:
+        if (dst != VectorPhysical(loc.index))
+          as_.VorV(dst, VectorPhysical(loc.index), VectorPhysical(loc.index));
+        break;
+      case LocationKind::kSpill:
+        as_.Vld(dst, A::sp, loc.index);
+        break;
+      case LocationKind::kConstant:
+        as_.LiOptimized(A::t1, loc.constant.low);
+        as_.Vinsgr2vrD(dst, A::t1, 0);
+        as_.LiOptimized(A::t1, loc.constant.high);
+        as_.Vinsgr2vrD(dst, A::t1, 1);
+        break;
+      default:
+        UNREACHABLE();
+    }
+  }
+  V VectorInput(ValueId id, V scratch) {
+    const auto& loc = *plan_.locations[id];
+    if (loc.kind == LocationKind::kVector) return VectorPhysical(loc.index);
+    ReadVector(loc, scratch);
+    return scratch;
+  }
+  void WriteVector(const ValueLocation& loc, V src) {
+    CHECK(loc.type == Type::kV128);
+    if (loc.kind == LocationKind::kHome)
+      as_.Vst(src, A::s8, Home(loc.index));
+    else if (loc.kind == LocationKind::kSpill)
+      as_.Vst(src, A::sp, loc.index);
+    else if (loc.kind == LocationKind::kVector) {
+      if (src != VectorPhysical(loc.index)) as_.VorV(VectorPhysical(loc.index), src, src);
+    } else
+      UNREACHABLE();
+  }
+  void Copy(const ValueLocation& src, const ValueLocation& dst) {
+    CHECK(src.type == dst.type);
+    if (SameLocation(src, dst)) return;
+    if (src.type == Type::kV128) {
+      if (dst.kind == LocationKind::kVector)
+        ReadVector(src, VectorPhysical(dst.index));
+      else if (src.kind == LocationKind::kVector)
+        WriteVector(dst, VectorPhysical(src.index));
+      else {
+        ReadVector(src, A::vr0);
+        WriteVector(dst, A::vr0);
+      }
+    } else {
+      if (dst.kind == LocationKind::kGpr)
+        Read(src, Physical(dst.index));
+      else if (src.kind == LocationKind::kGpr)
+        Write(dst, Physical(src.index));
+      else {
+        Read(src, A::t0);
+        Write(dst, A::t0);
+      }
+    }
+  }
+  void ParallelCopy(std::array<ValueLocation, kStateSlots> sources,
+                    const std::array<ValueLocation, kStateSlots>& destinations) {
+    std::array<bool, kStateSlots> pending{};
+    unsigned left = 0;
+    for (unsigned s : kNativeSlots)
+      if (!SameLocation(sources[s], destinations[s])) {
+        pending[s] = true;
+        ++left;
+      }
+    while (left) {
+      bool progress = false;
+      for (unsigned s : kNativeSlots)
+        if (pending[s]) {
+          bool needed = false;
+          for (unsigned t : kNativeSlots)
+            if (pending[t] && t != s && SameLocation(sources[t], destinations[s])) needed = true;
+          if (needed) continue;
+          Copy(sources[s], destinations[s]);
+          pending[s] = false;
+          --left;
+          progress = true;
+        }
+      if (progress) continue;
+      unsigned s = 0;
+      while (!pending[s]) ++s;
+      ValueLocation temporary{LocationKind::kSpill, destinations[s].type, plan_.spill_bytes, {}};
+      Copy(destinations[s], temporary);
+      for (unsigned t : kNativeSlots)
+        if (pending[t] && SameLocation(sources[t], destinations[s])) sources[t] = temporary;
+    }
+  }
+  void Materialize(const std::array<ValueLocation, kStateSlots>& slots) {
+    std::array<ValueLocation, kStateSlots> homes;
+    for (unsigned s : kNativeSlots) homes[s] = {LocationKind::kHome, SlotType(s), s, {}};
+    ParallelCopy(slots, homes);
+  }
+  std::array<ValueLocation, kStateSlots> Locations(const StateValues& values) {
+    std::array<ValueLocation, kStateSlots> result;
+    for (unsigned s = 0; s < kStateSlots; ++s) result[s] = *plan_.locations[values[s]];
+    return result;
+  }
+  void Transfer(const std::array<ValueLocation, kStateSlots>& sources, BlockId target) {
+    ParallelCopy(sources, Locations(region_.blocks[target].parameters));
+  }
+  void EdgeExit(const Block& block, const Edge& edge, bool fallthrough = false) {
+    const auto values = Locations(edge.arguments);
+    if (edge.target == kInvalid) {
+      Materialize(values);
+      Exit(edge.exit_pc, true);
+      return;
+    }
+    // Every cycle contains a non-forward edge. Strictly forward edges visit
+    // at most source.size() guest instructions before a poll or external exit;
+    // TryUnifiedNative bounds that source to 64 words and admits no helpers.
+    // Synchronous memory faults still use their exact pre-access snapshots.
+    if (edge.exit_pc <= block.pc) {
+      auto* pending = as_.MakeLabel();
+      as_.LdBU(A::t0, A::s8, offsetof(ThreadState, pending_signals_status));
+      as_.AddiD(A::t1, A::zero, kPendingSignalsPresent);
+      as_.Beq(A::t0, A::t1, *pending);
+      pending_exits_.push_back({pending, edge.exit_pc, values});
+    }
+    Transfer(values, edge.target);
+    if (!fallthrough) as_.B(*labels_[edge.target]);
+  }
+  void Condition(const Node& n, R dst) {
+    unsigned cc = n.immediate;
+    if (cc >= 14) {
+      as_.AddiD(dst, A::zero, 1);
+      return;
+    }
+    // The owner is a specific SSA flag value, not merely the last guest PC.
+    // CCMP selects, software/logical flags and CFG joins cannot reuse stale LBT.
+    if (params_.enable_lbt_conditions && n.inputs[0] == hardware_flags_ &&
+        (params_.enable_lbt_flag_spans || n.pc == hardware_flags_pc_ ||
+         n.pc == hardware_flags_pc_ + 4)) {
+      if (hardware_subtract_ && (cc >> 1) == 4) {
+        as_.SetArmJ(A::t0, 3);  // !hardware borrow
+        as_.SetArmJ(A::t1, 1);  // !Z
+        as_.And(dst, A::t0, A::t1);
+        if (cc & 1) as_.Xori(dst, dst, 1);
+      } else {
+        if (hardware_subtract_ && (cc >> 1) == 1) cc ^= 1;
+        as_.SetArmJ(dst, cc);
+      }
+      return;
+    }
+    Read(*plan_.locations[n.inputs[0]], A::t0);
+    switch (cc >> 1) {
+      case 0:
+        as_.SrliD(dst, A::t0, 2);
+        break;
+      case 1:
+        as_.SrliD(dst, A::t0, 1);
+        break;
+      case 2:
+        as_.SrliD(dst, A::t0, 3);
+        break;
+      case 3:
+        as_.Move(dst, A::t0);
+        break;
+      case 4:
+        as_.SrliD(A::t1, A::t0, 1);
+        as_.SrliD(A::t0, A::t0, 2);
+        as_.Xori(A::t0, A::t0, 1);
+        as_.And(dst, A::t0, A::t1);
+        break;
+      case 5:
+        as_.SrliD(A::t1, A::t0, 3);
+        as_.Xor(dst, A::t1, A::t0);
+        as_.Xori(dst, dst, 1);
+        break;
+      case 6:
+        as_.SrliD(A::t1, A::t0, 3);
+        as_.Xor(A::t1, A::t1, A::t0);
+        as_.Xori(A::t1, A::t1, 1);
+        as_.SrliD(A::t0, A::t0, 2);
+        as_.Xori(A::t0, A::t0, 1);
+        as_.And(dst, A::t0, A::t1);
+        break;
+    }
+    as_.Andi(dst, dst, 1);
+    if (cc & 1) as_.Xori(dst, dst, 1);
+  }
+  void Flags(const Node& n, R dst) {
+    const bool logical = n.op == Op::kLogicalFlags, sub = n.op == Op::kSubFlags;
+    if (logical) {
+      Read(*plan_.locations[n.inputs[0]], A::t0);
+      if (n.width == 32) as_.BstrpickD(A::t0, A::t0, 31, 0);
+      as_.SrliD(A::t1, A::t0, n.width - 1);
+      as_.SlliD(A::t1, A::t1, 3);
+      as_.Sltui(A::t0, A::t0, 1);
+      as_.SlliD(A::t0, A::t0, 2);
+      as_.Or(dst, A::t0, A::t1);
+      return;
+    }
+    if (n.width == 32 ? lbt_arm_ : lbt_x86_) {
+      R lhs = Input(n.inputs[0], A::t0), rhs = Input(n.inputs[1], A::t1);
+      if (n.width == 32) {
+        if (sub)
+          as_.ArmSubW(lhs, rhs, 14);
+        else
+          as_.ArmAddW(lhs, rhs, 14);
+      } else {
+        if (sub)
+          as_.X86SubD(lhs, rhs);
+        else
+          as_.X86AddD(lhs, rhs);
+      }
+      as_.ArmMfFlag(dst, 0x39);
+      as_.BstrpickD(dst, dst, 31, 28);
+      if (sub) as_.Xori(dst, dst, CPUState::kFlagCarry);
+      hardware_flags_ = n.output;
+      hardware_flags_pc_ = n.pc;
+      hardware_subtract_ = sub;
+      return;
+    }
+    Read(*plan_.locations[n.inputs[0]], A::t0);
+    Read(*plan_.locations[n.inputs[1]], A::t1);
+    // Baseline hosts need no LBT state. These private activation temporaries
+    // never overlap allocated spills and are dead before recovery/edge copies.
+    const int base = plan_.spill_bytes;
+    if (n.width == 32) {
+      as_.BstrpickD(A::t0, A::t0, 31, 0);
+      as_.BstrpickD(A::t1, A::t1, 31, 0);
+    }
+    as_.StD(A::t0, A::sp, base);
+    as_.StD(A::t1, A::sp, base + 8);
+    if (sub)
+      as_.SubD(A::t0, A::t0, A::t1);
+    else
+      as_.AddD(A::t0, A::t0, A::t1);
+    if (n.width == 32) as_.BstrpickD(A::t0, A::t0, 31, 0);
+    as_.StD(A::t0, A::sp, base + 16);
+    as_.SrliD(A::t1, A::t0, n.width - 1);
+    as_.SlliD(A::t1, A::t1, 3);
+    as_.Sltui(A::t0, A::t0, 1);
+    as_.SlliD(A::t0, A::t0, 2);
+    as_.Or(A::t1, A::t1, A::t0);
+    as_.StD(A::t1, A::sp, base + 24);
+    as_.LdD(A::t0, A::sp, base + (sub ? 0 : 16));
+    as_.LdD(A::t1, A::sp, base + (sub ? 8 : 0));
+    as_.Sltu(A::t0, A::t0, A::t1);
+    if (sub) as_.Xori(A::t0, A::t0, 1);
+    as_.SlliD(A::t0, A::t0, 1);
+    as_.LdD(A::t1, A::sp, base + 24);
+    as_.Or(A::t1, A::t1, A::t0);
+    as_.StD(A::t1, A::sp, base + 24);
+    as_.LdD(A::t0, A::sp, base);
+    as_.LdD(A::t1, A::sp, base + 16);
+    as_.Xor(A::t0, A::t0, A::t1);
+    as_.StD(A::t0, A::sp, base + 16);
+    as_.LdD(A::t0, A::sp, base);
+    as_.LdD(A::t1, A::sp, base + 8);
+    as_.Xor(A::t1, A::t0, A::t1);
+    as_.LdD(A::t0, A::sp, base + 16);
+    if (sub)
+      as_.And(A::t0, A::t0, A::t1);
+    else
+      as_.Andn(A::t0, A::t0, A::t1);
+    as_.SrliD(A::t0, A::t0, n.width - 1);
+    as_.LdD(A::t1, A::sp, base + 24);
+    as_.Or(dst, A::t0, A::t1);
+  }
+  void RecoveryPoint(const Node& n) {
+    auto record = LowerRecovery(
+        region_, n.snapshot, plan_.locations, 1, as_.pc(), as_.pc() + 4, {32, 32, frame_});
+    CHECK(record);
+    auto* label = as_.MakeLabel();
+    recoveries_.push_back({label, *record});
+    as_.SetRecoveryPoint(label);
+  }
+  void VectorMemory(const Node& n, const std::optional<ValueLocation>& output) {
+    const R address = Input(n.inputs[0], A::t0);
+    as_.BstrpickD(A::t0, address, 55, 0);
+    const bool load = n.op == Op::kVectorLoad;
+    if (load && n.access_bytes == 16 && unaligned_vector_load_) {
+      // VLD completes the entire destination only after its memory access.
+      // Thus a fault preserves even a coalesced pre-access register without
+      // staging two scalar halves. Stores retain their partial-write contract.
+      const V dst =
+          output && output->kind == LocationKind::kVector ? VectorPhysical(output->index) : A::vr0;
+      RecoveryPoint(n);
+      as_.Vld(dst, A::t0, 0);
+      if (output && output->kind == LocationKind::kSpill) WriteVector(*output, dst);
+      return;
+    }
+    bool delayed_commit = false;
+    if (load && n.access_bytes > 8 && output) {
+      for (unsigned slot = 0; slot < kStateSlots; ++slot) {
+        const auto id = region_.snapshots[n.snapshot].values[slot];
+        if (plan_.locations[id] && SameLocation(*plan_.locations[id], *output))
+          delayed_commit = true;
+      }
+    }
+    const V vector = load ? (output && output->kind == LocationKind::kVector && !delayed_commit
+                                 ? VectorPhysical(output->index)
+                                 : A::vr0)
+                          : VectorInput(n.inputs[1], A::vr0);
+    // Use two individually recoverable scalar accesses for Q. The memory
+    // contract, including partial stores across a fault, matches the IR oracle.
+    // A coalesced Q destination is committed only after BOTH accesses finish;
+    // the dedicated scratch vector preserves its pre-access recovery source.
+    for (unsigned offset = 0; offset < n.access_bytes; offset += 8) {
+      if (!load) {
+        if (offset) {
+          as_.VbsrlV(A::vr1, vector, 8);
+          as_.Movfr2grD(A::t1, A::vr1);
+        } else
+          as_.Movfr2grD(A::t1, vector);
+      }
+      RecoveryPoint(n);
+      switch (std::min(8u, unsigned(n.access_bytes))) {
+        case 1:
+          if (load)
+            as_.LdBU(A::t1, A::t0, offset);
+          else
+            as_.StB(A::t1, A::t0, offset);
+          break;
+        case 2:
+          if (load)
+            as_.LdHU(A::t1, A::t0, offset);
+          else
+            as_.StH(A::t1, A::t0, offset);
+          break;
+        case 4:
+          if (load)
+            as_.LdWU(A::t1, A::t0, offset);
+          else
+            as_.StW(A::t1, A::t0, offset);
+          break;
+        case 8:
+          if (load)
+            as_.LdD(A::t1, A::t0, offset);
+          else
+            as_.StD(A::t1, A::t0, offset);
+          break;
+      }
+      if (load) {
+        if (!offset) as_.VxorV(vector, vector, vector);
+        as_.Vinsgr2vrD(vector, A::t1, offset / 8);
+      }
+    }
+    if (load && output && (output->kind == LocationKind::kSpill || delayed_commit))
+      WriteVector(*output, vector);
+  }
+  void VectorValue(const Node& n, const ValueLocation& output) {
+    if (n.op == Op::kVectorExtract) {
+      const V input = VectorInput(n.inputs[0], A::vr0);
+      const unsigned bit = n.shift * n.immediate;
+      const R dst = output.kind == LocationKind::kGpr ? Physical(output.index) : A::t0;
+      if (bit >= 64) {
+        as_.VbsrlV(A::vr1, input, 8);
+        as_.Movfr2grD(dst, A::vr1);
+      } else
+        as_.Movfr2grD(dst, input);
+      if (n.immediate != 64) as_.BstrpickD(dst, dst, bit % 64 + n.immediate - 1, bit % 64);
+      if (output.kind == LocationKind::kSpill) Write(output, dst);
+      return;
+    }
+    const V dst = output.kind == LocationKind::kVector ? VectorPhysical(output.index) : A::vr0;
+    if (n.op == Op::kVectorBroadcast) {
+      const V input = VectorInput(n.inputs[0], A::vr1);
+      switch (n.immediate) {
+        case 8:
+          as_.VreplveiB(dst, input, n.shift);
+          break;
+        case 16:
+          as_.VreplveiH(dst, input, n.shift);
+          break;
+        case 32:
+          as_.VreplveiW(dst, input, n.shift);
+          break;
+        case 64:
+          as_.VreplveiD(dst, input, n.shift);
+          break;
+      }
+      if (n.width == 64) as_.Vinsgr2vrD(dst, A::zero, 1);
+    } else if (n.op == Op::kVectorInsert) {
+      ReadVector(*plan_.locations[n.inputs[0]], dst);
+      R input = Input(n.inputs[1], A::t0);
+      switch (n.immediate) {
+        case 8:
+          as_.Vinsgr2vrB(dst, input, n.shift);
+          break;
+        case 16:
+          as_.Vinsgr2vrH(dst, input, n.shift);
+          break;
+        case 32:
+          as_.Vinsgr2vrW(dst, input, n.shift);
+          break;
+        case 64:
+          as_.Vinsgr2vrD(dst, input, n.shift);
+          break;
+      }
+    } else {
+      R input = Input(n.inputs[0], A::t0);
+      switch (n.immediate) {
+        case 8:
+          as_.Vreplgr2vrB(dst, input);
+          break;
+        case 16:
+          as_.Vreplgr2vrH(dst, input);
+          break;
+        case 32:
+          as_.Vreplgr2vrW(dst, input);
+          break;
+        case 64:
+          as_.Vreplgr2vrD(dst, input);
+          break;
+      }
+      if (n.width == 64) as_.Vinsgr2vrD(dst, A::zero, 1);
+    }
+    if (output.kind == LocationKind::kSpill) WriteVector(output, dst);
+  }
+  void VectorQc(const Node& n, V mask, unsigned active_bits) {
+    if (plan_.locations[n.fpsr_out]) {
+      // Reduce only architecturally active elements. Inactive scalar/high lanes
+      // may saturate in LSX but must never set the guest cumulative QC bit.
+      as_.Movfr2grD(A::t0, mask);
+      if (active_bits < 64) as_.BstrpickD(A::t0, A::t0, active_bits - 1, 0);
+      if (active_bits == 128) {
+        as_.VbsrlV(mask, mask, 8);
+        as_.Movfr2grD(A::t1, mask);
+        as_.Or(A::t0, A::t0, A::t1);
+      }
+      as_.Sltu(A::t0, A::zero, A::t0);
+      as_.SlliD(A::t0, A::t0, 27);
+      Read(*plan_.locations[n.fpsr_in], A::t1);
+      as_.Or(A::t0, A::t0, A::t1);
+      Write(*plan_.locations[n.fpsr_out], A::t0);
+    }
+  }
+  void VectorAlu(const Node& n, const std::optional<ValueLocation>& output) {
+    using O = VectorOperation;
+    using Binary = void (A::*)(V, V, V);
+    using Immediate = void (A::*)(V, V, uint32_t);
+    using Unary = void (A::*)(V, V);
+    const O op = n.vector_op;
+    const unsigned size = n.immediate == 8 ? 0 : n.immediate == 16 ? 1 : n.immediate == 32 ? 2 : 3;
+    const V lhs = VectorInput(n.inputs[0], A::vr0);
+    const V rhs = VectorBinary(op) ? VectorInput(n.inputs[1], A::vr1) : lhs;
+    const V old = VectorAccumulate(op) ? VectorInput(n.inputs[2], A::vr2) : lhs;
+    const V dst =
+        output && output->kind == LocationKind::kVector ? VectorPhysical(output->index) : A::vr3;
+    constexpr Binary add[]{&A::VaddB, &A::VaddH, &A::VaddW, &A::VaddD};
+    constexpr Binary sub[]{&A::VsubB, &A::VsubH, &A::VsubW, &A::VsubD};
+    constexpr Binary mul[]{&A::VmulB, &A::VmulH, &A::VmulW, &A::VmulD};
+    constexpr Binary eq[]{&A::VseqB, &A::VseqH, &A::VseqW, &A::VseqD};
+    constexpr Binary lt[]{&A::VsltB, &A::VsltH, &A::VsltW, &A::VsltD};
+    constexpr Binary le[]{&A::VsleB, &A::VsleH, &A::VsleW, &A::VsleD};
+    constexpr Binary ltu[]{&A::VsltBu, &A::VsltHu, &A::VsltWu, &A::VsltDu};
+    constexpr Binary leu[]{&A::VsleBu, &A::VsleHu, &A::VsleWu, &A::VsleDu};
+    constexpr Binary smax[]{&A::VmaxB, &A::VmaxH, &A::VmaxW, &A::VmaxD};
+    constexpr Binary smin[]{&A::VminB, &A::VminH, &A::VminW, &A::VminD};
+    constexpr Binary umax[]{&A::VmaxBu, &A::VmaxHu, &A::VmaxWu, &A::VmaxDu};
+    constexpr Binary umin[]{&A::VminBu, &A::VminHu, &A::VminWu, &A::VminDu};
+    constexpr Immediate shl[]{&A::VslliB, &A::VslliH, &A::VslliW, &A::VslliD};
+    constexpr Immediate lsr[]{&A::VsrliB, &A::VsrliH, &A::VsrliW, &A::VsrliD};
+    constexpr Immediate asr[]{&A::VsraiB, &A::VsraiH, &A::VsraiW, &A::VsraiD};
+    constexpr Immediate rlsr[]{&A::VsrlriB, &A::VsrlriH, &A::VsrlriW, &A::VsrlriD};
+    constexpr Immediate rasr[]{&A::VsrariB, &A::VsrariH, &A::VsrariW, &A::VsrariD};
+    constexpr Unary clz[]{&A::VclzB, &A::VclzH, &A::VclzW};
+    auto constant = [&](V out, uint64_t value, unsigned lane_size = 4) {
+      as_.LiOptimized(A::t0, value);
+      switch (lane_size == 4 ? size : lane_size) {
+        case 0:
+          as_.Vreplgr2vrB(out, A::t0);
+          break;
+        case 1:
+          as_.Vreplgr2vrH(out, A::t0);
+          break;
+        case 2:
+          as_.Vreplgr2vrW(out, A::t0);
+          break;
+        case 3:
+          as_.Vreplgr2vrD(out, A::t0);
+          break;
+      }
+    };
+    if (VectorAes(op)) {
+      V result = dst;
+      if (op == O::kAesSubShift || op == O::kAesInvSubShift) {
+        const unsigned inverse = op == O::kAesInvSubShift;
+        as_.VandiB(A::vr0, lhs, 15);
+        as_.VxorV(dst, dst, dst);
+        const auto table = reinterpret_cast<uint64_t>(kAesTables[inverse].data());
+        Reference(A::t0, table, CodeReferenceKind::kHostAddress, table);
+        for (unsigned row = 0; row < 16; ++row) {
+          const V input = VectorInput(n.inputs[0], A::vr1);
+          as_.VsrliB(A::vr1, input, 4);
+          as_.VseqiB(A::vr1, A::vr1, row);
+          as_.Vld(A::vr2, A::t0, row * 16);
+          as_.VshufB(A::vr2, A::vr2, A::vr2, A::vr0);
+          as_.VandV(A::vr2, A::vr2, A::vr1);
+          as_.VorV(dst, dst, A::vr2);
+        }
+        const auto rows = reinterpret_cast<uint64_t>(kAesRows[inverse]);
+        Reference(A::t0, rows, CodeReferenceKind::kHostAddress, rows);
+        as_.Vld(A::vr0, A::t0, 0);
+        as_.VshufB(dst, dst, dst, A::vr0);
+      } else {
+        result = A::vr0;
+        as_.VorV(A::vr0, lhs, lhs);
+        auto xtime = [&](V value) {
+          as_.VsraiB(A::vr3, value, 7);
+          as_.VandiB(A::vr3, A::vr3, 0x1b);
+          as_.VaddB(value, value, value);
+          as_.VxorV(value, value, A::vr3);
+        };
+        if (op == O::kAesInvMix) {
+          as_.Vshuf4iB(A::vr1, A::vr0, 0x4e);
+          as_.VxorV(A::vr1, A::vr1, A::vr0);
+          xtime(A::vr1);
+          xtime(A::vr1);
+          as_.VxorV(A::vr0, A::vr0, A::vr1);
+        }
+        as_.Vshuf4iB(A::vr1, A::vr0, 0x39);
+        as_.Vshuf4iB(A::vr2, A::vr0, 0x4e);
+        as_.Vshuf4iB(A::vr3, A::vr0, 0x93);
+        as_.VxorV(A::vr2, A::vr2, A::vr3);
+        as_.VxorV(A::vr1, A::vr1, A::vr0);
+        as_.VxorV(A::vr2, A::vr2, A::vr1);
+        xtime(A::vr1);
+        as_.VxorV(A::vr0, A::vr0, A::vr2);
+        as_.VxorV(A::vr0, A::vr0, A::vr1);
+        if (output && output->kind == LocationKind::kVector) as_.VorV(dst, result, result);
+      }
+      if (output && output->kind == LocationKind::kSpill) WriteVector(*output, result);
+      return;
+    }
+    if (op == O::kPmul || op == O::kPmull || op == O::kPmull2) {
+      const bool wide = op != O::kPmul, high = op == O::kPmull2;
+      if (n.immediate == 64) {
+        // Carryless 64x64 ->128, with a fixed 64-iteration native loop.
+        // Operand bits select no branches or memory addresses. Only the four
+        // reserved vector scratch registers and t0 are used.
+        if (high)
+          as_.VbsrlV(A::vr0, lhs, 8);
+        else
+          as_.VorV(A::vr0, lhs, lhs);
+        as_.Vinsgr2vrD(A::vr0, A::zero, 1);
+        as_.VreplveiD(A::vr1, rhs, high ? 1 : 0);
+        as_.VxorV(dst, dst, dst);
+        as_.LiOptimized(A::t0, 64);
+        auto* loop = as_.MakeLabel();
+        as_.Bind(loop);
+        as_.VslliD(A::vr2, A::vr1, 63);
+        as_.VsraiD(A::vr2, A::vr2, 63);
+        as_.VandV(A::vr2, A::vr0, A::vr2);
+        as_.VxorV(dst, dst, A::vr2);
+        as_.VsrliD(A::vr2, A::vr0, 63);
+        as_.VbsllV(A::vr2, A::vr2, 8);
+        as_.VslliD(A::vr0, A::vr0, 1);
+        as_.VorV(A::vr0, A::vr0, A::vr2);
+        as_.VsrliD(A::vr1, A::vr1, 1);
+        as_.AddiD(A::t0, A::t0, -1);
+        as_.Bnez(A::t0, *loop);
+      } else {
+        if (high) {
+          as_.VbsrlV(A::vr0, lhs, 8);
+          as_.VbsrlV(A::vr1, rhs, 8);
+        } else {
+          as_.VorV(A::vr0, lhs, lhs);
+          as_.VorV(A::vr1, rhs, rhs);
+        }
+        if (wide) {
+          as_.VsllwilHuBu(A::vr0, A::vr0, 0);
+          as_.VsllwilHuBu(A::vr1, A::vr1, 0);
+        }
+        as_.VxorV(dst, dst, dst);
+        for (unsigned bit = 0; bit < 8; ++bit) {
+          as_.VandiB(A::vr2, A::vr1, 1);
+          (as_.*mul[wide ? 1 : 0])(A::vr2, A::vr0, A::vr2);
+          as_.VxorV(dst, dst, A::vr2);
+          if (bit != 7) {
+            (as_.*shl[wide ? 1 : 0])(A::vr0, A::vr0, 1);
+            (as_.*lsr[wide ? 1 : 0])(A::vr1, A::vr1, 1);
+          }
+        }
+        if (n.width == 64) as_.Vinsgr2vrD(dst, A::zero, 1);
+      }
+      if (output && output->kind == LocationKind::kSpill) WriteVector(*output, dst);
+      return;
+    }
+    if (VectorPairLong(op) || VectorLongSum(op)) {
+      constexpr Binary signed_pair[]{&A::VhaddwHB, &A::VhaddwWH, &A::VhaddwDW};
+      constexpr Binary unsigned_pair[]{&A::VhaddwHuBu, &A::VhaddwWuHu, &A::VhaddwDuWu};
+      const bool uns = op == O::kUaddlp || op == O::kUadalp || op == O::kUaddlv;
+      (as_.*(uns ? unsigned_pair[size] : signed_pair[size]))(dst, lhs, lhs);
+      if (VectorAccumulate(op)) (as_.*add[size + 1])(dst, old, dst);
+      if (VectorLongSum(op)) {
+        for (unsigned bytes = n.width / 16; bytes >= n.immediate / 4; bytes /= 2) {
+          as_.VbsrlV(A::vr2, dst, bytes);
+          (as_.*add[size + 1])(dst, dst, A::vr2);
+        }
+        as_.Movfr2grD(A::t0, dst);
+        if (n.immediate < 32) as_.BstrpickD(A::t0, A::t0, n.immediate * 2 - 1, 0);
+        as_.VxorV(dst, dst, dst);
+        as_.Vinsgr2vrD(dst, A::t0, 0);
+      } else if (n.width == 64)
+        as_.Vinsgr2vrD(dst, A::zero, 1);
+      if (output && output->kind == LocationKind::kSpill) WriteVector(*output, dst);
+      return;
+    }
+    if (VectorWiden(op) || VectorNarrow(op)) {
+      if (VectorWiden(op)) {
+        constexpr Immediate signed_wide[]{&A::VsllwilHB, &A::VsllwilWH, &A::VsllwilDW};
+        constexpr Immediate unsigned_wide[]{&A::VsllwilHuBu, &A::VsllwilWuHu, &A::VsllwilDuWu};
+        auto widen = [&](V out, V in) {
+          if (VectorHighHalf(op)) {
+            as_.VbsrlV(out, in, 8);
+            in = out;
+          }
+          (as_.*(VectorUnsignedWide(op) ? unsigned_wide[size] : signed_wide[size]))(out, in, 0);
+        };
+        if (VectorWideInput(op))
+          as_.VorV(A::vr0, lhs, lhs);
+        else
+          widen(A::vr0, lhs);
+        if (VectorBinary(op)) widen(A::vr1, rhs);
+        switch (WideAction(op)) {
+          case VectorWideAction::Shift:
+            (as_.*shl[size + 1])(dst, A::vr0, n.shift);
+            break;
+          case VectorWideAction::Add:
+            (as_.*add[size + 1])(dst, A::vr0, A::vr1);
+            break;
+          case VectorWideAction::Sub:
+            (as_.*sub[size + 1])(dst, A::vr0, A::vr1);
+            break;
+          case VectorWideAction::Mul:
+          case VectorWideAction::Mla:
+          case VectorWideAction::Mls:
+            (as_.*mul[size + 1])(dst, A::vr0, A::vr1);
+            if (VectorAccumulate(op))
+              (as_.*(WideAction(op) == VectorWideAction::Mla ? add[size + 1] : sub[size + 1]))(
+                  dst, old, dst);
+            break;
+          case VectorWideAction::Abs:
+          case VectorWideAction::AbsAcc:
+            (as_.*(VectorUnsignedWide(op) ? umax[size + 1] : smax[size + 1]))(dst, A::vr0, A::vr1);
+            (as_.*(VectorUnsignedWide(op) ? umin[size + 1] : smin[size + 1]))(
+                A::vr1, A::vr0, A::vr1);
+            (as_.*sub[size + 1])(dst, dst, A::vr1);
+            if (VectorAccumulate(op)) (as_.*add[size + 1])(dst, old, dst);
+            break;
+          default:
+            UNREACHABLE();
+        }
+      } else {
+        constexpr Binary pick[]{&A::VpickevB, &A::VpickevH, &A::VpickevW};
+        const bool sat = VectorSaturatingNarrow(op), uns = VectorNarrowUnsignedInput(op);
+        V source = lhs;
+        if (VectorHighNarrow(op)) {
+          const bool subop =
+              op == O::kSubhn || op == O::kSubhn2 || op == O::kRsubhn || op == O::kRsubhn2;
+          (as_.*(subop ? sub[size + 1] : add[size + 1]))(A::vr0, lhs, rhs);
+          source = A::vr0;
+        }
+        if (n.shift) {
+          const auto shift = VectorNarrowRounding(op)
+                                 ? (sat && !uns ? rasr[size + 1] : rlsr[size + 1])
+                                 : (sat && !uns ? asr[size + 1] : lsr[size + 1]);
+          (as_.*shift)(A::vr0, source, n.shift);
+        } else
+          as_.VorV(A::vr0, source, source);
+        if (sat) {
+          const bool unsigned_out = VectorNarrowUnsignedOutput(op);
+          if (uns)
+            as_.VorV(dst, A::vr0, A::vr0);
+          else {
+            constant(A::vr1, unsigned_out ? 0 : -(uint64_t{1} << (n.immediate - 1)), size + 1);
+            (as_.*smax[size + 1])(dst, A::vr0, A::vr1);
+          }
+          constant(A::vr1, (uint64_t{1} << (n.immediate - !unsigned_out)) - 1, size + 1);
+          (as_.*(uns ? umin[size + 1] : smin[size + 1]))(dst, dst, A::vr1);
+          (as_.*eq[size + 1])(A::vr1, A::vr0, dst);
+          as_.VnorV(A::vr1, A::vr1, A::vr1);
+          (as_.*pick[size])(dst, dst, dst);
+        } else
+          (as_.*pick[size])(dst, A::vr0, A::vr0);
+        if (VectorHighHalf(op))
+          as_.VpickevD(dst, dst, old);
+        else if (n.width < 64) {
+          as_.Movfr2grD(A::t0, dst);
+          as_.BstrpickD(A::t0, A::t0, n.width - 1, 0);
+          as_.VxorV(dst, dst, dst);
+          as_.Vinsgr2vrD(dst, A::t0, 0);
+        } else
+          as_.Vinsgr2vrD(dst, A::zero, 1);
+        if (sat) VectorQc(n, A::vr1, n.width < 64 ? n.immediate * 2 : 128);
+      }
+      if (output && output->kind == LocationKind::kSpill) WriteVector(*output, dst);
+      return;
+    }
+    switch (op) {
+      case O::kSqshlImmediate:
+      case O::kUqshlImmediate:
+      case O::kSqshluImmediate: {
+        (as_.*shl[size])(dst, lhs, n.shift);
+        (as_.*(op == O::kSqshlImmediate ? asr[size] : lsr[size]))(A::vr2, dst, n.shift);
+        (as_.*eq[size])(A::vr2, A::vr2, lhs);
+        as_.VnorV(A::vr2, A::vr2, A::vr2);
+        if (op == O::kUqshlImmediate)
+          constant(A::vr0, UINT64_MAX);
+        else {
+          (as_.*asr[size])(A::vr1, lhs, n.immediate - 1);
+          if (op == O::kSqshluImmediate) {
+            as_.VorV(A::vr2, A::vr2, A::vr1);
+            as_.VnorV(A::vr0, A::vr1, A::vr1);
+          } else {
+            constant(A::vr0, (uint64_t{1} << (n.immediate - 1)) - 1);
+            as_.VxorV(A::vr0, A::vr0, A::vr1);
+          }
+        }
+        as_.VbitselV(dst, dst, A::vr0, A::vr2);
+        break;
+      }
+      case O::kSqrshl:
+      case O::kSqshl:
+      case O::kUqrshl:
+      case O::kUqshl:
+      case O::kSshl:
+      case O::kUshl:
+      case O::kSrshl:
+      case O::kUrshl: {
+        constexpr Binary vl[]{&A::VsllB, &A::VsllH, &A::VsllW, &A::VsllD};
+        constexpr Binary vr[]{&A::VsrlB, &A::VsrlH, &A::VsrlW, &A::VsrlD};
+        constexpr Binary va[]{&A::VsraB, &A::VsraH, &A::VsraW, &A::VsraD};
+        const bool arithmetic =
+            op == O::kSshl || op == O::kSrshl || op == O::kSqshl || op == O::kSqrshl;
+        const bool rounding =
+            op == O::kSrshl || op == O::kUrshl || op == O::kSqrshl || op == O::kUqrshl;
+        V data = lhs;
+        // ARM uses a signed low byte, whereas LSX masks the count modulo width.
+        (as_.*shl[size])(A::vr2, rhs, n.immediate - 8);
+        (as_.*asr[size])(A::vr2, A::vr2, n.immediate - 8);
+        if (VectorSaturatingVariableShift(op)) {
+          // Compute the saturating left half before the nonsaturating right half.
+          // Reload consumed inputs through their allocated locations; no live guest
+          // register is borrowed as scratch, including when both inputs spill.
+          constant(A::vr1, n.immediate - 1);
+          (as_.*umin[size])(A::vr1, A::vr2, A::vr1);
+          (as_.*vl[size])(dst, data, A::vr1);
+          (as_.*(arithmetic ? va[size] : vr[size]))(A::vr1, dst, A::vr1);
+          (as_.*eq[size])(A::vr1, A::vr1, data);
+          as_.VnorV(A::vr1, A::vr1, A::vr1);
+          constant(A::vr0, n.immediate);
+          (as_.*ltu[size])(A::vr2, A::vr2, A::vr0);
+          as_.VnorV(A::vr2, A::vr2, A::vr2);
+          as_.VorV(A::vr1, A::vr1, A::vr2);
+          data = VectorInput(n.inputs[0], A::vr0);
+          as_.VxorV(A::vr2, A::vr2, A::vr2);
+          (as_.*eq[size])(A::vr2, data, A::vr2);
+          as_.VnorV(A::vr2, A::vr2, A::vr2);
+          as_.VandV(A::vr1, A::vr1, A::vr2);
+          V counts = VectorInput(n.inputs[1], A::vr2);
+          (as_.*shl[size])(A::vr2, counts, n.immediate - 8);
+          (as_.*asr[size])(A::vr2, A::vr2, n.immediate - 8);
+          (as_.*asr[size])(A::vr2, A::vr2, n.immediate - 1);
+          as_.VnorV(A::vr2, A::vr2, A::vr2);
+          as_.VandV(A::vr1, A::vr1, A::vr2);
+          if (arithmetic) {
+            (as_.*asr[size])(A::vr2, data, n.immediate - 1);
+            constant(A::vr0, (uint64_t{1} << (n.immediate - 1)) - 1);
+            as_.VxorV(A::vr0, A::vr0, A::vr2);
+          } else
+            constant(A::vr0, UINT64_MAX);
+          as_.VbitselV(dst, dst, A::vr0, A::vr1);
+          VectorQc(n, A::vr1, n.width);
+          counts = VectorInput(n.inputs[1], A::vr1);
+          (as_.*shl[size])(A::vr2, counts, n.immediate - 8);
+          (as_.*asr[size])(A::vr2, A::vr2, n.immediate - 8);
+          (as_.*asr[size])(A::vr1, A::vr2, n.immediate - 1);
+          as_.VnorV(A::vr1, A::vr1, A::vr1);
+          as_.VandV(dst, dst, A::vr1);
+          data = VectorInput(n.inputs[0], A::vr0);
+        } else {
+          (as_.*vl[size])(dst, lhs, A::vr2);
+          constant(A::vr1, n.immediate);
+          (as_.*ltu[size])(A::vr1, A::vr2, A::vr1);
+          as_.VandV(dst, dst, A::vr1);
+        }
+        as_.VxorV(A::vr1, A::vr1, A::vr1);
+        (as_.*sub[size])(A::vr2, A::vr1, A::vr2);
+        if (rounding) {
+          constant(A::vr1, 1);
+          (as_.*sub[size])(A::vr2, A::vr2, A::vr1);
+          constant(A::vr1, n.immediate - 1);
+          (as_.*umin[size])(A::vr1, A::vr2, A::vr1);
+          (as_.*(arithmetic ? va[size] : vr[size]))(A::vr1, data, A::vr1);
+          // ceil(truncated shifted input / 2) retains the rounding bit even at
+          // a count equal to width, without overflowing a 64-bit element.
+          (as_.*(arithmetic ? rasr[size] : rlsr[size]))(A::vr1, A::vr1, 1);
+        } else {
+          if (arithmetic) {
+            constant(A::vr1, n.immediate - 1);
+            (as_.*umin[size])(A::vr1, A::vr2, A::vr1);
+            (as_.*va[size])(A::vr1, data, A::vr1);
+          } else
+            (as_.*vr[size])(A::vr1, data, A::vr2);
+          // lhs is consumed; vr0 is now available even for a spilled source.
+          constant(A::vr0, 1);
+          (as_.*sub[size])(A::vr2, A::vr2, A::vr0);
+        }
+        constant(A::vr0, arithmetic ? 128 : n.immediate - (rounding ? 0 : 1));
+        (as_.*ltu[size])(A::vr0, A::vr2, A::vr0);
+        as_.VandV(A::vr1, A::vr1, A::vr0);
+        as_.VorV(dst, dst, A::vr1);
+        break;
+      }
+      case O::kShadd:
+      case O::kSrhadd:
+        (as_.*asr[size])(A::vr2, lhs, 1);
+        (as_.*asr[size])(A::vr3, rhs, 1);
+        (as_.*add[size])(dst, A::vr2, A::vr3);
+        if (op == O::kShadd)
+          as_.VandV(A::vr2, lhs, rhs);
+        else
+          as_.VorV(A::vr2, lhs, rhs);
+        (as_.*shl[size])(A::vr2, A::vr2, n.immediate - 1);
+        (as_.*lsr[size])(A::vr2, A::vr2, n.immediate - 1);
+        (as_.*add[size])(dst, dst, A::vr2);
+        break;
+      case O::kUhadd:
+      case O::kUrhadd: {
+        constexpr Binary ua[]{&A::VavgBu, &A::VavgHu, &A::VavgWu};
+        constexpr Binary ur[]{&A::VavgrBu, &A::VavgrHu, &A::VavgrWu};
+        (as_.*(op == O::kUhadd ? ua[size] : ur[size]))(dst, lhs, rhs);
+        break;
+      }
+      case O::kShsub:
+      case O::kUhsub:
+        (as_.*(op == O::kShsub ? asr[size] : lsr[size]))(A::vr2, lhs, 1);
+        (as_.*(op == O::kShsub ? asr[size] : lsr[size]))(A::vr3, rhs, 1);
+        (as_.*sub[size])(dst, A::vr2, A::vr3);
+        as_.VnorV(A::vr2, lhs, lhs);
+        as_.VandV(A::vr2, A::vr2, rhs);
+        (as_.*shl[size])(A::vr2, A::vr2, n.immediate - 1);
+        (as_.*lsr[size])(A::vr2, A::vr2, n.immediate - 1);
+        (as_.*sub[size])(dst, dst, A::vr2);
+        break;
+      case O::kSabd:
+      case O::kUabd:
+      case O::kSaba:
+      case O::kUaba: {
+        constexpr Binary sa[]{&A::VabsdB, &A::VabsdH, &A::VabsdW};
+        constexpr Binary ua[]{&A::VabsdBu, &A::VabsdHu, &A::VabsdWu};
+        (as_.*(op == O::kSabd || op == O::kSaba ? sa[size] : ua[size]))(dst, lhs, rhs);
+        if (VectorAccumulate(op)) (as_.*add[size])(dst, old, dst);
+        break;
+      }
+      case O::kAddp:
+      case O::kSmaxp:
+      case O::kSminp:
+      case O::kUmaxp:
+      case O::kUminp: {
+        constexpr Binary even[]{&A::VpickevB, &A::VpickevH, &A::VpickevW, &A::VpickevD};
+        constexpr Binary odd[]{&A::VpickodB, &A::VpickodH, &A::VpickodW, &A::VpickodD};
+        (as_.*even[size])(A::vr2, rhs, lhs);
+        (as_.*odd[size])(A::vr3, rhs, lhs);
+        (as_.*(op == O::kAddp    ? add[size]
+               : op == O::kSmaxp ? smax[size]
+               : op == O::kSminp ? smin[size]
+               : op == O::kUmaxp ? umax[size]
+                                 : umin[size]))(dst, A::vr2, A::vr3);
+        if (n.width == 64) as_.VpickevW(dst, dst, dst);
+        break;
+      }
+      case O::kAddv:
+      case O::kSmaxv:
+      case O::kSminv:
+      case O::kUmaxv:
+      case O::kUminv: {
+        as_.VorV(dst, lhs, lhs);
+        const auto reduce = op == O::kAddv    ? add[size]
+                            : op == O::kSmaxv ? smax[size]
+                            : op == O::kSminv ? smin[size]
+                            : op == O::kUmaxv ? umax[size]
+                                              : umin[size];
+        for (unsigned bytes = n.width / 16; bytes >= n.immediate / 8; bytes /= 2) {
+          as_.VbsrlV(A::vr2, dst, bytes);
+          (as_.*reduce)(dst, dst, A::vr2);
+        }
+        break;
+      }
+      case O::kSqadd:
+      case O::kUqadd:
+      case O::kSqsub:
+      case O::kUqsub: {
+        constexpr Binary sadd[]{&A::VsaddB, &A::VsaddH, &A::VsaddW, &A::VsaddD};
+        constexpr Binary uadd[]{&A::VsaddBu, &A::VsaddHu, &A::VsaddWu, &A::VsaddDu};
+        constexpr Binary ssub[]{&A::VssubB, &A::VssubH, &A::VssubW, &A::VssubD};
+        constexpr Binary usub[]{&A::VssubBu, &A::VssubHu, &A::VssubWu, &A::VssubDu};
+        const bool plus = op == O::kSqadd || op == O::kUqadd;
+        const auto sat = op == O::kSqadd   ? sadd[size]
+                         : op == O::kUqadd ? uadd[size]
+                         : op == O::kSqsub ? ssub[size]
+                                           : usub[size];
+        (as_.*sat)(dst, lhs, rhs);
+        (as_.*(plus ? add[size] : sub[size]))(A::vr2, lhs, rhs);
+        (as_.*eq[size])(A::vr2, A::vr2, dst);
+        as_.VnorV(A::vr2, A::vr2, A::vr2);
+        break;
+      }
+      case O::kSdot:
+      case O::kUdot: {
+        as_.VorV(dst, old, old);
+        V first = lhs, second = rhs;
+        // Keep one home/spilled source in the now-free accumulator scratch.
+        // Only if both sources spill must one be reloaded for each byte.
+        if (lhs == A::vr0) {
+          as_.VorV(A::vr2, lhs, lhs);
+          first = A::vr2;
+        } else if (rhs == A::vr1) {
+          as_.VorV(A::vr2, rhs, rhs);
+          second = A::vr2;
+        }
+        for (unsigned byte = 0; byte < 4; ++byte) {
+          V source = second == A::vr1 ? VectorInput(n.inputs[1], A::vr1) : second;
+          as_.VslliW(A::vr0, first, 24 - 8 * byte);
+          as_.VslliW(A::vr1, source, 24 - 8 * byte);
+          if (op == O::kUdot) {
+            as_.VsrliW(A::vr0, A::vr0, 24);
+            as_.VsrliW(A::vr1, A::vr1, 24);
+          } else {
+            as_.VsraiW(A::vr0, A::vr0, 24);
+            as_.VsraiW(A::vr1, A::vr1, 24);
+          }
+          // Word accumulation: signed byte products can overflow a halfword sum.
+          as_.VmaddW(dst, A::vr0, A::vr1);
+        }
+        break;
+      }
+      case O::kTable:
+        as_.VshufB(dst, rhs, lhs, old);
+        constant(A::vr0, n.shift);
+        as_.VsltBu(A::vr2, old, A::vr0);
+        as_.VandV(dst, dst, A::vr2);
+        break;
+      case O::kSqdmulh:
+      case O::kSqrdmulh: {
+        // Full product high/low halves avoid widening every lane. Rounded
+        // unsigned low-half shift retains the carry into the doubled high half.
+        (as_.*mul[size])(A::vr2, lhs, rhs);
+        (as_.*(size == 1 ? &A::VmuhH : &A::VmuhW))(dst, lhs, rhs);
+        (as_.*shl[size])(dst, dst, 1);
+        (as_.*(op == O::kSqrdmulh ? rlsr[size] : lsr[size]))(A::vr2, A::vr2, n.immediate - 1);
+        (as_.*add[size])(dst, dst, A::vr2);
+        // Only min * min saturates; it wraps to min and needs one decrement.
+        constant(A::vr2, uint64_t{1} << (n.immediate - 1));
+        (as_.*eq[size])(A::vr0, lhs, A::vr2);
+        (as_.*eq[size])(A::vr1, rhs, A::vr2);
+        as_.VandV(A::vr2, A::vr0, A::vr1);
+        (as_.*add[size])(dst, dst, A::vr2);
+        break;
+      }
+      case O::kSqneg: {
+        constexpr Binary sat[]{&A::VssubB, &A::VssubH, &A::VssubW, &A::VssubD};
+        as_.VxorV(A::vr1, A::vr1, A::vr1);
+        (as_.*sat[size])(dst, A::vr1, lhs);
+        (as_.*sub[size])(A::vr2, A::vr1, lhs);
+        (as_.*eq[size])(A::vr2, A::vr2, dst);
+        as_.VnorV(A::vr2, A::vr2, A::vr2);
+        break;
+      }
+      case O::kSqabs:
+        (as_.*asr[size])(A::vr2, lhs, n.immediate - 1);
+        as_.VxorV(dst, lhs, A::vr2);
+        (as_.*sub[size])(dst, dst, A::vr2);
+        constant(A::vr2, uint64_t{1} << (n.immediate - 1));
+        (as_.*eq[size])(A::vr2, dst, A::vr2);
+        (as_.*add[size])(dst, dst, A::vr2);
+        break;
+      case O::kSuqadd:
+        constant(A::vr1, (uint64_t{1} << (n.immediate - 1)) - 1);
+        (as_.*sub[size])(A::vr3, A::vr1, old);
+        (as_.*ltu[size])(A::vr1, A::vr3, lhs);
+        (as_.*add[size])(dst, old, lhs);
+        constant(A::vr0, (uint64_t{1} << (n.immediate - 1)) - 1);
+        as_.VbitselV(dst, dst, A::vr0, A::vr1);
+        as_.VorV(A::vr2, A::vr1, A::vr1);
+        break;
+      case O::kUsqadd:
+        (as_.*asr[size])(A::vr1, lhs, n.immediate - 1);
+        (as_.*add[size])(dst, old, lhs);
+        (as_.*ltu[size])(A::vr0, dst, old);
+        (as_.*ltu[size])(A::vr2, old, dst);
+        as_.VbitselV(A::vr2, A::vr0, A::vr2, A::vr1);
+        as_.VnorV(A::vr0, A::vr1, A::vr1);
+        as_.VbitselV(dst, dst, A::vr0, A::vr2);
+        break;
+      case O::kAdd:
+        (as_.*add[size])(dst, lhs, rhs);
+        break;
+      case O::kSub:
+        (as_.*sub[size])(dst, lhs, rhs);
+        break;
+      case O::kMul:
+        (as_.*mul[size])(dst, lhs, rhs);
+        break;
+      case O::kEq:
+        (as_.*eq[size])(dst, lhs, rhs);
+        break;
+      case O::kGt:
+        (as_.*lt[size])(dst, rhs, lhs);
+        break;
+      case O::kGe:
+        (as_.*le[size])(dst, rhs, lhs);
+        break;
+      case O::kHi:
+        (as_.*ltu[size])(dst, rhs, lhs);
+        break;
+      case O::kHs:
+        (as_.*leu[size])(dst, rhs, lhs);
+        break;
+      case O::kSmax:
+        (as_.*smax[size])(dst, lhs, rhs);
+        break;
+      case O::kSmin:
+        (as_.*smin[size])(dst, lhs, rhs);
+        break;
+      case O::kUmax:
+        (as_.*umax[size])(dst, lhs, rhs);
+        break;
+      case O::kUmin:
+        (as_.*umin[size])(dst, lhs, rhs);
+        break;
+      case O::kMla:
+      case O::kMls:
+        (as_.*mul[size])(A::vr3, lhs, rhs);
+        (as_.*(op == O::kMla ? add[size] : sub[size]))(dst, old, A::vr3);
+        break;
+      case O::kAnd:
+        as_.VandV(dst, lhs, rhs);
+        break;
+      case O::kOr:
+        as_.VorV(dst, lhs, rhs);
+        break;
+      case O::kXor:
+        as_.VxorV(dst, lhs, rhs);
+        break;
+      case O::kBic:
+      case O::kOrn:
+        as_.VnorV(A::vr3, rhs, rhs);
+        if (op == O::kBic)
+          as_.VandV(dst, lhs, A::vr3);
+        else
+          as_.VorV(dst, lhs, A::vr3);
+        break;
+      case O::kBsl:
+        as_.VbitselV(dst, rhs, lhs, old);
+        break;
+      case O::kBit:
+        as_.VbitselV(dst, old, lhs, rhs);
+        break;
+      case O::kBif:
+        as_.VbitselV(dst, lhs, old, rhs);
+        break;
+      case O::kNot:
+        as_.VnorV(dst, lhs, lhs);
+        break;
+      case O::kNeg:
+        as_.VxorV(A::vr2, A::vr2, A::vr2);
+        (as_.*sub[size])(dst, A::vr2, lhs);
+        break;
+      case O::kAbs:
+        (as_.*asr[size])(A::vr2, lhs, n.immediate - 1);
+        as_.VxorV(dst, lhs, A::vr2);
+        (as_.*sub[size])(dst, dst, A::vr2);
+        break;
+      case O::kTest:
+        as_.VxorV(A::vr2, A::vr2, A::vr2);
+        as_.VandV(dst, lhs, rhs);
+        (as_.*eq[size])(dst, dst, A::vr2);
+        as_.VnorV(dst, dst, dst);
+        break;
+      case O::kEqz:
+      case O::kGtz:
+      case O::kGez:
+      case O::kLtz:
+      case O::kLez:
+        as_.VxorV(A::vr2, A::vr2, A::vr2);
+        if (op == O::kEqz) (as_.*eq[size])(dst, lhs, A::vr2);
+        if (op == O::kGtz) (as_.*lt[size])(dst, A::vr2, lhs);
+        if (op == O::kGez) (as_.*le[size])(dst, A::vr2, lhs);
+        if (op == O::kLtz) (as_.*lt[size])(dst, lhs, A::vr2);
+        if (op == O::kLez) (as_.*le[size])(dst, lhs, A::vr2);
+        break;
+      case O::kCnt:
+        as_.VpcntB(dst, lhs);
+        break;
+      case O::kClz:
+        (as_.*clz[size])(dst, lhs);
+        break;
+      case O::kCls:
+        (as_.*asr[size])(A::vr2, lhs, n.immediate - 1);
+        as_.VxorV(dst, lhs, A::vr2);
+        (as_.*clz[size])(dst, dst);
+        constant(A::vr2, 1);
+        (as_.*sub[size])(dst, dst, A::vr2);
+        break;
+      case O::kRbit:
+        as_.VbsrlV(A::vr3, lhs, 8);
+        as_.Movfr2grD(A::t1, A::vr3);
+        as_.Movfr2grD(A::t0, lhs);
+        as_.Bitrev8B(A::t0, A::t0);
+        as_.Bitrev8B(A::t1, A::t1);
+        as_.VxorV(dst, dst, dst);
+        as_.Vinsgr2vrD(dst, A::t0, 0);
+        as_.Vinsgr2vrD(dst, A::t1, 1);
+        break;
+      case O::kShl:
+        (as_.*shl[size])(dst, lhs, n.shift);
+        break;
+      case O::kLsr:
+      case O::kLsra:
+      case O::kAsr:
+      case O::kAsra:
+      case O::kRlsr:
+      case O::kRlsra:
+      case O::kRasr:
+      case O::kRasra: {
+        const bool arithmetic =
+            op == O::kAsr || op == O::kAsra || op == O::kRasr || op == O::kRasra;
+        const bool rounding =
+            op == O::kRlsr || op == O::kRlsra || op == O::kRasr || op == O::kRasra;
+        if (n.shift == n.immediate) {
+          if (arithmetic && !rounding)
+            (as_.*asr[size])(dst, lhs, n.immediate - 1);
+          else if (!arithmetic && rounding)
+            (as_.*lsr[size])(dst, lhs, n.immediate - 1);
+          else
+            as_.VxorV(dst, dst, dst);
+        } else
+          (as_.*(arithmetic ? (rounding ? rasr[size] : asr[size])
+                            : (rounding ? rlsr[size] : lsr[size])))(dst, lhs, n.shift);
+        if (VectorAccumulate(op)) (as_.*add[size])(dst, old, dst);
+        break;
+      }
+      case O::kSli:
+      case O::kSri: {
+        const uint64_t mask = n.immediate == 64 ? UINT64_MAX : (uint64_t{1} << n.immediate) - 1;
+        if (op == O::kSli) {
+          constant(A::vr3, (uint64_t{1} << n.shift) - 1);
+          as_.VandV(A::vr3, old, A::vr3);
+          // old may occupy vr2; only after masking is it safe to reuse that scratch.
+          (as_.*shl[size])(A::vr2, lhs, n.shift);
+          as_.VorV(dst, A::vr3, A::vr2);
+        } else if (n.shift == n.immediate)
+          as_.VorV(dst, old, old);
+        else {
+          constant(A::vr3, mask << (n.immediate - n.shift));
+          as_.VandV(A::vr3, old, A::vr3);
+          (as_.*lsr[size])(A::vr2, lhs, n.shift);
+          as_.VorV(dst, A::vr3, A::vr2);
+        }
+        break;
+      }
+      case O::kZip1:
+      case O::kZip2:
+      case O::kUzp1:
+      case O::kUzp2:
+      case O::kTrn1:
+      case O::kTrn2:
+      case O::kExt:
+      case O::kReverse: {
+        const unsigned bytes = n.immediate / 8, lanes = n.width / n.immediate;
+        uint64_t masks[2]{};
+        for (unsigned i = 0; i < n.width / 8; ++i) {
+          const unsigned lane = i / bytes;
+          unsigned source = 0, index = 0;
+          if (op == O::kZip1 || op == O::kZip2) {
+            source = lane & 1;
+            index = lane / 2 + (op == O::kZip2 ? lanes / 2 : 0);
+          } else if (op == O::kUzp1 || op == O::kUzp2) {
+            source = lane / (lanes / 2);
+            index = (lane % (lanes / 2)) * 2 + (op == O::kUzp2);
+          } else if (op == O::kTrn1 || op == O::kTrn2) {
+            source = lane & 1;
+            index = (lane / 2) * 2 + (op == O::kTrn2);
+          } else if (op == O::kExt) {
+            source = (i + n.shift) / (n.width / 8);
+            index = (i + n.shift) % (n.width / 8);
+          } else {
+            const unsigned group = n.shift / bytes;
+            index = (lane / group) * group + group - 1 - lane % group;
+          }
+          const unsigned selector = source * 16 + index * bytes + i % bytes;
+          masks[i / 8] |= uint64_t{selector} << ((i % 8) * 8);
+        }
+        as_.LiOptimized(A::t0, masks[0]);
+        as_.LiOptimized(A::t1, masks[1]);
+        as_.VxorV(A::vr3, A::vr3, A::vr3);
+        as_.Vinsgr2vrD(A::vr3, A::t0, 0);
+        as_.Vinsgr2vrD(A::vr3, A::t1, 1);
+        as_.VshufB(dst, rhs, lhs, A::vr3);
+        break;
+      }
+      case O::kRshrn:
+      case O::kRshrn2:
+      case O::kSabal:
+      case O::kSabal2:
+      case O::kSabdl:
+      case O::kSabdl2:
+      case O::kSaddl:
+      case O::kSaddl2:
+      case O::kSaddw:
+      case O::kSaddw2:
+      case O::kShrn:
+      case O::kShrn2:
+      case O::kSmlal:
+      case O::kSmlal2:
+      case O::kSmlsl:
+      case O::kSmlsl2:
+      case O::kSmull:
+      case O::kSmull2:
+      case O::kSshll:
+      case O::kSshll2:
+      case O::kSsubl:
+      case O::kSsubl2:
+      case O::kSsubw:
+      case O::kSsubw2:
+      case O::kUabal:
+      case O::kUabal2:
+      case O::kUabdl:
+      case O::kUabdl2:
+      case O::kUaddl:
+      case O::kUaddl2:
+      case O::kUaddw:
+      case O::kUaddw2:
+      case O::kUmlal:
+      case O::kUmlal2:
+      case O::kUmlsl:
+      case O::kUmlsl2:
+      case O::kUmull:
+      case O::kUmull2:
+      case O::kUshll:
+      case O::kUshll2:
+      case O::kUsubl:
+      case O::kUsubl2:
+      case O::kUsubw:
+      case O::kUsubw2:
+      case O::kXtn:
+      case O::kXtn2:
+      case O::kSqrshrn:
+      case O::kSqrshrn2:
+      case O::kSqrshrun:
+      case O::kSqrshrun2:
+      case O::kSqshrn:
+      case O::kSqshrn2:
+      case O::kSqshrun:
+      case O::kSqshrun2:
+      case O::kSqxtn:
+      case O::kSqxtn2:
+      case O::kSqxtun:
+      case O::kSqxtun2:
+      case O::kUqrshrn:
+      case O::kUqrshrn2:
+      case O::kUqshrn:
+      case O::kUqshrn2:
+      case O::kUqxtn:
+      case O::kUqxtn2:
+      case O::kAddhn:
+      case O::kAddhn2:
+      case O::kRaddhn:
+      case O::kRaddhn2:
+      case O::kRsubhn:
+      case O::kRsubhn2:
+      case O::kSadalp:
+      case O::kSaddlp:
+      case O::kSaddlv:
+      case O::kSubhn:
+      case O::kSubhn2:
+      case O::kUadalp:
+      case O::kUaddlp:
+      case O::kUaddlv:
+      case O::kPmul:
+      case O::kPmull:
+      case O::kPmull2:
+      case O::kAesSubShift:
+      case O::kAesInvSubShift:
+      case O::kAesMix:
+      case O::kAesInvMix:
+      case O::kNone:
+      case O::kCount:
+        UNREACHABLE();
+    }
+    if (VectorSaturates(op) && !VectorSaturatingVariableShift(op)) VectorQc(n, A::vr2, n.width);
+    const unsigned output_width = VectorReduction(op) ? n.immediate : n.width;
+    if (output_width < 64) {
+      as_.Movfr2grD(A::t0, dst);
+      as_.BstrpickD(A::t0, A::t0, output_width - 1, 0);
+      as_.VxorV(dst, dst, dst);
+      as_.Vinsgr2vrD(dst, A::t0, 0);
+    } else if (output_width == 64)
+      as_.Vinsgr2vrD(dst, A::zero, 1);
+    if (output && output->kind == LocationKind::kSpill) WriteVector(*output, dst);
+  }
+  ValueId known_fpcr_ = kInvalid;
+  // t0 holds the canonical ARM FPCR; t0/t1 are dedicated scratch registers.
+  void SetFpEnvironment(bool entering = false) {
+    as_.StW(A::t0, A::sp, FpBase() + 256);
+    as_.BstrpickD(A::t0, A::t0, 23, 22);
+    as_.SlliD(A::t0, A::t0, 1);
+    as_.LiOptimized(A::t1, 0x78);
+    as_.SrlD(A::t1, A::t1, A::t0);
+    as_.Andi(A::t1, A::t1, 3);
+    as_.SlliD(A::t1, A::t1, 8);
+    auto* ready = as_.MakeLabel();
+    if (entering)
+      as_.LdD(A::t0, A::sp, FpBase() + 272);
+    else
+      as_.Movfcsr2gr(A::t0);
+    // Cause describes each arithmetic operation; sticky host flags do not
+    // affect guest causes. Only rounding and exception enables need matching.
+    as_.Andi(A::t0, A::t0, 0x31f);
+    as_.Beq(A::t0, A::t1, *ready);
+    as_.Movgr2fcsr(A::t1);
+    as_.Bind(ready);
+  }
+  void EnsureFpEnvironment(ValueId fpcr) {
+    if (!NeedsHardwareFpEnvironment(region_) || known_fpcr_ == fpcr) return;
+    auto* unchanged = as_.MakeLabel();
+    Read(*plan_.locations[fpcr], A::t0);
+    as_.LdWU(A::t1, A::sp, FpBase() + 256);
+    as_.Beq(A::t0, A::t1, *unchanged);
+    SetFpEnvironment();
+    as_.Bind(unchanged);
+  }
+  void RestoreFpEnvironment() {
+    if (!NeedsHardwareFpEnvironment(region_)) return;
+    as_.Vld(A::vr4, A::sp, FpBase() + 288);
+    if (cache_fp_pair_) as_.Vld(A::vr5, A::sp, FpBase() + 304);
+    as_.LdD(A::t0, A::sp, FpBase() + 272);
+    auto* restored = as_.MakeLabel();
+    as_.Movfcsr2gr(A::t1);
+    as_.Beq(A::t0, A::t1, *restored);
+    as_.Movgr2fcsr(A::t0);
+    as_.Bind(restored);
+  }
+  struct FpBody {
+    FpDescriptor descriptor;
+    unsigned width;
+    A::Label* label;
+  };
+  std::vector<FpBody> fp_bodies_;
+  // Validate and resolve each semantic body once per region, not once per
+  // call site. This also memoizes a budget/validation miss for local fallback.
+  struct FpBinding {
+    FpDescriptor descriptor;
+    unsigned width;
+    uint64_t key, address;
+  };
+  std::vector<FpBinding> fp_bindings_;
+  std::pair<uint64_t, uint64_t> SharedFpBinding(const Node& n) {
+    if (!params_.enable_shared_fp_helpers) return {0, 0};
+    for (const auto& binding : fp_bindings_)
+      if (binding.descriptor == n.fp && binding.width == n.width)
+        return {binding.key, binding.address};
+    unsigned calls = 0;
+    if (params_.enable_fp_helper_cost_model) {
+      bool eligible = HasVectorFloatFast(n.fp, n.width) || HasScalarMinMaxFast(n.fp, n.width);
+      eligible &= !params_.symbolic_references || params_.fp_helper_sharing_context;
+      if (eligible) {
+        const uint8_t slow_classes =
+            opt::kFpAny &
+            ~(opt::kFpNormal | (HasVectorFloatFast(n.fp, n.width) ? opt::kFpZero : 0));
+        for (const auto& block : region_.blocks) {
+          for (const auto& candidate : block.nodes) {
+            if (candidate.op != Op::kFloat || candidate.fp != n.fp || candidate.width != n.width)
+              continue;
+            ++calls;
+            // A provably exceptional input makes this body hot, even though
+            // the opcode generally has a fast path. Keep its local direct call.
+            for (unsigned i = 0; i < (n.fp.operation == FpOperation::kFma ? 3u : 2u); ++i)
+              if (fp_classes_ &&
+                  fp_classes_->Within(candidate.inputs[i], n.width, n.fp.lanes, slow_classes))
+                eligible = false;
+          }
+        }
+      }
+      if (!eligible || !calls || calls > 16) {
+        fp_bindings_.push_back({n.fp, n.width, 0, 0});
+        return {0, 0};
+      }
+    }
+    auto key = opt::EncodeFpHelperKey({n.fp, n.width, NeedsHardwareFpEnvironment(region_)});
+    if (key && params_.enable_fp_helper_cost_model &&
+        !ShouldShareFpHelper(*key, region_.source_begin, calls, params_.fp_helper_sharing_context))
+      key.reset();
+    const uint64_t address = key && !params_.symbolic_references ? ResolveSharedFpHelper(*key) : 0;
+    fp_bindings_.push_back({n.fp, n.width, key.value_or(0), address});
+    return {key.value_or(0), address};
+  }
+
+  int FpBase() const { return plan_.spill_bytes + 32; }
+  void EmitFpBody(const FpBody& body) {
+    as_.Bind(body.label);
+    EmitFpLeaf(as_, body.descriptor, body.width, NeedsHardwareFpEnvironment(region_), A::sp,
+               FpBase(), [&](R reg, uint64_t address) {
+                 Reference(reg, address, CodeReferenceKind::kHostAddress, address);
+               });
+  }
+  bool PreserveRegister(unsigned reg,
+                        Type type,
+                        const Node& n,
+                        const Block& block,
+                        bool include_current) const {
+    const int point = &n - block.nodes.data();
+    for (ValueId id = 0; id < region_.values.size(); ++id) {
+      const auto& value = region_.values[id];
+      if (value.type != type || &region_.blocks[value.block] != &block ||
+          value.definition >= point || !plan_.locations[id])
+        continue;
+      const auto& loc = *plan_.locations[id];
+      if (loc.index == reg &&
+          loc.kind == (type == Type::kV128 ? LocationKind::kVector : LocationKind::kGpr) &&
+          (include_current ? plan_.last_use[id] >= point : plan_.last_use[id] > point))
+        return true;
+    }
+    return false;
+  }
+  // A non-faulting scalar fast path owns only dedicated scratch registers.
+  // Normal finite operands and a result safely above the subnormal boundary
+  // have identical ARM/LoongArch arithmetic under the translated rounding mode.
+  // All exceptional classifications retain the exact shared semantic body.
+  bool ScalarFloatFast(const Node& n, A::Label* slow) {
+    const auto& f = n.fp;
+    const bool fused = f.operation == FpOperation::kFma;
+    if (f.lanes != 1 || f.absolute || f.zero || f.pair || f.general || f.from_general ||
+        f.reduction || f.conditional || f.negate_addend || (n.width != 32 && n.width != 64) ||
+        (!fused && f.operation != FpOperation::kMul && f.operation != FpOperation::kAdd &&
+         f.operation != FpOperation::kSub))
+      return false;
+    const unsigned frac = n.width == 32 ? 23 : 52;
+    const unsigned max_exp = n.width == 32 ? 255 : 2047;
+    auto normal = [&](V reg, unsigned margin) {
+      if (margin == 1) {
+        if (n.width == 32)
+          as_.VfclassS(A::vr3, reg);
+        else
+          as_.VfclassD(A::vr3, reg);
+        as_.Movfr2grD(A::t0, A::vr3);
+        as_.Andi(A::t0, A::t0, 0x157);
+        as_.Bnez(A::t0, *slow);
+        return;
+      }
+      auto* zero = as_.MakeLabel();
+      as_.Movfr2grD(A::t0, reg);
+      if (margin == 1) {
+        as_.BstrpickD(A::t0, A::t0, n.width - 2, 0);
+        as_.Beqz(A::t0, *zero);
+      }
+      as_.BstrpickD(A::t0, A::t0, n.width - 2, frac);
+      as_.AddiD(A::t0, A::t0, -int(margin));
+      as_.Sltui(A::t0, A::t0, max_exp - margin);
+      as_.Beqz(A::t0, *slow);
+      as_.Bind(zero);
+    };
+    ReadVector(*plan_.locations[n.inputs[0]], A::vr0);
+    ReadVector(*plan_.locations[n.inputs[1]], A::vr1);
+    if (f.indexed) as_.VbsrlV(A::vr1, A::vr1, f.element * (n.width / 8));
+    normal(A::vr0, 1);
+    normal(A::vr1, 1);
+    if (fused) {
+      ReadVector(*plan_.locations[n.inputs[2]], A::vr2);
+      normal(A::vr2, 1);
+    }
+    EnsureFpEnvironment(n.fpcr_in);
+    if (fused) {
+      if (n.width == 32)
+        as_.FmaddS(A::vr3, A::vr0, A::vr1, A::vr2);
+      else
+        as_.FmaddD(A::vr3, A::vr0, A::vr1, A::vr2);
+    } else if (f.operation == FpOperation::kMul) {
+      if (n.width == 32)
+        as_.FmulS(A::vr3, A::vr0, A::vr1);
+      else
+        as_.FmulD(A::vr3, A::vr0, A::vr1);
+    } else if (f.operation == FpOperation::kAdd) {
+      if (n.width == 32)
+        as_.FaddS(A::vr3, A::vr0, A::vr1);
+      else
+        as_.FaddD(A::vr3, A::vr0, A::vr1);
+    } else {
+      if (n.width == 32)
+        as_.FsubS(A::vr3, A::vr0, A::vr1);
+      else
+        as_.FsubD(A::vr3, A::vr0, A::vr1);
+    }
+    as_.Movfcsr2gr(A::t1);
+    // No architectural state has been committed. The cold body clears host
+    // causes before retrying. Exclude the lowest normal exponent to cover
+    // tininess before rounding; exact signed zeros need no repair.
+    auto* zero_result = as_.MakeLabel();
+    auto* checked_result = as_.MakeLabel();
+    as_.Movfr2grD(A::t0, A::vr3);
+    as_.BstrpickD(A::t0, A::t0, n.width - 2, 0);
+    as_.Beqz(A::t0, *zero_result);
+    normal(A::vr3, 2);
+    as_.B(*checked_result);
+    as_.Bind(zero_result);
+    as_.BstrpickD(A::t0, A::t1, 25, 25);
+    as_.Bnez(A::t0, *slow);
+    as_.Bind(checked_result);
+    if (plan_.locations[n.output]) {
+      as_.Movfr2grD(A::t0, A::vr3);
+      if (n.width == 32) as_.BstrpickD(A::t0, A::t0, 31, 0);
+      as_.VxorV(A::vr0, A::vr0, A::vr0);
+      as_.Vinsgr2vrD(A::vr0, A::t0, 0);
+      WriteVector(*plan_.locations[n.output], A::vr0);
+    }
+    if (plan_.locations[n.fpsr_out]) {
+      as_.BitrevW(A::t1, A::t1);
+      as_.BstrpickD(A::t1, A::t1, 7, 3);
+      const R previous = Input(n.fpsr_in, A::t0);
+      const auto& location = *plan_.locations[n.fpsr_out];
+      const R status = location.kind == LocationKind::kGpr ? Physical(location.index) : A::t1;
+      as_.Or(status, A::t1, previous);
+      Write(location, status);
+    }
+    return true;
+  }
+  bool ScalarToIntFast(const Node& n, A::Label& done, A::Label* slow) {
+    const auto& f = n.fp;
+    if (f.operation != FpOperation::kToInt || !f.general || f.lanes != 1 || n.width != 32 ||
+        f.int_width != 32 || f.rounding != 3 || f.fractional)
+      return false;
+    const V input = VectorInput(n.inputs[0], A::vr0);
+    const auto& output = plan_.locations[n.output];
+    if (output && output->kind != LocationKind::kGpr) return false;
+    {
+      auto* fractional = as_.MakeLabel();
+      as_.Movfr2grD(A::t0, input);
+      as_.BstrpickD(A::t0, A::t0, f.uns ? 31 : 30, 0);
+      as_.LiOptimized(A::t1, 0x4b000000);  // 2^23: all bounded S values are integral.
+      as_.SubD(A::t0, A::t0, A::t1);
+      as_.LiOptimized(A::t1, (f.uns ? 0x4f800000u : 0x4f000000u) - 0x4b000000u);
+      as_.Bgeu(A::t0, A::t1, *fractional);
+      // Preserve the shifted encoding across a possible FP environment update.
+      if (output) as_.Movgr2frD(A::vr2, A::t0);
+      EnsureFpEnvironment(n.fpcr_in);
+      if (plan_.locations[n.fpsr_out])
+        Copy(*plan_.locations[n.fpsr_in], *plan_.locations[n.fpsr_out]);
+      if (output) {
+        const R result = Physical(output->index);
+        as_.Movfr2grD(A::t0, A::vr2);
+        as_.SrliD(A::t1, A::t0, 23);
+        as_.BstrpickD(A::t0, A::t0, 22, 0);
+        as_.LiOptimized(result, 0x800000);
+        as_.Or(result, result, A::t0);
+        as_.SllD(result, result, A::t1);
+        if (!f.uns) {
+          auto* positive = as_.MakeLabel();
+          as_.Movfr2grD(A::t0, input);
+          as_.BstrpickD(A::t0, A::t0, 31, 31);
+          as_.Beqz(A::t0, *positive);
+          as_.SubD(result, A::zero, result);
+          as_.BstrpickD(result, result, 31, 0);
+          as_.Bind(positive);
+        }
+      }
+      as_.B(done);
+      as_.Bind(fractional);
+    }
+    as_.Movfr2grD(A::t0, input);
+    as_.BstrpickD(A::t0, A::t0, f.uns ? 31 : 30, 0);
+    as_.LiOptimized(A::t1, 0x3f800000);
+    as_.SubD(A::t0, A::t0, A::t1);
+    as_.LiOptimized(A::t1, (f.uns ? 0x4f800000u : 0x4f000000u) - 0x3f800000u);
+    as_.Bgeu(A::t0, A::t1, *slow);
+    if (!output || output->kind == LocationKind::kGpr) {
+      // The exact-integer range above has already branched away, so these
+      // bounded operands have exponent 0..22. Only discarded fraction bits
+      // can raise IXC. No host FP conversion or FCSR read is required.
+      const bool preserve = output || known_fpcr_ != n.fpcr_in;
+      if (preserve) as_.Movgr2frD(A::vr2, A::t0);
+      EnsureFpEnvironment(n.fpcr_in);
+      if (preserve) as_.Movfr2grD(A::t0, A::vr2);
+      if (plan_.locations[n.fpsr_out]) {
+        as_.SrliD(A::t1, A::t0, 23);
+        as_.AddiD(A::t1, A::t1, 41);
+        as_.SllD(A::t0, A::t0, A::t1);
+        as_.Sltu(A::t0, A::zero, A::t0);
+        as_.SlliD(A::t0, A::t0, 4);
+        const R previous = Input(n.fpsr_in, A::t1);
+        const auto& location = *plan_.locations[n.fpsr_out];
+        const R status = location.kind == LocationKind::kGpr ? Physical(location.index) : A::t1;
+        as_.Or(status, A::t0, previous);
+        Write(location, status);
+      }
+      if (output) {
+        const R result = Physical(output->index);
+        as_.Movfr2grD(A::t0, A::vr2);
+        as_.SrliD(A::t1, A::t0, 23);
+        as_.AddiD(A::t1, A::t1, -23);
+        as_.SubD(A::t1, A::zero, A::t1);
+        as_.BstrpickD(A::t0, A::t0, 22, 0);
+        as_.LiOptimized(result, 0x800000);
+        as_.Or(result, result, A::t0);
+        as_.SrlD(result, result, A::t1);
+        if (!f.uns) {
+          auto* positive = as_.MakeLabel();
+          as_.Movfr2grD(A::t0, input);
+          as_.BstrpickD(A::t0, A::t0, 31, 31);
+          as_.Beqz(A::t0, *positive);
+          as_.SubD(result, A::zero, result);
+          as_.BstrpickD(result, result, 31, 0);
+          as_.Bind(positive);
+        }
+      }
+    }
+    return true;
+  }
+  // Normal finite min/max never rounds or changes FPSR. Keep NaNs, infinities,
+  // signed zeros and denormals on the exact path, including ARM DN/FZ rules.
+  bool ScalarMinMaxFast(const Node& n, A::Label* slow) {
+    const auto& f = n.fp;
+    const bool minimum = f.operation == FpOperation::kMin || f.operation == FpOperation::kMinNum;
+    if (!HasScalarMinMaxFast(f, n.width)) return false;
+    const unsigned frac = n.width == 32 ? 23 : 52;
+    const unsigned max_exp = n.width == 32 ? 255 : 2047;
+    ReadVector(*plan_.locations[n.inputs[0]], A::vr0);
+    ReadVector(*plan_.locations[n.inputs[1]], A::vr1);
+    for (unsigned i = 0; i < 2; ++i) {
+      if (fp_classes_ && fp_classes_->Within(n.inputs[i], n.width, 1, opt::kFpNormal)) continue;
+      const V source = i ? A::vr1 : A::vr0;
+      as_.Movfr2grD(A::t0, source);
+      as_.BstrpickD(A::t0, A::t0, n.width - 2, frac);
+      as_.AddiD(A::t0, A::t0, -1);
+      as_.Sltui(A::t0, A::t0, max_exp - 1);
+      as_.Beqz(A::t0, *slow);
+    }
+    EnsureFpEnvironment(n.fpcr_in);
+    // Normalize the complete ARM destination after the host scalar operation.
+    if (minimum) {
+      if (n.width == 32)
+        as_.FminS(A::vr3, A::vr0, A::vr1);
+      else
+        as_.FminD(A::vr3, A::vr0, A::vr1);
+    } else {
+      if (n.width == 32)
+        as_.FmaxS(A::vr3, A::vr0, A::vr1);
+      else
+        as_.FmaxD(A::vr3, A::vr0, A::vr1);
+    }
+    as_.Movfr2grD(A::t0, A::vr3);
+    if (n.width == 32) as_.BstrpickD(A::t0, A::t0, 31, 0);
+    as_.VxorV(A::vr3, A::vr3, A::vr3);
+    as_.Vinsgr2vrD(A::vr3, A::t0, 0);
+    if (plan_.locations[n.output]) WriteVector(*plan_.locations[n.output], A::vr3);
+    if (plan_.locations[n.fpsr_out]) {
+      const R previous = Input(n.fpsr_in, A::t0);
+      Write(*plan_.locations[n.fpsr_out], previous);
+    }
+    return true;
+  }
+  bool VectorFloatFast(const Node& n, A::Label* slow) {
+    const auto& f = n.fp;
+    const bool fused = f.operation == FpOperation::kFma;
+    if (!HasVectorFloatFast(f, n.width)) return false;
+    const unsigned count = fused ? 3 : 2;
+    std::array<V, 3> operands{A::vr0, A::vr0, A::vr0};
+    for (unsigned i = 0; i < count; ++i) {
+      const auto& loc = *plan_.locations[n.inputs[i]];
+      // Dedicated scratch operands are loaded after classification. Allocated
+      // registers and their recovery locations remain untouched on a slow exit.
+      operands[i] = loc.kind == LocationKind::kVector ? VectorPhysical(loc.index)
+                                                      : std::array<V, 3>{A::vr0, A::vr1, A::vr2}[i];
+    }
+    const bool single = n.width == 32;
+    const unsigned shift = single ? 24 : 53;
+    const uint64_t max_exp = single ? 255 : 2047;
+    auto splat = [&](V dst, uint64_t bits) {
+      as_.LiOptimized(A::t0, bits);
+      if (single)
+        as_.Vreplgr2vrW(dst, A::t0);
+      else
+        as_.Vreplgr2vrD(dst, A::t0);
+    };
+    auto any = [&](V source) {
+      as_.VsetnezV(0, source);
+      as_.Movcf2gr(A::t0, 0);
+      as_.Bnez(A::t0, *slow);
+    };
+    auto classify = [&](V dst, unsigned index) {
+      const auto& loc = *plan_.locations[n.inputs[index]];
+      V value = operands[index];
+      if (loc.kind != LocationKind::kVector) {
+        ReadVector(loc, A::vr1);
+        value = A::vr1;
+      }
+      if (single)
+        as_.VfclassS(dst, value);
+      else
+        as_.VfclassD(dst, value);
+    };
+    // Cache the actual classification, including invalid inputs, rather than
+    // a success assumption. SSA operands cannot change. The precise native
+    // leaf bodies preserve vr5 even when an earlier operation took the slow
+    // path. Block entry resets the compile-time key, covering joins/backedges.
+    std::array<bool, 3> proven{};
+    bool proven_inputs = true;
+    for (unsigned i = 0; i < count; ++i) {
+      proven[i] = fp_classes_ && fp_classes_->Within(n.inputs[i], n.width, 128 / n.width,
+                                                     opt::kFpNormal | opt::kFpZero);
+      proven_inputs &= proven[i];
+    }
+    if (!proven_inputs) {
+      if (proven[0] && proven[1]) {
+        // Only the FMA addend is unknown. Keep its runtime classification and
+        // every result/FP environment guard; no pair cache is needed here.
+        classify(A::vr4, 2);
+      } else if (cache_fp_pair_) {
+        const std::array<uint32_t, 3> pair{n.inputs[0], n.inputs[1], n.width};
+        if (cached_fp_pair_ != pair) {
+          classify(A::vr5, proven[0] ? 1 : 0);
+          if (!proven[0] && !proven[1] && n.inputs[1] != n.inputs[0]) {
+            classify(A::vr0, 1);
+            as_.VorV(A::vr5, A::vr5, A::vr0);
+          }
+          cached_fp_pair_ = pair;
+        }
+        if (fused && !proven[2] && n.inputs[2] != n.inputs[0] && n.inputs[2] != n.inputs[1]) {
+          classify(A::vr0, 2);
+          as_.VorV(A::vr4, A::vr5, A::vr0);
+        } else
+          as_.VorV(A::vr4, A::vr5, A::vr5);
+      } else {
+        bool classified = false;
+        for (unsigned i = 0; i < count; ++i) {
+          if (proven[i] ||
+              (i && (n.inputs[i] == n.inputs[0] || (i == 2 && n.inputs[i] == n.inputs[1]))))
+            continue;
+          classify(classified ? A::vr0 : A::vr4, i);
+          if (classified) as_.VorV(A::vr4, A::vr4, A::vr0);
+          classified = true;
+        }
+      }
+      // FCLASS bits 0,1,2,4,6,8 identify NaNs, infinities and subnormals.
+      splat(A::vr2, 0x157);
+      as_.VandV(A::vr4, A::vr4, A::vr2);
+      any(A::vr4);
+    }
+    // Guarding inactive/indexed lanes too is conservative; the precise path
+    // remains responsible for unusual values in those unused lanes.
+    for (unsigned i = 0; i < count; ++i)
+      if (plan_.locations[n.inputs[i]]->kind != LocationKind::kVector)
+        ReadVector(*plan_.locations[n.inputs[i]], operands[i]);
+    V lhs = operands[0], rhs = operands[1], addend = operands[2];
+    if (f.indexed) {
+      if (single)
+        as_.VreplveiW(A::vr1, rhs, f.element);
+      else
+        as_.VreplveiD(A::vr1, rhs, f.element);
+      rhs = A::vr1;
+    }
+    if (f.lanes * n.width == 64) {
+      as_.VbsllV(A::vr0, lhs, 8);
+      as_.VbsrlV(A::vr0, A::vr0, 8);
+      lhs = A::vr0;
+      as_.VbsllV(A::vr1, rhs, 8);
+      as_.VbsrlV(A::vr1, A::vr1, 8);
+      rhs = A::vr1;
+      if (fused) {
+        as_.VbsllV(A::vr2, addend, 8);
+        as_.VbsrlV(A::vr2, A::vr2, 8);
+        addend = A::vr2;
+      }
+    }
+    EnsureFpEnvironment(n.fpcr_in);
+    if (fused) {
+      if (single)
+        as_.VfmaddS(A::vr3, lhs, rhs, addend);
+      else
+        as_.VfmaddD(A::vr3, lhs, rhs, addend);
+    } else if (f.operation == FpOperation::kMul) {
+      if (single)
+        as_.VfmulS(A::vr3, lhs, rhs);
+      else
+        as_.VfmulD(A::vr3, lhs, rhs);
+    } else if (f.operation == FpOperation::kAdd) {
+      if (single)
+        as_.VfaddS(A::vr3, lhs, rhs);
+      else
+        as_.VfaddD(A::vr3, lhs, rhs);
+    } else {
+      if (single)
+        as_.VfsubS(A::vr3, lhs, rhs);
+      else
+        as_.VfsubD(A::vr3, lhs, rhs);
+    }
+    // Exact arithmetic with FZ disabled cannot need ARM tininess repair.
+    // Otherwise retain the conservative zero/tiny/non-finite result check.
+    auto* result_checked = as_.MakeLabel();
+    auto* guard_result = as_.MakeLabel();
+    as_.Movfcsr2gr(A::t0);
+    as_.BstrpickD(A::t1, A::t0, 25, 24);
+    as_.Bnez(A::t1, *guard_result);
+    const R control = Input(n.fpcr_in, A::t1);
+    as_.BstrpickD(A::t1, control, 24, 24);
+    as_.Beqz(A::t1, *result_checked);
+    as_.Bind(guard_result);
+    // Keep causes in t0 on the exact, non-FZ path. Only the uncommon result
+    // classification needs scratch t0 and consequently a private spill.
+    as_.StW(A::t0, A::sp, FpBase() + 280);
+    as_.BstrpickD(A::t1, A::t0, 25, 25);
+    as_.Bnez(A::t1, *slow);
+    if (single)
+      as_.VslliW(A::vr0, A::vr3, 1);
+    else
+      as_.VslliD(A::vr0, A::vr3, 1);
+    as_.VxorV(A::vr1, A::vr1, A::vr1);
+    if (single)
+      as_.VseqW(A::vr1, A::vr0, A::vr1);
+    else
+      as_.VseqD(A::vr1, A::vr0, A::vr1);
+    splat(A::vr2, uint64_t{2} << shift);
+    splat(A::vr4, (max_exp - 2) << shift);
+    if (single) {
+      as_.VsubW(A::vr0, A::vr0, A::vr2);
+      as_.VsleWu(A::vr0, A::vr4, A::vr0);
+    } else {
+      as_.VsubD(A::vr0, A::vr0, A::vr2);
+      as_.VsleDu(A::vr0, A::vr4, A::vr0);
+    }
+    as_.VxorV(A::vr0, A::vr0, A::vr1);
+    any(A::vr0);
+    as_.LdWU(A::t0, A::sp, FpBase() + 280);
+    as_.Bind(result_checked);
+    if (f.lanes * n.width == 64) {
+      as_.VbsllV(A::vr3, A::vr3, 8);
+      as_.VbsrlV(A::vr3, A::vr3, 8);
+    }
+    if (plan_.locations[n.output]) WriteVector(*plan_.locations[n.output], A::vr3);
+    if (plan_.locations[n.fpsr_out]) {
+      as_.BitrevW(A::t1, A::t0);
+      as_.BstrpickD(A::t1, A::t1, 7, 3);
+      const R previous = Input(n.fpsr_in, A::t0);
+      const auto& location = *plan_.locations[n.fpsr_out];
+      const R status = location.kind == LocationKind::kGpr ? Physical(location.index) : A::t1;
+      as_.Or(status, A::t1, previous);
+      Write(location, status);
+    }
+    return true;
+  }
+  struct FpCallSite {
+    const Node* node;
+    const Block* block;
+    A::Label* slow;
+    A::Label* resume;
+  };
+  std::vector<FpCallSite> fp_call_sites_;
+  void Float(const Node& n, const Block& block) {
+    auto* done = as_.MakeLabel();
+    auto* slow = as_.MakeLabel();
+    const bool fast = ScalarToIntFast(n, *done, slow) || ScalarMinMaxFast(n, slow) ||
+                      VectorFloatFast(n, slow) || ScalarFloatFast(n, slow);
+    if (!fast) as_.B(*slow);
+    // Successful arithmetic falls through into the next guest operation.
+    // Staging/caller saves and precise helper dispatch live in the cold area.
+    as_.Bind(done);
+    fp_call_sites_.push_back({&n, &block, slow, done});
+    known_fpcr_ = n.fpcr_in;
+    hardware_flags_ = kInvalid;
+  }
+  void FloatSlow(const Node& n, const Block& block) {
+    const int base = FpBase();
+    // Stage sources before overwriting any allocated register: destination may
+    // alias any guest operand and both outputs can be independently dead/spilled.
+    for (unsigned i = 0; i < 3; ++i) {
+      ReadVector(*plan_.locations[n.inputs[i]], A::vr0);
+      as_.Vst(A::vr0, A::sp, base + 192 + i * 16);
+    }
+    Read(*plan_.locations[n.fpcr_in], A::t0);
+    as_.StW(A::t0, A::sp, base + 256);
+    Read(*plan_.locations[n.fpsr_in], A::t0);
+    as_.StW(A::t0, A::sp, base + 264);
+    // Source staging is complete. Preserve only values needed after this call;
+    // dead inputs and as-yet uncomputed outputs do not own a live register.
+    std::array<bool, 7> scalar_live{};
+    std::array<bool, 8> vector_live{};
+    for (unsigned i = 0; i < 7; ++i) {
+      scalar_live[i] =
+          PreserveRegister(kRegisters[8 + i].GetPhysicalIndex(), Type::kI64, n, block, false);
+      if (scalar_live[i]) as_.StD(kRegisters[8 + i], A::sp, base + i * 8);
+    }
+    for (unsigned i = 0; i < 8; ++i) {
+      vector_live[i] =
+          PreserveRegister(kVectorRegisters[i].GetPhysicalIndex(), Type::kV128, n, block, false);
+      if (vector_live[i]) as_.Vst(kVectorRegisters[i], A::sp, base + 64 + i * 16);
+    }
+    as_.StD(A::ra, A::sp, base + 280);
+    // Symbolic AOT compilation records only the stable key; no executable leaf
+    // is generated until the target process binds this unit.
+    const auto [key, helper] = SharedFpBinding(n);
+    if (key && (params_.symbolic_references || helper)) {
+      // a7 is otherwise preserved by precise FP leaves. Save its allocated
+      // value in the unused 8-byte gap before the vector-save area.
+      as_.StD(A::a7, A::sp, base + 56);
+      as_.AddiD(A::a7, A::sp, base);
+      Reference(A::t0, helper, CodeReferenceKind::kSharedFpHelper, key);
+      as_.Jirl(A::ra, A::t0, 0);
+      as_.LdD(A::a7, A::sp, base + 56);
+    } else {
+      auto it = std::find_if(fp_bodies_.begin(), fp_bodies_.end(), [&](const auto& b) {
+        return b.descriptor == n.fp && b.width == n.width;
+      });
+      A::Label* label;
+      if (it == fp_bodies_.end()) {
+        label = as_.MakeLabel();
+        fp_bodies_.push_back({n.fp, n.width, label});
+      } else
+        label = it->label;
+      as_.Bl(*label);
+    }
+    as_.LdD(A::ra, A::sp, base + 280);
+    for (unsigned i = 0; i < 7; ++i)
+      if (scalar_live[i]) as_.LdD(kRegisters[8 + i], A::sp, base + i * 8);
+    for (unsigned i = 0; i < 8; ++i)
+      if (vector_live[i]) as_.Vld(kVectorRegisters[i], A::sp, base + 64 + i * 16);
+    if (plan_.locations[n.output]) {
+      if (n.fp.general) {
+        as_.LdD(A::t0, A::sp, base + 240);
+        Write(*plan_.locations[n.output], A::t0);
+      } else {
+        as_.Vld(A::vr0, A::sp, base + 240);
+        WriteVector(*plan_.locations[n.output], A::vr0);
+      }
+    }
+    if (plan_.locations[n.fpsr_out]) {
+      as_.LdWU(A::t0, A::sp, base + 264);
+      Write(*plan_.locations[n.fpsr_out], A::t0);
+    }
+  }
+
+  void Atomic(const Node& n, const Block& block, const std::optional<ValueLocation>& output) {
+    const unsigned base =
+        plan_.spill_bytes + 32 + (HasFloatingPoint(region_) ? kFpScratchBytes : 0);
+    // This lowering owns t2..t8 temporarily. Save their current SSA values in
+    // the activation and rewrite the recovery recipe before clobbering them.
+    auto locations = plan_.locations;
+    std::array<bool, 7> scalar_live{};
+    const unsigned clobbered = n.access_bytes < 4 ? 0x7f : n.immediate == 0 ? 0x0b : 0x0a;
+    for (unsigned i = 0; i < 7; ++i) {
+      if (!(clobbered & (1u << i))) continue;
+      const auto reg = kRegisters[8 + i];
+      scalar_live[i] = PreserveRegister(reg.GetPhysicalIndex(), Type::kI64, n, block, true);
+      if (!scalar_live[i]) continue;
+      as_.StD(reg, A::sp, base + 8 * i);
+      for (auto& loc : locations)
+        if (loc && loc->kind == LocationKind::kGpr && loc->index == reg.GetPhysicalIndex())
+          *loc = {LocationKind::kSpill, Type::kI64, base + 8 * i, {}};
+    }
+    auto record =
+        LowerRecovery(region_, n.snapshot, locations, 1, as_.pc(), as_.pc() + 4, {32, 32, frame_});
+    CHECK(record);
+    auto* recover = as_.MakeLabel();
+    recoveries_.push_back({recover, *record});
+    Read(*locations[n.inputs[0]], A::t0);
+    as_.BstrpickD(A::t0, A::t0, 55, 0);
+    Read(*locations[n.inputs[1]], A::t1);
+    if (n.access_bytes < 4 || n.immediate == 0) Read(*locations[n.inputs[2]], A::t2);
+    // An unaligned atomic must not be changed into a containing-word access.
+    // Exit with its pre-instruction state for the established fault path.
+    if (n.access_bytes > 1) {
+      as_.Andi(A::t3, A::t0, n.access_bytes - 1);
+      as_.Bnez(A::t3, *recover);
+    }
+    auto* retry = as_.MakeLabel();
+    auto* done = as_.MakeLabel();
+    const bool cas = n.immediate == 0;
+    const bool hardware_barrier = n.access_bytes >= 4 && !cas;
+    // AM*_DB already orders both sides of the atomic access. LL/SC paths
+    // retain full read/write ordering, without requiring access completion.
+    if (!hardware_barrier) as_.Dbar(0x10);
+    if (hardware_barrier) {
+      if (n.immediate == 3) {
+        as_.LiOptimized(A::t3, UINT64_MAX);
+        as_.Xor(A::t1, A::t1, A::t3);
+      }
+      as_.SetRecoveryPoint(recover);
+      const bool w = n.access_bytes == 4;
+      switch (n.immediate) {
+        case 1:
+          w ? as_.AmswapDbW(A::t5, A::t1, A::t0) : as_.AmswapDbD(A::t5, A::t1, A::t0);
+          break;
+        case 2:
+          w ? as_.AmaddDbW(A::t5, A::t1, A::t0) : as_.AmaddDbD(A::t5, A::t1, A::t0);
+          break;
+        case 3:
+          w ? as_.AmandDbW(A::t5, A::t1, A::t0) : as_.AmandDbD(A::t5, A::t1, A::t0);
+          break;
+        case 4:
+          w ? as_.AmxorDbW(A::t5, A::t1, A::t0) : as_.AmxorDbD(A::t5, A::t1, A::t0);
+          break;
+        case 5:
+          w ? as_.AmorDbW(A::t5, A::t1, A::t0) : as_.AmorDbD(A::t5, A::t1, A::t0);
+          break;
+      }
+      if (w) as_.BstrpickD(A::t5, A::t5, 31, 0);
+    } else if (n.access_bytes < 4) {
+      as_.LiOptimized(A::t7, n.access_bytes == 1 ? 255 : 65535);
+      as_.And(A::t1, A::t1, A::t7);
+      as_.And(A::t2, A::t2, A::t7);
+      as_.Andi(A::t8, A::t0, 3);
+      as_.SlliD(A::t8, A::t8, 3);
+      as_.LiOptimized(A::t3, ~UINT64_C(3));
+      as_.And(A::t0, A::t0, A::t3);
+      as_.Bind(retry);
+      as_.SetRecoveryPoint(recover);
+      as_.LlW(A::t4, A::t0);
+      as_.BstrpickD(A::t4, A::t4, 31, 0);
+      as_.SrlW(A::t5, A::t4, A::t8);
+      as_.And(A::t5, A::t5, A::t7);
+      if (cas) {
+        as_.Bne(A::t5, A::t1, *done);
+        as_.Move(A::t6, A::t2);
+      } else if (n.immediate == 1)
+        as_.Move(A::t6, A::t1);
+      else if (n.immediate == 2)
+        as_.AddD(A::t6, A::t5, A::t1);
+      else if (n.immediate == 3)
+        as_.Andn(A::t6, A::t5, A::t1);
+      else if (n.immediate == 4)
+        as_.Xor(A::t6, A::t5, A::t1);
+      else
+        as_.Or(A::t6, A::t5, A::t1);
+      as_.And(A::t6, A::t6, A::t7);
+      as_.SllW(A::t6, A::t6, A::t8);
+      as_.SllW(A::t3, A::t7, A::t8);
+      as_.Andn(A::t3, A::t4, A::t3);
+      as_.Or(A::t3, A::t3, A::t6);
+      as_.SetRecoveryPoint(recover);
+      as_.ScW(A::t3, A::t0);
+      as_.Beqz(A::t3, *retry);
+    } else {
+      if (n.access_bytes == 4) {
+        as_.BstrpickD(A::t1, A::t1, 31, 0);
+        as_.BstrpickD(A::t2, A::t2, 31, 0);
+      }
+      as_.Bind(retry);
+      as_.SetRecoveryPoint(recover);
+      if (n.access_bytes == 4) {
+        as_.LlW(A::t5, A::t0);
+        as_.BstrpickD(A::t5, A::t5, 31, 0);
+      } else
+        as_.LlD(A::t5, A::t0);
+      as_.Bne(A::t5, A::t1, *done);
+      as_.Move(A::t3, A::t2);
+      as_.SetRecoveryPoint(recover);
+      if (n.access_bytes == 4)
+        as_.ScW(A::t3, A::t0);
+      else
+        as_.ScD(A::t3, A::t0);
+      as_.Beqz(A::t3, *retry);
+    }
+    as_.Bind(done);
+    if (!hardware_barrier) as_.Dbar(0x10);
+    as_.Move(A::t1, A::t5);
+    for (unsigned i = 0; i < 7; ++i)
+      if (scalar_live[i]) as_.LdD(kRegisters[8 + i], A::sp, base + 8 * i);
+    if (output) Write(*output, A::t1);
+  }
+
+  void ExclusiveStore(const Node& n,
+                      const Block& block,
+                      const std::optional<ValueLocation>& output) {
+    const unsigned base =
+        plan_.spill_bytes + 32 + (HasFloatingPoint(region_) ? kFpScratchBytes : 0);
+    auto locations = plan_.locations;
+    std::array<bool, 7> scalar_live{};
+    const unsigned clobbered = n.access_bytes < 4 ? 0x7f : n.access_bytes == 16 ? 0x3f : 0x2a;
+    for (unsigned i = 0; i < 7; ++i) {
+      if (!(clobbered & (1u << i))) continue;
+      const auto reg = kRegisters[8 + i];
+      scalar_live[i] = PreserveRegister(reg.GetPhysicalIndex(), Type::kI64, n, block, true);
+      if (!scalar_live[i]) continue;
+      as_.StD(reg, A::sp, base + 8 * i);
+      for (auto& loc : locations)
+        if (loc && loc->kind == LocationKind::kGpr && loc->index == reg.GetPhysicalIndex())
+          *loc = {LocationKind::kSpill, Type::kI64, base + 8 * i, {}};
+    }
+    auto record =
+        LowerRecovery(region_, n.snapshot, locations, 1, as_.pc(), as_.pc() + 4, {32, 32, frame_});
+    CHECK(record);
+    auto* recover = as_.MakeLabel();
+    recoveries_.push_back({recover, *record});
+    auto* fail = as_.MakeLabel();
+    auto* done = as_.MakeLabel();
+    auto* retry = as_.MakeLabel();
+    Read(*locations[n.inputs[0]], A::t0);
+    Read(*locations[n.reservation_in[0]], A::t1);
+    as_.Bne(A::t0, A::t1, *fail);
+    as_.BstrpickD(A::t0, A::t0, 55, 0);
+    if (n.access_bytes > 1) {
+      as_.Andi(A::t3, A::t0, n.access_bytes - 1);
+      as_.Bnez(A::t3, *recover);
+    }
+    Read(*locations[n.reservation_in[1]], A::t1);
+    if (n.access_bytes == 16) Read(*locations[n.reservation_in[2]], A::t2);
+    Read(*locations[n.inputs[1]], A::t3);
+    if (n.access_bytes == 16) Read(*locations[n.inputs[2]], A::t4);
+    // An acquire/full barrier in this block already orders the release if
+    // only pure computations have occurred since it. Keep the post-store
+    // full barrier for transitions to legacy code and RCsc store/load pairs.
+    if (!memory_ordered_) as_.Dbar(0x10);
+    if (n.access_bytes < 4) {
+      as_.LiOptimized(A::t7, n.access_bytes == 1 ? 255 : 65535);
+      as_.And(A::t1, A::t1, A::t7);
+      as_.And(A::t3, A::t3, A::t7);
+      as_.Andi(A::t8, A::t0, 3);
+      as_.SlliD(A::t8, A::t8, 3);
+      as_.LiOptimized(A::t2, ~UINT64_C(3));
+      as_.And(A::t0, A::t0, A::t2);
+      as_.Bind(retry);
+      as_.SetRecoveryPoint(recover);
+      as_.LlW(A::t5, A::t0);
+      as_.BstrpickD(A::t5, A::t5, 31, 0);
+      as_.SrlW(A::t6, A::t5, A::t8);
+      as_.And(A::t6, A::t6, A::t7);
+      as_.Bne(A::t6, A::t1, *fail);
+      as_.SllW(A::t4, A::t3, A::t8);
+      as_.SllW(A::t2, A::t7, A::t8);
+      as_.Andn(A::t2, A::t5, A::t2);
+      as_.Or(A::t2, A::t2, A::t4);
+      as_.SetRecoveryPoint(recover);
+      as_.ScW(A::t2, A::t0);
+      as_.Beqz(A::t2, *retry);
+    } else {
+      if (n.access_bytes == 4) {
+        as_.BstrpickD(A::t1, A::t1, 31, 0);
+        as_.BstrpickD(A::t3, A::t3, 31, 0);
+      }
+      as_.Bind(retry);
+      as_.SetRecoveryPoint(recover);
+      if (n.access_bytes == 4) {
+        as_.LlW(A::t5, A::t0);
+        as_.BstrpickD(A::t5, A::t5, 31, 0);
+      } else
+        as_.LlD(A::t5, A::t0);
+      if (n.access_bytes == 16) {
+        as_.SetRecoveryPoint(recover);
+        as_.LdD(A::t6, A::t0, 8);
+        as_.Bne(A::t6, A::t2, *fail);
+      }
+      as_.Bne(A::t5, A::t1, *fail);
+      as_.Move(A::t7, A::t3);
+      as_.SetRecoveryPoint(recover);
+      if (n.access_bytes == 16)
+        as_.ScQ(A::t7, A::t4, A::t0);
+      else if (n.access_bytes == 8)
+        as_.ScD(A::t7, A::t0);
+      else
+        as_.ScW(A::t7, A::t0);
+      as_.Beqz(A::t7, *retry);
+    }
+    as_.Dbar(0x10);
+    as_.Move(A::t1, A::zero);
+    as_.B(*done);
+    as_.Bind(fail);
+    as_.LiOptimized(A::t1, 1);
+    as_.Bind(done);
+    for (unsigned i = 0; i < 7; ++i)
+      if (scalar_live[i]) as_.LdD(kRegisters[8 + i], A::sp, base + 8 * i);
+    if (output) Write(*output, A::t1);
+  }
+  void EmitMachine(const opt::MachineInstruction& m) {
+    using O = opt::MachineInstruction::Opcode;
+    if (m.opcode == O::kRematerialize || !plan_.locations[m.output]) return;
+    const auto& output = *plan_.locations[m.output];
+    const R dst = output.kind == LocationKind::kGpr ? Physical(output.index) : A::t0;
+    const R lhs = Input(m.inputs[0], A::t0);
+    const R rhs = m.inputs[1] == kInvalid ? A::zero : Input(m.inputs[1], A::t1);
+    switch (m.opcode) {
+      case O::kAddD:
+        as_.AddD(dst, lhs, rhs);
+        break;
+      case O::kAddiD:
+        as_.AddiD(dst, lhs, std::bit_cast<int64_t>(m.immediate));
+        break;
+      case O::kSubD:
+        as_.SubD(dst, lhs, rhs);
+        break;
+      case O::kMulD:
+        as_.MulD(dst, lhs, rhs);
+        break;
+      case O::kAnd:
+        as_.And(dst, lhs, rhs);
+        break;
+      case O::kAndi:
+        as_.Andi(dst, lhs, m.immediate);
+        break;
+      case O::kOr:
+        as_.Or(dst, lhs, rhs);
+        break;
+      case O::kOri:
+        as_.Ori(dst, lhs, m.immediate);
+        break;
+      case O::kXor:
+        as_.Xor(dst, lhs, rhs);
+        break;
+      case O::kXori:
+        as_.Xori(dst, lhs, m.immediate);
+        break;
+      case O::kBstrpickD:
+        as_.BstrpickD(dst, lhs, m.immediate, 0);
+        break;
+      case O::kSlliD:
+        as_.SlliD(dst, lhs, m.immediate);
+        break;
+      case O::kSrliD:
+        as_.SrliD(dst, lhs, m.immediate);
+        break;
+      case O::kSraiD:
+        as_.SraiD(dst, lhs, m.immediate);
+        break;
+      default:
+        UNREACHABLE();
+    }
+    if (m.zero_extend_word) as_.BstrpickD(dst, dst, 31, 0);
+    if (output.kind != LocationKind::kGpr) Write(output, dst);
+  }
+  void Emit(const Node& n, const Block& block) {
+    const bool memory = HasMemoryEffect(n.op);
+    if (n.op == Op::kConstant || (!memory && !plan_.locations[n.output] &&
+                                  (n.fpsr_out == kInvalid || !plan_.locations[n.fpsr_out])))
+      return;
+    if (n.op == Op::kFloat) {
+      Float(n, block);
+      return;
+    }
+    auto output = n.output == kInvalid ? std::optional<ValueLocation>{} : plan_.locations[n.output];
+    if (n.op == Op::kStoreExclusive) {
+      ExclusiveStore(n, block, output);
+      // A failed reservation can bypass the success barrier.
+      memory_ordered_ = false;
+      return;
+    }
+    if (n.op == Op::kAlignmentCheck) {
+      Read(*plan_.locations[n.inputs[0]], A::t0);
+      as_.Andi(A::t0, A::t0, n.access_bytes - 1);
+      auto record = LowerRecovery(
+          region_, n.snapshot, plan_.locations, 1, as_.pc(), as_.pc() + 4, {32, 32, frame_});
+      CHECK(record);
+      auto* label = as_.MakeLabel();
+      recoveries_.push_back({label, *record});
+      as_.Bnez(A::t0, *label);
+      return;
+    }
+    if (n.op == Op::kAtomic) {
+      Atomic(n, block, output);
+      memory_ordered_ = true;
+      return;
+    }
+    if (n.op == Op::kVectorAlu) {
+      VectorAlu(n, output);
+      return;
+    }
+    if (n.op == Op::kVectorLoad || n.op == Op::kVectorStore) {
+      VectorMemory(n, output);
+      memory_ordered_ = false;
+      return;
+    }
+    if (n.op == Op::kVectorInsert || n.op == Op::kVectorExtract || n.op == Op::kVectorSplat ||
+        n.op == Op::kVectorBroadcast) {
+      VectorValue(n, *output);
+      return;
+    }
+    R dst = output && output->kind == LocationKind::kGpr ? Physical(output->index) : A::t0;
+    if (n.op == Op::kWriteFpcr || n.op == Op::kWriteFpsr) {
+      Read(*plan_.locations[n.inputs[0]], dst);
+    } else if (n.op == Op::kBarrier) {
+      if (n.shift == 2)
+        as_.Ibar(0);
+      else
+        // DSB requires completion. DMB and the ordered-memory operations
+        // represented by it require ordering only; keep all read/write pairs.
+        as_.Dbar(n.shift == 1 ? 0x10 : 0);
+      if (n.shift != 2) memory_ordered_ = true;
+    } else if (memory) {
+      memory_ordered_ = false;
+      const R address = Input(n.inputs[0], A::t0);
+      as_.BstrpickD(
+          A::t0, address, 55, 0);  // Existing ARM64 TBI policy, after full address addition.
+      const R stored = n.op == Op::kStore ? Input(n.inputs[1], A::t1) : A::t1;
+      // Parameters may be dirty after direct internal edge transfer. Their
+      // allocated locations, kept live through the snapshot, are authoritative.
+      const auto& allocation = plan_.locations;
+      auto record = LowerRecovery(
+          region_, n.snapshot, allocation, 1, as_.pc(), as_.pc() + 4, {32, 32, frame_});
+      CHECK(record);
+      auto* label = as_.MakeLabel();
+      recoveries_.push_back({label, *record});
+      as_.SetRecoveryPoint(label);
+      if (n.op == Op::kLoad) {
+        // t1 is disjoint from address t0 and all allocated values.
+        dst = output && output->kind == LocationKind::kGpr ? Physical(output->index) : A::t1;
+        switch (n.access_bytes) {
+          case 1:
+            as_.LdBU(dst, A::t0, 0);
+            if (n.signed_load) {
+              as_.SlliD(dst, dst, 56);
+              as_.SraiD(dst, dst, 56);
+            }
+            break;
+          case 2:
+            as_.LdHU(dst, A::t0, 0);
+            if (n.signed_load) {
+              as_.SlliD(dst, dst, 48);
+              as_.SraiD(dst, dst, 48);
+            }
+            break;
+          case 4:
+            if (n.signed_load)
+              as_.LdW(dst, A::t0, 0);
+            else
+              as_.LdWU(dst, A::t0, 0);
+            break;
+          case 8:
+            as_.LdD(dst, A::t0, 0);
+            break;
+        }
+      } else {
+        switch (n.access_bytes) {
+          case 1:
+            as_.StB(stored, A::t0, 0);
+            break;
+          case 2:
+            as_.StH(stored, A::t0, 0);
+            break;
+          case 4:
+            as_.StW(stored, A::t0, 0);
+            break;
+          case 8:
+            as_.StD(stored, A::t0, 0);
+            break;
+        }
+      }
+    } else if (n.op == Op::kCrc32) {
+      const R crc = Input(n.inputs[0], A::t0), message = Input(n.inputs[1], A::t1);
+      using Crc = void (A::*)(R, R, R);
+      constexpr Crc ieee[]{&A::CrcWBW, &A::CrcWHW, &A::CrcWWW, &A::CrcWDW};
+      constexpr Crc castagnoli[]{&A::CrccWBW, &A::CrccWHW, &A::CrccWWW, &A::CrccWDW};
+      const unsigned size = n.access_bytes == 8   ? 3
+                            : n.access_bytes == 4 ? 2
+                            : n.access_bytes == 2 ? 1
+                                                  : 0;
+      (as_.*(n.immediate ? castagnoli[size] : ieee[size]))(dst, message, crc);
+      // Common W-result publication below removes LoongArch sign extension.
+    } else if (n.op == Op::kPcAddress) {
+      const int64_t delta = static_cast<int64_t>(n.pc - region_.source_begin + n.immediate);
+      if (!n.shift && delta >= -2048 && delta <= 2047) {
+        as_.AddiD(dst, A::s7, delta);
+      } else {
+        as_.AddiD(dst, A::s7, n.pc - region_.source_begin);
+        if (n.shift) {
+          as_.SrliD(dst, dst, 12);
+          as_.SlliD(dst, dst, 12);
+        }
+        as_.LiOptimized(A::t1, n.immediate);
+        as_.AddD(dst, dst, A::t1);
+      }
+    } else if (n.op == Op::kReverseBits || n.op == Op::kReverseBytes ||
+               n.op == Op::kCountLeadingZeros || n.op == Op::kCountLeadingSigns) {
+      R input = Input(n.inputs[0], A::t0);
+      if (n.op == Op::kReverseBits) {
+        if (n.width == 64)
+          as_.BitrevD(dst, input);
+        else
+          as_.BitrevW(dst, input);
+      } else if (n.op == Op::kReverseBytes) {
+        if (n.immediate == 16) as_.Revb4H(dst, input);
+        if (n.immediate == 32) as_.Revb2W(dst, input);
+        if (n.immediate == 64) as_.RevbD(dst, input);
+      } else {
+        if (n.op == Op::kCountLeadingSigns) {
+          if (n.width == 64)
+            as_.SraiD(A::t1, input, 63);
+          else {
+            as_.SlliD(A::t1, input, 32);
+            as_.SraiD(A::t1, A::t1, 63);
+          }
+          as_.Xor(A::t0, input, A::t1);
+          input = A::t0;
+        }
+        if (n.width == 64)
+          as_.ClzD(dst, input);
+        else
+          as_.ClzW(dst, input);
+        if (n.op == Op::kCountLeadingSigns) as_.AddiD(dst, dst, -1);
+      }
+    } else if (n.op == Op::kSignedDivide || n.op == Op::kUnsignedDivide) {
+      Read(*plan_.locations[n.inputs[0]], A::t0);
+      Read(*plan_.locations[n.inputs[1]], A::t1);
+      const bool sign = n.op == Op::kSignedDivide;
+      if (n.width == 32) {
+        if (sign) {
+          as_.SlliD(A::t0, A::t0, 32);
+          as_.SraiD(A::t0, A::t0, 32);
+          as_.SlliD(A::t1, A::t1, 32);
+          as_.SraiD(A::t1, A::t1, 32);
+        } else {
+          as_.BstrpickD(A::t0, A::t0, 31, 0);
+          as_.BstrpickD(A::t1, A::t1, 31, 0);
+        }
+      }
+      auto* zero = as_.MakeLabel();
+      auto* done = as_.MakeLabel();
+      as_.Beq(A::t1, A::zero, *zero);
+      if (sign && n.width == 64) {
+        // Bypass every divisor -1, including INT64_MIN / -1. No third
+        // scratch register or host overflow behavior is required.
+        auto* divide = as_.MakeLabel();
+        as_.AddiD(A::t1, A::t1, 1);
+        as_.Bne(A::t1, A::zero, *divide);
+        as_.SubD(dst, A::zero, A::t0);
+        as_.B(*done);
+        as_.Bind(divide);
+        as_.AddiD(A::t1, A::t1, -1);
+      }
+      if (sign)
+        as_.DivD(dst, A::t0, A::t1);
+      else
+        as_.DivDU(dst, A::t0, A::t1);
+      as_.B(*done);
+      as_.Bind(zero);
+      as_.Move(dst, A::zero);
+      as_.Bind(done);
+    } else if (n.op == Op::kAddFlags || n.op == Op::kSubFlags || n.op == Op::kLogicalFlags) {
+      Flags(n, dst);
+    } else if (n.op == Op::kCondition) {
+      Condition(n, dst);
+    } else if (n.op == Op::kSelect) {
+      // Scratch registers are not allocated, and the output cannot alias a
+      // live input. Load only the selected value, including spill/home cases.
+      Read(*plan_.locations[n.inputs[0]], A::t0);
+      auto* no = as_.MakeLabel();
+      auto* done = as_.MakeLabel();
+      as_.Beq(A::t0, A::zero, *no);
+      Read(*plan_.locations[n.inputs[1]], dst);
+      as_.B(*done);
+      as_.Bind(no);
+      Read(*plan_.locations[n.inputs[2]], dst);
+      as_.Bind(done);
+    } else if (n.op == Op::kInsert16) {
+      Read(*plan_.locations[n.inputs[0]], A::t0);
+      as_.LiOptimized(A::t1, ~(uint64_t{0xffff} << n.shift));
+      as_.And(A::t0, A::t0, A::t1);
+      as_.LiOptimized(A::t1, n.immediate);
+      as_.Or(dst, A::t0, A::t1);
+    } else if (n.op == Op::kNot || n.op == Op::kSignExtend) {
+      R input = Input(n.inputs[0], A::t0);
+      if (n.op == Op::kNot) {
+        as_.LiOptimized(A::t1, UINT64_MAX);
+        as_.Xor(dst, input, A::t1);
+      } else if (n.immediate == 64)
+        as_.Move(dst, input);
+      else {
+        as_.SlliD(dst, input, 64 - n.immediate);
+        as_.SraiD(dst, dst, 64 - n.immediate);
+      }
+    } else {
+      R lhs = Input(n.inputs[0], A::t0);
+      const auto& right = *plan_.locations[n.inputs[1]];
+      const bool immediate = right.kind == LocationKind::kConstant;
+      const int64_t delta = static_cast<int64_t>(n.op == Op::kSub ? uint64_t{0} - right.constant.low
+                                                                  : right.constant.low);
+      if ((n.op == Op::kAdd || n.op == Op::kSub) && immediate && delta >= -2048 && delta <= 2047) {
+        as_.AddiD(dst, lhs, delta);
+      } else if (n.op == Op::kAnd && immediate && right.constant.low &&
+                 right.constant.low != UINT64_MAX &&
+                 !(right.constant.low & (right.constant.low + 1))) {
+        as_.BstrpickD(dst, lhs, 63 - std::countl_zero(right.constant.low), 0);
+      } else if ((n.op == Op::kAnd || n.op == Op::kOr || n.op == Op::kXor) && immediate &&
+                 right.constant.low < 4096) {
+        if (n.op == Op::kAnd) as_.Andi(dst, lhs, right.constant.low);
+        if (n.op == Op::kOr) as_.Ori(dst, lhs, right.constant.low);
+        if (n.op == Op::kXor) as_.Xori(dst, lhs, right.constant.low);
+      } else if (n.op == Op::kShl || n.op == Op::kLsr || n.op == Op::kAsr || n.op == Op::kRor) {
+        if (immediate) {
+          unsigned amount = right.constant.low & (n.width - 1);
+          if (n.width == 64) {
+            if (n.op == Op::kShl) as_.SlliD(dst, lhs, amount);
+            if (n.op == Op::kLsr) as_.SrliD(dst, lhs, amount);
+            if (n.op == Op::kAsr) as_.SraiD(dst, lhs, amount);
+            if (n.op == Op::kRor) {
+              as_.LiOptimized(A::t1, amount);
+              as_.RotrD(dst, lhs, A::t1);
+            }
+          } else {
+            if (n.op == Op::kShl) as_.SlliD(dst, lhs, amount);
+            if (n.op == Op::kLsr) {
+              as_.BstrpickD(dst, lhs, 31, 0);
+              as_.SrliD(dst, dst, amount);
+            }
+            if (n.op == Op::kAsr) {
+              as_.SlliD(dst, lhs, 32);
+              as_.SraiD(dst, dst, 32 + amount);
+            }
+            if (n.op == Op::kRor) as_.RotriW(dst, lhs, amount);
+          }
+        } else {
+          R rhs = Input(n.inputs[1], A::t1);
+          if (n.width == 64) {
+            if (n.op == Op::kShl) as_.SllD(dst, lhs, rhs);
+            if (n.op == Op::kLsr) as_.SrlD(dst, lhs, rhs);
+            if (n.op == Op::kAsr) as_.SraD(dst, lhs, rhs);
+            if (n.op == Op::kRor) as_.RotrD(dst, lhs, rhs);
+          } else {
+            if (n.op == Op::kShl) as_.SllW(dst, lhs, rhs);
+            if (n.op == Op::kLsr) as_.SrlW(dst, lhs, rhs);
+            if (n.op == Op::kAsr) as_.SraW(dst, lhs, rhs);
+            if (n.op == Op::kRor) as_.RotrW(dst, lhs, rhs);
+          }
+        }
+      } else {
+        R rhs = Input(n.inputs[1], A::t1);
+        switch (n.op) {
+          case Op::kAdd:
+            as_.AddD(dst, lhs, rhs);
+            break;
+          case Op::kSub:
+            as_.SubD(dst, lhs, rhs);
+            break;
+          case Op::kAnd:
+            as_.And(dst, lhs, rhs);
+            break;
+          case Op::kOr:
+            as_.Or(dst, lhs, rhs);
+            break;
+          case Op::kXor:
+            as_.Xor(dst, lhs, rhs);
+            break;
+          case Op::kMul:
+            as_.MulD(dst, lhs, rhs);
+            break;
+          case Op::kMulHighSigned:
+            as_.MulhD(dst, lhs, rhs);
+            break;
+          case Op::kMulHighUnsigned:
+            as_.MulhDU(dst, lhs, rhs);
+            break;
+          case Op::kUlt:
+            if (n.width == 32) {
+              Read(*plan_.locations[n.inputs[0]], A::t0);
+              Read(*plan_.locations[n.inputs[1]], A::t1);
+              as_.BstrpickD(A::t0, A::t0, 31, 0);
+              as_.BstrpickD(A::t1, A::t1, 31, 0);
+              lhs = A::t0;
+              rhs = A::t1;
+            }
+            as_.Sltu(dst, lhs, rhs);
+            break;
+          case Op::kEqual:
+            as_.Xor(dst, lhs, rhs);
+            if (n.width == 32) as_.BstrpickD(dst, dst, 31, 0);
+            as_.Sltu(dst, A::zero, dst);
+            as_.Xori(dst, dst, 1);
+            break;
+          default:
+            UNREACHABLE();
+        }
+      }
+    }
+    if (output) {
+      if (n.width == 32) as_.BstrpickD(dst, dst, 31, 0);
+      if (output->kind == LocationKind::kSpill) as_.StD(dst, A::sp, output->index);
+    }
+  }
+  const Region& region_;
+  const NativeAllocation& plan_;
+  const opt::MachineIR* machine_;
+  std::optional<opt::FpClassFacts> fp_classes_;
+  MachineCode* code_;
+  const LiteTranslateParams& params_;
+  A as_;
+  EmissionCostTracker costs_;
+  uint32_t frame_;
+  bool lbt_arm_ = false, lbt_x86_ = false;
+  bool memory_ordered_ = false;
+  bool cache_fp_pair_ = false;
+  bool unaligned_vector_load_ = false;
+  std::array<uint32_t, 3> cached_fp_pair_{kInvalid, kInvalid, 0};
+  ValueId hardware_flags_ = kInvalid;
+  uint64_t hardware_flags_pc_ = 0;
+  bool hardware_subtract_ = false;
+  std::vector<A::Label*> labels_;
+  std::vector<Recovery> recoveries_;
+  struct SideExit {
+    A::Label* label;
+    unsigned block, edge;
+  };
+  struct PendingExit {
+    A::Label* label;
+    uint64_t pc;
+    std::array<ValueLocation, kStateSlots> values;
+  };
+  std::vector<SideExit> side_exits_;
+  std::vector<PendingExit> pending_exits_;
+};
+}  // namespace
+namespace {
+struct SharedFpEntry {
+  uint64_t key, address;
+  uint32_t bytes;
+  SharedFpEntry* next;
+};
+std::atomic<SharedFpEntry*> shared_fp_entries{};
+std::atomic<uint64_t> shared_fp_installed_bytes{};
+constexpr uint64_t kSharedFpCodeBudget = 64 * 1024 * 1024;
+constexpr unsigned kFpPlanningEntries = 512;
+struct FpPlanningEntry {
+  FpHelperSharingContext::Entry value;
+  FpPlanningEntry* next;
+};
+std::atomic<FpPlanningEntry*> fp_planning_entries{};
+std::atomic<unsigned> fp_planning_count{};
+static_assert(std::atomic<FpPlanningEntry*>::is_always_lock_free);
+// JIT adds seven instructions per shared call. AOT adds five instructions
+// plus an eight-byte binding. Charge 28 bytes in either case, with 64 bytes
+// reserved for metadata/alignment, and require at least 75% body savings.
+bool WorthSharing(unsigned bytes, unsigned calls) {
+  return calls && calls <= 16 && bytes >= 512 && uint64_t(calls) * 28 + 64 <= bytes / 4;
+}
+uint32_t MeasureFpHelper(uint64_t key) {
+  const auto descriptor = opt::DecodeFpHelperKey(key);
+  if (!descriptor || (!HasVectorFloatFast(descriptor->operation, descriptor->width) &&
+                      !HasScalarMinMaxFast(descriptor->operation, descriptor->width)))
+    return 0;
+  MachineCode code;
+  A as(&code);
+  // Eligible leaves have no address-dependent tables. No executable allocation.
+  EmitFpLeaf(as, descriptor->operation, descriptor->width, descriptor->hardware_environment, A::a7,
+             0, [&](R reg, uint64_t address) { as.Li(reg, address); });
+  as.Finalize();
+  return code.install_size();
+}
+static_assert(std::atomic<SharedFpEntry*>::is_always_lock_free);
+static_assert(std::atomic<uint64_t>::is_always_lock_free);
+uint64_t FindSharedFp(SharedFpEntry* entry, uint64_t key) {
+  for (; entry; entry = entry->next)
+    if (entry->key == key) return entry->address;
+  return 0;
+}
+}  // namespace
+bool ShouldShareFpHelper(uint64_t key, uint64_t pc, unsigned calls,
+                         FpHelperSharingContext* context) {
+  if (!calls || calls > 16) return false;
+  if (context) {
+    for (const auto& e : context->entries)
+      if (e.key == key) return e.first_pc != pc && WorthSharing(e.body_bytes, calls);
+    if (context->entries.size() >= kFpPlanningEntries) return false;
+    const auto bytes = MeasureFpHelper(key);
+    if (!WorthSharing(bytes, calls)) return false;
+    context->entries.push_back({key, pc, bytes});
+    return false;
+  }
+  auto* head = fp_planning_entries.load(std::memory_order_acquire);
+  for (auto* p = head; p; p = p->next)
+    if (p->value.key == key)
+      return p->value.first_pc != pc && WorthSharing(p->value.body_bytes, calls);
+  // Immutable entries and bounded lock-free publication remain usable after
+  // fork. A reservation interrupted by fork may waste capacity, never block.
+  unsigned count = fp_planning_count.load(std::memory_order_relaxed);
+  do {
+    if (count >= kFpPlanningEntries) return false;
+  } while (!fp_planning_count.compare_exchange_weak(count, count + 1, std::memory_order_relaxed));
+  const auto bytes = MeasureFpHelper(key);
+  if (!WorthSharing(bytes, calls)) {
+    fp_planning_count.fetch_sub(1, std::memory_order_relaxed);
+    return false;
+  }
+  auto* candidate = new FpPlanningEntry{{key, pc, bytes}, nullptr};
+  for (;;) {
+    head = fp_planning_entries.load(std::memory_order_acquire);
+    for (auto* p = head; p; p = p->next) {
+      if (p->value.key != key) continue;
+      delete candidate;
+      fp_planning_count.fetch_sub(1, std::memory_order_relaxed);
+      return p->value.first_pc != pc && WorthSharing(p->value.body_bytes, calls);
+    }
+    candidate->next = head;
+    if (fp_planning_entries.compare_exchange_weak(head, candidate, std::memory_order_acq_rel,
+                                                  std::memory_order_acquire))
+      return false;
+  }
+}
+bool IsValidSharedFpHelperKey(uint64_t key) { return opt::DecodeFpHelperKey(key).has_value(); }
+uint64_t ResolveSharedFpHelper(uint64_t key) {
+  auto* head = shared_fp_entries.load(std::memory_order_acquire);
+  if (auto address = FindSharedFp(head, key)) return address;
+  auto descriptor = opt::DecodeFpHelperKey(key);
+  if (!descriptor || !(getauxval(AT_HWCAP) & HWCAP_LOONGARCH_LSX)) return 0;
+  MachineCode code;
+  A as(&code);
+  EmitFpLeaf(as, descriptor->operation, descriptor->width, descriptor->hardware_environment, A::a7,
+             0, [&](R reg, uint64_t address) { as.LiOptimized(reg, address); });
+  as.Finalize();
+  const uint32_t size = code.install_size();
+  // CodePool aligns each entry to 64 bytes; reserve that storage as well.
+  const uint64_t charged_size = (uint64_t(size) + 63) & ~uint64_t{63};
+  uint64_t used = shared_fp_installed_bytes.load(std::memory_order_relaxed);
+  do {
+    if (!size || used > kSharedFpCodeBudget || charged_size > kSharedFpCodeBudget - used) return 0;
+  } while (!shared_fp_installed_bytes.compare_exchange_weak(used, used + charged_size,
+                                                            std::memory_order_relaxed));
+  // Only the existing code-pool lock is used, so guest fork's established
+  // PrepareForFork ordering remains sufficient. There is no new inherited
+  // cache mutex or half-published descriptor that can strand a fork child.
+  const uint64_t address = reinterpret_cast<uintptr_t>(GetDefaultCodePoolInstance()->Add(&code));
+  if (!address) {
+    shared_fp_installed_bytes.fetch_sub(charged_size, std::memory_order_relaxed);
+    return 0;  // Never publish a failed installation as a reusable body.
+  }
+  auto* candidate = new SharedFpEntry{key, address, size, nullptr};
+  for (;;) {
+    head = shared_fp_entries.load(std::memory_order_acquire);
+    if (auto existing = FindSharedFp(head, key)) {
+      // A concurrent translation won. Code-pool storage is monotonic; this
+      // unused body remains charged to the hard budget, never freed under users.
+      delete candidate;
+      return existing;
+    }
+    candidate->next = head;
+    if (shared_fp_entries.compare_exchange_weak(head, candidate, std::memory_order_acq_rel,
+                                                std::memory_order_acquire))
+      return address;
+  }
+}
+SharedFpHelperStats GetSharedFpHelperStats() {
+  SharedFpHelperStats result;
+  for (auto* p = shared_fp_entries.load(std::memory_order_acquire); p; p = p->next) {
+    ++result.entries;
+    result.published_bytes += p->bytes;
+  }
+  result.installed_bytes = shared_fp_installed_bytes.load(std::memory_order_relaxed);
+  for (auto* p = fp_planning_entries.load(std::memory_order_acquire); p; p = p->next)
+    result.planning_bytes += sizeof(FpPlanningEntry);
+  return result;
+}
+
+std::tuple<bool, GuestAddr> TryUnifiedNative(GuestAddr start,
+                                             MachineCode* code,
+                                             const LiteTranslateParams& p) {
+  if (!p.enable_unified_native || !p.enable_reg_mapping || !p.enable_integer_ir ||
+      p.enable_self_profiling || !p.enable_guest_memory || !p.enable_recovery_snapshots ||
+      start % 4 || p.end_pc <= start)
+    return {false, start};
+  TranslationStageTimer decode(p.metrics ? &p.metrics->decode_ns : nullptr);
+  std::vector<uint32_t> words;
+  // Merge adjacent supported code into one allocation/recovery region. If a
+  // larger candidate is unsuitable, preserve the established 64-word path.
+  constexpr unsigned kNativeRegionBudget = 128;
+  const auto end = std::min<uint64_t>(p.end_pc, start + kNativeRegionBudget * 4);
+  auto smaller = [&]() {
+    decode.End();
+    auto limited = p;
+    limited.end_pc = std::min<uint64_t>(p.end_pc, start + 64 * 4);
+    return TryUnifiedNative(start, code, limited);
+  };
+  for (auto pc = start; pc + 4 <= end; pc += 4) {
+    uint32_t word;
+    if (p.source) {
+      auto read = p.source->ReadInstruction(pc);
+      if (!read) {
+        if (words.size() >= 64) return smaller();
+        return {false, start};
+      }
+      word = *read;
+    } else
+      word = *ToHostAddr<const uint32_t>(pc);
+    // A supported prefix must not split an otherwise intact Lite region at an
+    // unsupported operation. This is a coverage gate, not legacy execution
+    // counted as native coverage. Reconsider partial regions only with a cost
+    // model that accounts for the added dispatch/state boundaries.
+    if (!opt::SupportsArm64(word, pc)) {
+      if (words.size() >= 64) return smaller();
+      return {false, start};
+    }
+    words.push_back(word);
+    if (opt::IsArm64RuntimeBoundary(word)) break;
+    const uint32_t register_branch = word & 0xfffffc1fu;
+    if (register_branch == 0xd61f0000u || register_branch == 0xd63f0000u ||
+        register_branch == 0xd65f0000u)
+      break;
+    if ((word & 0x7c000000u) == 0x14000000u) {
+      const uint64_t imm = word & 0x3ffffffu;
+      const uint64_t target = pc + ((imm ^ 0x2000000u) - 0x2000000u) * 4;
+      if (target <= pc || target >= end) break;
+    }
+  }
+  if (words.empty()) return {false, start};
+  auto built = opt::BuildArm64Region(words, start, kNativeRegionBudget);
+  if (!built.region) {
+    if (words.size() > 64) return smaller();
+    return {false, start};
+  }
+  decode.End();
+  TranslationStageTimer allocate(p.metrics ? &p.metrics->optimize_ns : nullptr);
+  // The optimizer is transactional. A rejected/budget-limited attempt leaves
+  // the verified baseline region available for ordinary native generation.
+  if (p.enable_region_optimization) opt::OptimizeRegion(*built.region);
+  if (p.enable_machine_ir && p.enable_machine_scheduling)
+    opt::ScheduleLoongArchIntegers(*built.region);
+  auto machine =
+      p.enable_machine_ir ? opt::LowerLoongArch(*built.region) : std::optional<opt::MachineIR>{};
+  if (machine && opt::VerifyMachineIR(*built.region, *machine)) return {false, start};
+  std::array<unsigned, kRegisters.size()> registers;
+  for (unsigned i = 0; i < registers.size(); ++i) registers[i] = kRegisters[i].GetPhysicalIndex();
+  if (machine)
+    for (const auto& block : machine->blocks)
+      for (const auto& instruction : block)
+        for (auto reg : registers)
+          if (instruction.scratch_gpr & (uint32_t{1} << reg)) return {false, start};
+  std::array<unsigned, kVectorRegisters.size()> vector_registers;
+  for (unsigned i = 0; i < vector_registers.size(); ++i)
+    vector_registers[i] = kVectorRegisters[i].GetPhysicalIndex();
+  const bool has_vector_nodes =
+      std::any_of(built.region->values.begin(), built.region->values.end(), [](const auto& v) {
+        return v.type == Type::kV128 && v.definition >= 0;
+      });
+  const unsigned long hwcap = p.target_hwcap ? *p.target_hwcap : getauxval(AT_HWCAP);
+  // Vector stores may read only parameters, without defining a V128 SSA result.
+  bool needs_lsx = has_vector_nodes;
+  for (const auto& b : built.region->blocks)
+    for (const auto& n : b.nodes)
+      needs_lsx |= n.op == Op::kVectorStore || n.op == Op::kVectorExtract || n.op == Op::kFloat;
+  if (needs_lsx && !(hwcap & HWCAP_LOONGARCH_LSX)) return {false, start};
+  for (const auto& b : built.region->blocks)
+    for (const auto& n : b.nodes) {
+      if (n.op == Op::kCrc32 && !(hwcap & HWCAP_LOONGARCH_CRC32)) return {false, start};
+      if (n.op == Op::kAtomic && n.immediate != 0 && n.access_bytes >= 4 &&
+          !(hwcap & HWCAP_LOONGARCH_LAM))
+        return {false, start};
+    }
+
+  for (const auto& b : built.region->blocks)
+    for (const auto& n : b.nodes)
+      if (n.op == Op::kStoreExclusive && n.access_bytes == 16 && !(hwcap & (1UL << 15)))
+        return {false, start};
+
+  auto allocation = opt::AllocateNative(*built.region, registers, vector_registers);
+  if (allocation && p.enable_live_range_splitting) {
+    auto split_region = *built.region;
+    auto splits = opt::SplitNativeLiveRanges(split_region, *allocation);
+    if (splits && *splits) {
+      auto split_allocation = opt::AllocateNative(split_region, registers, vector_registers);
+      if (split_allocation && FrameBytes(split_region, *split_allocation) <= 2032) {
+        *built.region = std::move(split_region);
+        allocation = std::move(split_allocation);
+        if (p.enable_machine_ir) machine = opt::LowerLoongArch(*built.region);
+      }
+    }
+  }
+  if (!allocation || FrameBytes(*built.region, *allocation) > 2032) {
+    allocate.End();
+    if (words.size() > 64) return smaller();
+    return {false, start};
+  }
+  allocate.End();
+  TranslationStageTimer emit(p.metrics ? &p.metrics->emit_ns : nullptr);
+  Emitter(*built.region, *allocation, code, p, machine ? &*machine : nullptr).Run();
+  if (p.metrics) {
+    ++p.metrics->unified_native_regions;
+    p.metrics->unified_native_instructions += words.size();
+    p.metrics->unified_native_spills += allocation->spilled_values;
+  }
+  return {true, start + words.size() * 4};
+}
+}  // namespace berberis

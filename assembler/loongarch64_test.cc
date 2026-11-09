@@ -18,6 +18,7 @@
 
 #include <array>
 #include <cstdint>
+#include <vector>
 
 #include "gtest/gtest.h"
 
@@ -25,6 +26,373 @@
 
 namespace berberis::loongarch64 {
 namespace {
+
+TEST(LoongArch64AssemblerTest, EncodesGeekbenchVectorPrimitives) {
+  MachineCode code;
+  Assembler as(&code);
+  as.VhaddwHB(Assembler::vr0, Assembler::vr1, Assembler::vr2);
+  as.VhaddwWH(Assembler::vr0, Assembler::vr1, Assembler::vr2);
+  as.VhaddwDW(Assembler::vr0, Assembler::vr1, Assembler::vr2);
+  as.VabsdB(Assembler::vr0, Assembler::vr1, Assembler::vr2);
+  as.VabsdH(Assembler::vr0, Assembler::vr1, Assembler::vr2);
+  as.VabsdW(Assembler::vr0, Assembler::vr1, Assembler::vr2);
+  as.VsllB(Assembler::vr0, Assembler::vr1, Assembler::vr2);
+  as.VsllH(Assembler::vr0, Assembler::vr1, Assembler::vr2);
+  as.VsllW(Assembler::vr0, Assembler::vr1, Assembler::vr2);
+  as.VsllD(Assembler::vr0, Assembler::vr1, Assembler::vr2);
+  as.VsrarB(Assembler::vr0, Assembler::vr1, Assembler::vr2);
+  as.VsrarH(Assembler::vr0, Assembler::vr1, Assembler::vr2);
+  as.VsrarW(Assembler::vr0, Assembler::vr1, Assembler::vr2);
+  as.VsrarD(Assembler::vr0, Assembler::vr1, Assembler::vr2);
+  constexpr uint32_t expected[] = {0x70540820,
+                                   0x70548820,
+                                   0x70550820,
+                                   0x70600820,
+                                   0x70608820,
+                                   0x70610820,
+                                   0x70e80820,
+                                   0x70e88820,
+                                   0x70e90820,
+                                   0x70e98820,
+                                   0x70f20820,
+                                   0x70f28820,
+                                   0x70f30820,
+                                   0x70f38820};
+  ASSERT_EQ(code.install_size(), sizeof(expected));
+  for (unsigned i = 0; i < std::size(expected); ++i)
+    EXPECT_EQ(*code.AddrAs<const uint32_t>(i * 4), expected[i]);
+}
+
+TEST(LoongArch64AssemblerTest, EncodesSaturatingNarrow) {
+  MachineCode code;
+  Assembler as(&code);
+  as.VssraniBuH(Assembler::vr0, Assembler::vr1, 0);
+  as.VssraniHuW(Assembler::vr0, Assembler::vr1, 0);
+  as.VssraniWuD(Assembler::vr0, Assembler::vr1, 0);
+  as.VssrarniBuH(Assembler::vr0, Assembler::vr1, 3);
+  as.VssrarniHuW(Assembler::vr0, Assembler::vr1, 3);
+  as.VssrarniWuD(Assembler::vr0, Assembler::vr1, 3);
+  as.VssrarniWD(Assembler::vr0, Assembler::vr1, 31);
+  constexpr uint32_t expected[] = {
+      0x73644020, 0x73648020, 0x73650020, 0x736c4c20, 0x736c8c20, 0x736d0c20, 0x73697c20};
+  ASSERT_EQ(code.install_size(), sizeof(expected));
+  for (unsigned i = 0; i < std::size(expected); ++i)
+    EXPECT_EQ(*code.AddrAs<const uint32_t>(i * 4), expected[i]);
+}
+
+TEST(LoongArch64AssemblerTest, EncodesVp9VectorPrimitives) {
+  MachineCode code;
+  Assembler as(&code);
+  as.VsrlrniBH(Assembler::vr0, Assembler::vr1, 3);
+  as.VsrlrniHW(Assembler::vr0, Assembler::vr1, 3);
+  as.VsrlrniWD(Assembler::vr0, Assembler::vr1, 3);
+  as.VsrlniBH(Assembler::vr0, Assembler::vr1, 3);
+  as.VsrlniHW(Assembler::vr0, Assembler::vr1, 3);
+  as.VsrlniWD(Assembler::vr0, Assembler::vr1, 3);
+  as.VsaddB(Assembler::vr0, Assembler::vr1, Assembler::vr2);
+  as.VsaddH(Assembler::vr0, Assembler::vr1, Assembler::vr2);
+  as.VsaddW(Assembler::vr0, Assembler::vr1, Assembler::vr2);
+  as.VsaddD(Assembler::vr0, Assembler::vr1, Assembler::vr2);
+  as.VsaddBu(Assembler::vr0, Assembler::vr1, Assembler::vr2);
+  as.VsaddHu(Assembler::vr0, Assembler::vr1, Assembler::vr2);
+  as.VsaddWu(Assembler::vr0, Assembler::vr1, Assembler::vr2);
+  as.VsaddDu(Assembler::vr0, Assembler::vr1, Assembler::vr2);
+  as.VssubB(Assembler::vr0, Assembler::vr1, Assembler::vr2);
+  as.VssubH(Assembler::vr0, Assembler::vr1, Assembler::vr2);
+  as.VssubW(Assembler::vr0, Assembler::vr1, Assembler::vr2);
+  as.VssubD(Assembler::vr0, Assembler::vr1, Assembler::vr2);
+  as.VssubBu(Assembler::vr0, Assembler::vr1, Assembler::vr2);
+  as.VssubHu(Assembler::vr0, Assembler::vr1, Assembler::vr2);
+  as.VssubWu(Assembler::vr0, Assembler::vr1, Assembler::vr2);
+  as.VssubDu(Assembler::vr0, Assembler::vr1, Assembler::vr2);
+  as.VabsdBu(Assembler::vr0, Assembler::vr1, Assembler::vr2);
+  as.VabsdHu(Assembler::vr0, Assembler::vr1, Assembler::vr2);
+  as.VabsdWu(Assembler::vr0, Assembler::vr1, Assembler::vr2);
+  as.VavgrBu(Assembler::vr0, Assembler::vr1, Assembler::vr2);
+  as.VavgrHu(Assembler::vr0, Assembler::vr1, Assembler::vr2);
+  as.VavgrWu(Assembler::vr0, Assembler::vr1, Assembler::vr2);
+  as.VavgBu(Assembler::vr0, Assembler::vr1, Assembler::vr2);
+  as.VavgHu(Assembler::vr0, Assembler::vr1, Assembler::vr2);
+  as.VavgWu(Assembler::vr0, Assembler::vr1, Assembler::vr2);
+  as.VsltBu(Assembler::vr0, Assembler::vr1, Assembler::vr2);
+  as.VsltHu(Assembler::vr0, Assembler::vr1, Assembler::vr2);
+  as.VsltWu(Assembler::vr0, Assembler::vr1, Assembler::vr2);
+  as.VsltDu(Assembler::vr0, Assembler::vr1, Assembler::vr2);
+  as.VsllwilDW(Assembler::vr0, Assembler::vr1, 0);
+  as.VmulD(Assembler::vr0, Assembler::vr1, Assembler::vr2);
+  as.VsrariB(Assembler::vr0, Assembler::vr1, 3);
+  as.VsrariH(Assembler::vr0, Assembler::vr1, 3);
+  as.VsrariW(Assembler::vr0, Assembler::vr1, 3);
+  as.VsrariD(Assembler::vr0, Assembler::vr1, 3);
+  as.VsrlriB(Assembler::vr0, Assembler::vr1, 3);
+  as.VsrlriH(Assembler::vr0, Assembler::vr1, 3);
+  as.VsrlriW(Assembler::vr0, Assembler::vr1, 3);
+  as.VsrlriD(Assembler::vr0, Assembler::vr1, 3);
+  // Independent LLVM 20 LoongArch assembler encodings.
+  constexpr uint32_t expected[] = {
+      0x73444c20, 0x73448c20, 0x73450c20, 0x73404c20, 0x73408c20, 0x73410c20, 0x70460820,
+      0x70468820, 0x70470820, 0x70478820, 0x704a0820, 0x704a8820, 0x704b0820, 0x704b8820,
+      0x70480820, 0x70488820, 0x70490820, 0x70498820, 0x704c0820, 0x704c8820, 0x704d0820,
+      0x704d8820, 0x70620820, 0x70628820, 0x70630820, 0x706a0820, 0x706a8820, 0x706b0820,
+      0x70660820, 0x70668820, 0x70670820, 0x70080820, 0x70088820, 0x70090820, 0x70098820,
+      0x73088020, 0x70858820, 0x72a82c20, 0x72a84c20, 0x72a88c20, 0x72a90c20, 0x72a42c20,
+      0x72a44c20, 0x72a48c20, 0x72a50c20};
+  ASSERT_EQ(code.install_size(), sizeof(expected));
+  for (unsigned i = 0; i < std::size(expected); ++i)
+    EXPECT_EQ(*code.AddrAs<const uint32_t>(i * 4), expected[i]);
+}
+
+TEST(LoongArch64AssemblerTest, EncodesCoverage3Primitives) {
+  MachineCode code;
+  Assembler as(&code);
+  as.VilvlB(Assembler::vr0, Assembler::vr1, Assembler::vr2);
+  as.VilvlH(Assembler::vr0, Assembler::vr1, Assembler::vr2);
+  as.VilvhB(Assembler::vr0, Assembler::vr1, Assembler::vr2);
+  as.VilvhH(Assembler::vr0, Assembler::vr1, Assembler::vr2);
+  as.VsllwilHuBu(Assembler::vr0, Assembler::vr1, 0);
+  as.VsllwilDuWu(Assembler::vr0, Assembler::vr1, 0);
+  as.AmorDbW(Assembler::t0, Assembler::t1, Assembler::t2);
+  as.AmorDbD(Assembler::t0, Assembler::t1, Assembler::t2);
+  as.AmandDbW(Assembler::t0, Assembler::t1, Assembler::t2);
+  as.AmandDbD(Assembler::t0, Assembler::t1, Assembler::t2);
+  as.AmxorDbW(Assembler::t0, Assembler::t1, Assembler::t2);
+  as.AmxorDbD(Assembler::t0, Assembler::t1, Assembler::t2);
+  as.FcvtSD(Assembler::vr0, Assembler::vr1);
+  as.FsqrtS(Assembler::vr0, Assembler::vr1);
+  as.FsqrtD(Assembler::vr0, Assembler::vr1);
+  as.Movfcsr2gr(Assembler::t0);
+  as.Movgr2fcsr(Assembler::t0);
+  // Independently assembled by LLVM 20's LoongArch backend.
+  constexpr uint32_t expected[] = {0x711a0820,
+                                   0x711a8820,
+                                   0x711c0820,
+                                   0x711c8820,
+                                   0x730c2020,
+                                   0x730c8020,
+                                   0x386c35cc,
+                                   0x386cb5cc,
+                                   0x386b35cc,
+                                   0x386bb5cc,
+                                   0x386d35cc,
+                                   0x386db5cc,
+                                   0x01191820,
+                                   0x01144420,
+                                   0x01144820,
+                                   0x0114c80c,
+                                   0x0114c180};
+  ASSERT_EQ(code.install_size(), sizeof(expected));
+  for (unsigned i = 0; i < std::size(expected); ++i)
+    EXPECT_EQ(*code.AddrAs<const uint32_t>(i * 4), expected[i]);
+}
+
+TEST(LoongArch64AssemblerTest, EncodesFallbackCoverageVectorOperations) {
+  MachineCode code;
+  Assembler as(&code);
+  as.VseqH(Assembler::vr0, Assembler::vr1, Assembler::vr2);
+  as.VseqD(Assembler::vr0, Assembler::vr1, Assembler::vr2);
+  as.VmaxBu(Assembler::vr0, Assembler::vr1, Assembler::vr2);
+  as.VmaxHu(Assembler::vr0, Assembler::vr1, Assembler::vr2);
+  as.VmaxWu(Assembler::vr0, Assembler::vr1, Assembler::vr2);
+  as.Vreplgr2vrH(Assembler::vr0, Assembler::t0);
+  // Independently assembled using LLVM 20, --triple=loongarch64 --mattr=+lsx.
+  constexpr uint32_t expected[] = {
+      0x70008820, 0x70018820, 0x70740820, 0x70748820, 0x70750820, 0x729f0580};
+  ASSERT_EQ(code.install_size(), sizeof(expected));
+  for (unsigned i = 0; i < std::size(expected); ++i)
+    EXPECT_EQ(*code.AddrAs<const uint32_t>(i * 4), expected[i]);
+}
+
+TEST(LoongArch64AssemblerTest, EncodesDoublePrecisionComparisons) {
+  MachineCode code;
+  Assembler as(&code);
+  as.FcmpCunD(Assembler::vr1, Assembler::vr2);
+  as.FcmpCeqD(Assembler::vr1, Assembler::vr2);
+  as.FcmpCltD(Assembler::vr1, Assembler::vr2);
+  constexpr uint32_t expected[] = {0x0c240820, 0x0c220820, 0x0c210820};
+  for (unsigned i = 0; i < std::size(expected); ++i)
+    EXPECT_EQ(*code.AddrAs<const uint32_t>(i * 4), expected[i]);
+}
+
+TEST(LoongArch64AssemblerTest, EncodesUnsignedGreaterEqualBranchAndFixup) {
+  MachineCode code;
+  Assembler as(&code);
+  auto* end = as.MakeLabel();
+  as.Bgeu(Assembler::t0, Assembler::t1, *end);
+  as.Bgeu(Assembler::t0, Assembler::t1, 8);
+  as.Bind(end);
+  as.Finalize();
+  EXPECT_EQ(*code.AddrAs<const uint32_t>(0), 0x6c000d8du);
+  EXPECT_EQ(*code.AddrAs<const uint32_t>(4), 0x03800000u);
+  EXPECT_EQ(*code.AddrAs<const uint32_t>(8), 0x6c00098du);
+}
+
+TEST(LoongArch64AssemblerTest, EncodesUnsignedVectorComparisons) {
+  MachineCode code;
+  Assembler as(&code);
+  as.VsleHu(Assembler::vr0, Assembler::vr1, Assembler::vr2);
+  as.VsleWu(Assembler::vr0, Assembler::vr1, Assembler::vr2);
+  as.VsleDu(Assembler::vr0, Assembler::vr1, Assembler::vr2);
+  // Independently assembled with LLVM's LoongArch backend.
+  constexpr uint32_t expected[] = {0x70048820, 0x70050820, 0x70058820};
+  ASSERT_EQ(code.install_size(), sizeof(expected));
+  for (unsigned i = 0; i < std::size(expected); ++i)
+    EXPECT_EQ(*code.AddrAs<const uint32_t>(i * 4), expected[i]);
+}
+
+TEST(LoongArch64AssemblerTest, EncodesInterleavedLanePicks) {
+  MachineCode code;
+  Assembler as(&code);
+  as.VpickevB(Assembler::vr0, Assembler::vr1, Assembler::vr2);
+  as.VpickevH(Assembler::vr0, Assembler::vr1, Assembler::vr2);
+  as.VpickodB(Assembler::vr0, Assembler::vr1, Assembler::vr2);
+  as.VpickodH(Assembler::vr0, Assembler::vr1, Assembler::vr2);
+  as.VpickodD(Assembler::vr0, Assembler::vr1, Assembler::vr2);
+  // Independently assembled by LLVM 20's LoongArch backend.
+  constexpr uint32_t expected[] = {0x711e0820, 0x711e8820, 0x71200820, 0x71208820, 0x71218820};
+  ASSERT_EQ(code.install_size(), sizeof(expected));
+  for (unsigned i = 0; i < std::size(expected); ++i)
+    EXPECT_EQ(*code.AddrAs<const uint32_t>(i * 4), expected[i]);
+}
+
+TEST(LoongArch64AssemblerTest, EncodesCryptoAndIntegerSimdPrimitives) {
+  MachineCode code;
+  Assembler as(&code);
+  as.BitrevW(Assembler::t0, Assembler::t1);
+  as.BitrevD(Assembler::t0, Assembler::t1);
+  as.Bitrev8B(Assembler::t0, Assembler::t1);
+  as.Revb2H(Assembler::t0, Assembler::t1);
+  as.RotriW(Assembler::t0, Assembler::t1, 7);
+  as.VshufB(Assembler::vr0, Assembler::vr1, Assembler::vr2, Assembler::vr3);
+  as.VandiB(Assembler::vr0, Assembler::vr1, 15);
+  as.VseqiB(Assembler::vr0, Assembler::vr1, 15);
+  as.VclzB(Assembler::vr0, Assembler::vr1);
+  as.VclzH(Assembler::vr0, Assembler::vr1);
+  as.VclzW(Assembler::vr0, Assembler::vr1);
+  as.VsraiB(Assembler::vr0, Assembler::vr1, 7);
+  as.VsraiH(Assembler::vr0, Assembler::vr1, 15);
+  as.VsraiW(Assembler::vr0, Assembler::vr1, 31);
+  as.Vpickve2grW(Assembler::t0, Assembler::vr1, 3);
+  as.Vinsgr2vrW(Assembler::vr0, Assembler::t1, 3);
+  as.VsubB(Assembler::vr0, Assembler::vr1, Assembler::vr2);
+  as.VsubH(Assembler::vr0, Assembler::vr1, Assembler::vr2);
+  as.VsubD(Assembler::vr0, Assembler::vr1, Assembler::vr2);
+  as.VmulB(Assembler::vr0, Assembler::vr1, Assembler::vr2);
+  as.VmulH(Assembler::vr0, Assembler::vr1, Assembler::vr2);
+  as.VslliB(Assembler::vr0, Assembler::vr1, 7);
+  as.VslliH(Assembler::vr0, Assembler::vr1, 15);
+  as.VslliD(Assembler::vr0, Assembler::vr1, 63);
+  as.VsraiD(Assembler::vr0, Assembler::vr1, 63);
+  as.Revb4H(Assembler::t0, Assembler::t1);
+  // Independently emitted by LLVM 20, including lane and immediate boundaries.
+  constexpr std::array<uint32_t, 26> kExpected = {
+      0x51ac,     0x55ac,     0x4dac,     0x31ac,     0x4c9dac,   0xd518820,  0x73d03c20,
+      0x72803c20, 0x729c1020, 0x729c1420, 0x729c1820, 0x73343c20, 0x73347c20, 0x7334fc20,
+      0x72efec2c, 0x72ebeda0, 0x700c0820, 0x700c8820, 0x700d8820, 0x70840820, 0x70848820,
+      0x732c3c20, 0x732c7c20, 0x732dfc20, 0x7335fc20, 0x35ac};
+  ASSERT_EQ(code.install_size(), sizeof(kExpected));
+  for (size_t i = 0; i < kExpected.size(); ++i)
+    EXPECT_EQ(*code.AddrAs<const uint32_t>(i * 4), kExpected[i]) << i;
+}
+
+TEST(LoongArch64AssemblerTest, EncodesConditionalMasks) {
+  MachineCode code;
+  Assembler as(&code);
+  as.Maskeqz(Assembler::t0, Assembler::a0, Assembler::t2);
+  as.Masknez(Assembler::t1, Assembler::a1, Assembler::t2);
+  // Independently assembled with LLVM, not derived from the emitter's constants.
+  ASSERT_EQ(code.install_size(), 8u);
+  EXPECT_EQ(*code.AddrAs<const uint32_t>(0), 0x0013'388cu);
+  EXPECT_EQ(*code.AddrAs<const uint32_t>(4), 0x0013'b8adu);
+}
+
+TEST(LoongArch64AssemblerTest, EncodesUnsignedVectorAccumulationAndReduction) {
+  MachineCode code;
+  Assembler as(&code);
+  as.VsrliB(Assembler::vr0, Assembler::vr1, 7);
+  as.VsrliH(Assembler::vr2, Assembler::vr3, 15);
+  as.VsrliD(Assembler::vr3, Assembler::vr0, 63);
+  as.VaddB(Assembler::vr0, Assembler::vr1, Assembler::vr2);
+  as.VaddH(Assembler::vr3, Assembler::vr2, Assembler::vr1);
+  as.VhaddwHuBu(Assembler::vr0, Assembler::vr1, Assembler::vr2);
+  as.VhaddwWuHu(Assembler::vr3, Assembler::vr2, Assembler::vr1);
+  as.VhaddwDuWu(Assembler::vr0, Assembler::vr0, Assembler::vr0);
+  // Independently assembled with LLVM's LSX backend.
+  constexpr std::array<uint32_t, 8> kExpected = {0x7330'3c20,
+                                                 0x7330'7c62,
+                                                 0x7331'fc03,
+                                                 0x700a'0820,
+                                                 0x700a'8443,
+                                                 0x7058'0820,
+                                                 0x7058'8443,
+                                                 0x7059'0000};
+  ASSERT_EQ(code.install_size(), sizeof(kExpected));
+  for (size_t i = 0; i < kExpected.size(); ++i)
+    EXPECT_EQ(*code.AddrAs<const uint32_t>(i * 4), kExpected[i]) << i;
+}
+
+TEST(LoongArch64AssemblerTest, EncodesLbtConditionResult) {
+  MachineCode code;
+  Assembler as(&code);
+  as.SetArmJ(Assembler::t2, 0);
+  as.SetArmJ(Assembler::a0, 15);
+  ASSERT_EQ(code.install_size(), 8u);
+  // Independently assembled using LLVM's LoongArch LBT backend.
+  EXPECT_EQ(*code.AddrAs<const uint32_t>(0), 0x0036'c00eu);
+  EXPECT_EQ(*code.AddrAs<const uint32_t>(4), 0x0036'fc04u);
+}
+
+TEST(LoongArch64AssemblerTest, EncodesLbtArithmeticAndFlagExport) {
+  MachineCode code;
+  Assembler as(&code);
+  as.ArmAddW(Assembler::t4, Assembler::t1, 14);
+  as.ArmSubW(Assembler::t4, Assembler::t1, 14);
+  as.X86AddD(Assembler::t4, Assembler::t1);
+  as.X86SubD(Assembler::t4, Assembler::t1);
+  as.ArmMfFlag(Assembler::t3, 0x39);
+  as.ArmAddW(Assembler::a0, Assembler::a1, 0);
+  as.ArmSubW(Assembler::a1, Assembler::a0, 15);
+  as.ArmMfFlag(Assembler::a0, 0);
+  as.ArmMfFlag(Assembler::a1, 255);
+  // Independently assembled using LLVM's LoongArch backend.
+  constexpr std::array<uint32_t, 9> kExpected = {0x0037'361e,
+                                                 0x0037'b61e,
+                                                 0x003f'3607,
+                                                 0x003f'360b,
+                                                 0x005c'e44f,
+                                                 0x0037'1490,
+                                                 0x0037'90bf,
+                                                 0x005c'0044,
+                                                 0x005f'fc45};
+  ASSERT_EQ(code.install_size(), sizeof(kExpected));
+  for (size_t i = 0; i < kExpected.size(); ++i) {
+    EXPECT_EQ(*code.AddrAs<const uint32_t>(i * 4), kExpected[i]) << i;
+  }
+}
+
+TEST(LoongArch64AssemblerTest, EncodesBranchlessFlagsAndScaledAddress) {
+  MachineCode code;
+  Assembler as(&code);
+  as.Sltu(Assembler::t3, Assembler::t4, Assembler::t5);
+  as.Sltui(Assembler::t5, Assembler::t0, 1);
+  as.Andn(Assembler::t5, Assembler::t6, Assembler::t5);
+  as.BstrinsD(Assembler::t3, Assembler::t5, 2, 2);
+  for (uint32_t shift = 1; shift <= 4; ++shift) {
+    as.AlslD(Assembler::t0, Assembler::t1, Assembler::s0, shift);
+  }
+  // Independently assembled with LLVM's LoongArch backend.
+  constexpr std::array<uint32_t, 8> kExpected = {0x0012'c60f,
+                                                 0x0240'0591,
+                                                 0x0016'c651,
+                                                 0x0082'0a2f,
+                                                 0x002c'5dac,
+                                                 0x002c'ddac,
+                                                 0x002d'5dac,
+                                                 0x002d'ddac};
+  ASSERT_EQ(code.install_size(), sizeof(kExpected));
+  for (size_t i = 0; i < kExpected.size(); ++i) {
+    EXPECT_EQ(*code.AddrAs<const uint32_t>(i * 4), kExpected[i]) << i;
+  }
+}
 
 TEST(LoongArch64AssemblerTest, EncodesVectorShiftTestAndMax) {
   MachineCode code;
@@ -232,6 +600,80 @@ TEST(LoongArch64AssemblerTest, ResolvesForwardAndBackwardLabels) {
 
   EXPECT_EQ(*code.AddrAs<const uint32_t>(0), 0x50000800u);
   EXPECT_EQ(*code.AddrAs<const uint32_t>(8), 0x43fff89fu);
+}
+
+// Decode the generated displacements independently of the assembler helpers.
+static int32_t BranchDistance(uint32_t word, unsigned width) {
+  uint32_t immediate = (word >> 10) & 0xffff;
+  if (width != 16) immediate |= (word & ((1u << (width - 16)) - 1)) << 16;
+  return static_cast<int32_t>(immediate << (32 - width)) >> (30 - width);
+}
+
+TEST(LoongArch64AssemblerTest, RelaxesConditionalLabelsWithoutMovingCode) {
+  for (unsigned form = 0; form < 6; ++form) {
+    const unsigned width = form < 4 ? 16 : 21;
+    const int limit = 1 << (width + 1);
+    for (int distance : {limit - 4, limit, limit + 16, -limit, -limit - 4}) {
+      SCOPED_TRACE(testing::Message() << "form=" << form << " distance=" << distance);
+      MachineCode code;
+      Assembler as(&code);
+      auto* target = as.MakeLabel();
+      if (distance < 0) {
+        as.Bind(target);
+        while (as.pc() < static_cast<unsigned>(-distance))
+          as.Ori(Assembler::zero, Assembler::zero, 0);
+      }
+      const unsigned pc = as.pc();
+      const bool check_recovery = form == 0 && distance == 131088;
+      if (check_recovery) as.SetRecoveryPoint(target);
+      switch (form) {
+        case 0:
+          as.Beq(Assembler::t0, Assembler::t1, *target);
+          break;
+        case 1:
+          as.Bne(Assembler::t0, Assembler::t1, *target);
+          break;
+        case 2:
+          as.Bltu(Assembler::t0, Assembler::t1, *target);
+          break;
+        case 3:
+          as.Bgeu(Assembler::t0, Assembler::t1, *target);
+          break;
+        case 4:
+          as.Beqz(Assembler::t0, *target);
+          break;
+        case 5:
+          as.Bnez(Assembler::t0, *target);
+          break;
+      }
+      if (distance > 0) {
+        while (as.pc() < static_cast<unsigned>(distance))
+          as.Ori(Assembler::zero, Assembler::zero, 0);
+        as.Bind(target);
+      }
+      const auto size = code.install_size();
+      as.Finalize();
+      ASSERT_EQ(code.install_size(), size);
+      if (check_recovery) {
+        std::vector<uint8_t> installed(size);
+        RecoveryMap recovery_map;
+        code.InstallUnsafe(installed.data(), &recovery_map);
+        const auto base = reinterpret_cast<uintptr_t>(installed.data());
+        EXPECT_EQ(recovery_map[base + pc], base + target->position());
+      }
+      const uint32_t first = *code.AddrAs<const uint32_t>(pc);
+      constexpr uint32_t opcodes[] = {
+          0x58000000, 0x5c000000, 0x68000000, 0x6c000000, 0x40000000, 0x44000000};
+      const bool far = distance >= limit || distance < -limit;
+      EXPECT_EQ(first & 0xfc000000, opcodes[form] ^ (far ? 0x04000000 : 0));
+      EXPECT_EQ(BranchDistance(first, width), far ? 8 : distance);
+      if (far) {
+        const uint32_t second = *code.AddrAs<const uint32_t>(pc + 4);
+        EXPECT_EQ(second & 0xfc000000, 0x50000000u);
+        EXPECT_EQ(BranchDistance(second, 26), distance - 4);
+      }
+    }
+  }
 }
 
 TEST(LoongArch64AssemblerTest, EncodesVectorLogical) {
@@ -538,4 +980,90 @@ TEST(LoongArch64AssemblerTest, RecordsMemoryRecoveryPoint) {
 }
 
 }  // namespace
+TEST(LoongArch64AssemblerTest, EncodesMathCoveragePrimitives) {
+  MachineCode code;
+  Assembler assembler(&code);
+  assembler.VsltB(Assembler::vr0, Assembler::vr1, Assembler::vr2);
+  assembler.VsltH(Assembler::vr0, Assembler::vr1, Assembler::vr2);
+  assembler.VsltD(Assembler::vr0, Assembler::vr1, Assembler::vr2);
+  assembler.VsleB(Assembler::vr0, Assembler::vr1, Assembler::vr2);
+  assembler.VsleH(Assembler::vr0, Assembler::vr1, Assembler::vr2);
+  assembler.VsleW(Assembler::vr0, Assembler::vr1, Assembler::vr2);
+  assembler.VsleD(Assembler::vr0, Assembler::vr1, Assembler::vr2);
+  assembler.VminB(Assembler::vr0, Assembler::vr1, Assembler::vr2);
+  assembler.VminH(Assembler::vr0, Assembler::vr1, Assembler::vr2);
+  assembler.VminD(Assembler::vr0, Assembler::vr1, Assembler::vr2);
+  assembler.VminBu(Assembler::vr0, Assembler::vr1, Assembler::vr2);
+  assembler.VminHu(Assembler::vr0, Assembler::vr1, Assembler::vr2);
+  assembler.VminWu(Assembler::vr0, Assembler::vr1, Assembler::vr2);
+  assembler.VminDu(Assembler::vr0, Assembler::vr1, Assembler::vr2);
+  assembler.VmaxB(Assembler::vr0, Assembler::vr1, Assembler::vr2);
+  assembler.VmaxH(Assembler::vr0, Assembler::vr1, Assembler::vr2);
+  assembler.VmaxD(Assembler::vr0, Assembler::vr1, Assembler::vr2);
+  assembler.VmaxDu(Assembler::vr0, Assembler::vr1, Assembler::vr2);
+  assembler.VssraniBH(Assembler::vr0, Assembler::vr1, 0);
+  assembler.VssraniHW(Assembler::vr0, Assembler::vr1, 0);
+  assembler.VssraniWD(Assembler::vr0, Assembler::vr1, 0);
+  assembler.Vinsgr2vrB(Assembler::vr0, Assembler::a0, 0);
+  assembler.Vinsgr2vrH(Assembler::vr0, Assembler::a0, 0);
+  assembler.Vinsgr2vrD(Assembler::vr0, Assembler::a0, 0);
+  // Independently assembled with LLVM 20 LSX.
+  constexpr uint32_t expected[] = {0x70060820, 0x70068820, 0x70078820, 0x70020820, 0x70028820,
+                                   0x70030820, 0x70038820, 0x70720820, 0x70728820, 0x70738820,
+                                   0x70760820, 0x70768820, 0x70770820, 0x70778820, 0x70700820,
+                                   0x70708820, 0x70718820, 0x70758820, 0x73604020, 0x73608020,
+                                   0x73610020, 0x72eb8080, 0x72ebc080, 0x72ebf080};
+  ASSERT_EQ(code.install_size(), sizeof(expected));
+  for (size_t i = 0; i < std::size(expected); ++i)
+    EXPECT_EQ(*code.AddrAs<const uint32_t>(i * 4), expected[i]) << i;
+}
+
+TEST(LoongArch64Assembler, InstructionBarrierAndUnsignedRoundingShift) {
+  MachineCode code;
+  Assembler assembler(&code);
+  assembler.Ibar(0);
+  assembler.VsrlrB(Assembler::vr0, Assembler::vr1, Assembler::vr2);
+  assembler.VsrlrH(Assembler::vr0, Assembler::vr1, Assembler::vr2);
+  assembler.VsrlrW(Assembler::vr0, Assembler::vr1, Assembler::vr2);
+  assembler.VsrlrD(Assembler::vr0, Assembler::vr1, Assembler::vr2);
+  // Independently assembled using LLVM llvm-mc, --triple=loongarch64 +lsx.
+  constexpr uint32_t expected[] = {0x38728000, 0x70f00820, 0x70f08820, 0x70f10820, 0x70f18820};
+  ASSERT_EQ(code.install_size(), sizeof(expected));
+  EXPECT_EQ(memcmp(code.AddrAs<const uint8_t>(0), expected, sizeof(expected)), 0);
+}
+
+TEST(LoongArch64AssemblerTest, EncodesVectorCompletionPrimitives) {
+  MachineCode code;
+  Assembler assembler(&code);
+  assembler.VsrlB(Assembler::vr9, Assembler::vr10, Assembler::vr11);
+  assembler.VsrlH(Assembler::vr9, Assembler::vr10, Assembler::vr11);
+  assembler.VsrlW(Assembler::vr9, Assembler::vr10, Assembler::vr11);
+  assembler.VsrlD(Assembler::vr9, Assembler::vr10, Assembler::vr11);
+  assembler.VsraB(Assembler::vr9, Assembler::vr10, Assembler::vr11);
+  assembler.VsraH(Assembler::vr9, Assembler::vr10, Assembler::vr11);
+  assembler.VsraW(Assembler::vr9, Assembler::vr10, Assembler::vr11);
+  assembler.VsraD(Assembler::vr9, Assembler::vr10, Assembler::vr11);
+  assembler.VfsqrtS(Assembler::vr9, Assembler::vr10);
+  assembler.VfsqrtD(Assembler::vr9, Assembler::vr10);
+  assembler.VfrintS(Assembler::vr9, Assembler::vr10);
+  assembler.VfrintD(Assembler::vr9, Assembler::vr10);
+  assembler.VfrintrzS(Assembler::vr9, Assembler::vr10);
+  assembler.VfrintrzD(Assembler::vr9, Assembler::vr10);
+  assembler.VffintDL(Assembler::vr9, Assembler::vr10);
+  assembler.VffintDLu(Assembler::vr9, Assembler::vr10);
+  assembler.VftintWS(Assembler::vr9, Assembler::vr10);
+  assembler.VftintLD(Assembler::vr9, Assembler::vr10);
+  assembler.VftintWuS(Assembler::vr9, Assembler::vr10);
+  assembler.VftintLuD(Assembler::vr9, Assembler::vr10);
+  assembler.VfmaddD(Assembler::vr9, Assembler::vr10, Assembler::vr11, Assembler::vr12);
+  // Independently assembled by LLVM 20 with nonzero vector registers.
+  constexpr uint32_t expected[] = {
+      0x70ea2d49, 0x70eaad49, 0x70eb2d49, 0x70ebad49, 0x70ec2d49, 0x70ecad49, 0x70ed2d49,
+      0x70edad49, 0x729ce549, 0x729ce949, 0x729d3549, 0x729d3949, 0x729d6549, 0x729d6949,
+      0x729e0949, 0x729e0d49, 0x729e3149, 0x729e3549, 0x729e5949, 0x729e5d49, 0x9262d49};
+  ASSERT_EQ(code.install_size(), sizeof(expected));
+  for (size_t i = 0; i < std::size(expected); ++i)
+    EXPECT_EQ(*code.AddrAs<const uint32_t>(i * 4), expected[i]) << i;
+}
+
 }  // namespace berberis::loongarch64

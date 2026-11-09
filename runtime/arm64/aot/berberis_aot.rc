@@ -1,0 +1,16 @@
+# The broker owns the repository. Compiler children drop to nobody and enter a
+# separate SELinux domain; they receive only source/output descriptors.
+service berberis_aot /system/bin/berberis_aot serve-system /data/misc/berberis-aot /dev/socket/berberis_aot /system/bin/berberis_aot_worker
+    class main
+    user system
+    group system
+    capabilities SETUID SETGID
+    socket berberis_aot seqpacket 0666 system system
+    disabled
+    restart_period 5
+    task_profiles ServiceCapacityLow
+
+on post-fs-data
+    mkdir /data/misc/berberis-aot 0700 system system
+    restorecon_recursive /data/misc/berberis-aot
+    start berberis_aot

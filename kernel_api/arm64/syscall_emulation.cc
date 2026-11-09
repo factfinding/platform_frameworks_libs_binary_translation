@@ -44,6 +44,7 @@
 
 #include "epoll_emulation.h"
 #include "guest_types.h"
+#include "ptrace_emulation.h"
 
 namespace berberis {
 
@@ -180,6 +181,8 @@ long RunGuestSyscallImpl(long guest_nr,
   // wrappers that do more than renumbering; all other calls can be forwarded
   // directly because the syscall numbers and scalar argument ABI agree.
   switch (guest_nr) {
+    case __NR_ptrace:
+      return PtraceForGuestLoongArch64(arg_1, arg_2, arg_3, arg_4);
     case __NR_clone:
       // clone cannot be forwarded directly.  In particular, CLONE_VM children
       // need a native host stack while retaining their independent guest CPU

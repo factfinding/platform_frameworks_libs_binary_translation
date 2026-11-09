@@ -42,3 +42,15 @@ BUILD_BERBERIS := true
 BUILD_BERBERIS_ARM64_TO_LOONGARCH64 := true
 
 $(call soong_config_set,berberis,translation_arch,arm64_to_loongarch64)
+
+# File-backed native-code translation: optional verity, automatic package lifecycle.
+PRODUCT_PACKAGES += berberis_aot berberis_aot_worker BerberisAotManager \
+    privapp-permissions-berberis-aot.xml
+PRODUCT_SYSTEM_PROPERTIES += persist.berberis.aot_system=1 \
+    persist.berberis.aot_fs_verity=auto
+PRODUCT_ARTIFACT_PATH_REQUIREMENT_ALLOWED_LIST += \
+    system/bin/berberis_aot \
+    system/bin/berberis_aot_worker \
+    system/etc/init/berberis_aot.rc \
+    system/etc/permissions/privapp-permissions-berberis-aot.xml \
+    system/priv-app/BerberisAotManager/BerberisAotManager.apk

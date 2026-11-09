@@ -20,6 +20,7 @@
 #include <atomic>
 #include <cstdint>
 #include <mutex>
+#include <span>
 
 #include "berberis/base/forever_map.h"
 #include "berberis/base/forever_set.h"
@@ -54,6 +55,8 @@ struct GuestCodeEntry {
     kUnderProcessing,
     // E.g. non-executable, unpredictable.
     kSpecialHandler,
+    // Final LoongArch Lite tier: no self-profiling or further gear-up.
+    kLiteOptimized,
   };
 
   Kind kind;
@@ -109,6 +112,13 @@ class TranslationCache {
 
   [[nodiscard]] static TranslationCache* GetInstance();
 
+  // Disk-cache snapshots and file-map proofs must not span guest mapping or
+  // instruction-cache changes. This does not replace normal entry invalidation.
+  uint64_t invalidation_epoch() const {
+    return invalidation_epoch_.load(std::memory_order_acquire);
+  }
+  void NotifyGuestMappingChange();
+
   // Pair around a non-CLONE_VM clone, with signals blocked. The cloning thread
   // must not itself be translating or wrapping a function. Locking before clone
   // preserves the maps' invariants; resetting an inherited mutex alone cannot.
@@ -116,8 +126,11 @@ class TranslationCache {
   void FinishFork(bool is_child);
 
   bool SetStop(GuestAddr pc) {
-    auto expected = kEntryNotTranslated;  // expect default value.
     auto host_code_ptr = GetHostCodePtrWritable(pc);
+    // Guest call frames reuse their stop PC; keep that common path lock-free.
+    if (host_code_ptr->load() == kEntryStop) return true;
+    std::lock_guard lock(mutex_);
+    auto expected = kEntryNotTranslated;  // expect default value.
     if (host_code_ptr->compare_exchange_strong(expected, kEntryStop)) {
       return true;
     }
@@ -146,6 +159,29 @@ class TranslationCache {
                               uint32_t guest_size,
                               GuestCodeEntry::Kind kind,
                               HostCodePiece code);
+
+  struct AdditionalRegion {
+    GuestAddr pc;
+    uint32_t guest_size;
+    HostCodePiece code;
+  };
+  // Speculative cache loading has no foreground producer. Publication is
+  // conditional on the exact validation epoch and never replaces a producer,
+  // optimized code, wrapper or stop. Baseline coverage must remain valid for
+  // threads still running the old code.
+  bool NeedsCachedRegion(GuestAddr pc);
+  size_t PublishCachedRegions(uint64_t epoch, std::span<const AdditionalRegion> regions);
+  // Publish a bundle under the same invalidation lock as its root. Secondary
+  // entries are installed while untranslated, or upgraded from the baseline
+  // Lite tier when publishing kLiteOptimized. Never replace stops, wrappers,
+  // another producer, or an already optimized translation. Returns the
+  // number published, including the root (zero if invalidated in flight).
+  size_t SetTranslatedRegionsAndUnlock(GuestAddr pc,
+                                       GuestCodeEntry* entry,
+                                       uint32_t guest_size,
+                                       GuestCodeEntry::Kind kind,
+                                       HostCodePiece code,
+                                       std::span<const AdditionalRegion> additional);
 
   // ATTENTION: interpreter doesn't handle code that is being wrapped!
   [[nodiscard]] GuestCodeEntry* AddAndLockForWrapping(GuestAddr pc);
@@ -216,6 +252,7 @@ class TranslationCache {
   void InvalidateEntriesBeingTranslatedUnsafe();
 
   // ATTENTION: all GuestCodeEntry state transitions must be protected by mutex!
+  std::atomic<uint64_t> invalidation_epoch_{0};
   mutable std::mutex mutex_;
 
   // Stores guest entries that are in Translating state. These will also be in guest_entries_.

@@ -28,6 +28,10 @@
 #include "guest_thread_map.h"
 #include "scoped_signal_blocker.h"
 
+#if defined(__loongarch__) && defined(NATIVE_BRIDGE_GUEST_ARCH_ARM64)
+#include "berberis/runtime_primitives/persistent_code_cache.h"
+#endif
+
 namespace berberis {
 
 // Manages thread local storage (TLS) for the current thread's GuestThread instance.
@@ -105,7 +109,11 @@ void ExitCurrentThread(int status) {
   ScopedSignalBlocker signal_blocker;
 
   // Remove thread from global table.
-  GuestThread* thread = GuestThreadMap::GetInstance()->RemoveThread(tid);
+  bool last = false;
+  GuestThread* thread = GuestThreadMap::GetInstance()->RemoveThread(tid, &last);
+#if defined(__loongarch__) && defined(NATIVE_BRIDGE_GUEST_ARCH_ARM64)
+  if (last) StopPersistentCodeCacheForGuestExit();
+#endif
   if (kInstrumentGuestThread) {
     OnRemoveGuestThread(tid, thread);
   }

@@ -16,12 +16,17 @@
 
 #include "translator.h"
 
+#include <unistd.h>
 #include <array>
 #include <atomic>
 #include <cerrno>
+#include <chrono>
+#include <cinttypes>
 #include <cstdlib>
 #include <cstring>
+#include <string>
 #include <tuple>
+#include <vector>
 
 #include "berberis/base/checks.h"
 #include "berberis/base/config.h"
@@ -32,7 +37,12 @@
 #include "berberis/guest_os_primitives/guest_signal.h"
 #include "berberis/guest_state/guest_state.h"
 #include "berberis/interpreter/arm64/interpreter.h"
+#include "berberis/kernel_api/run_guest_syscall.h"
 #include "berberis/lite_translator/lite_translate_region.h"
+#include "berberis/runtime_primitives/fallback_monitor.h"
+#include "berberis/runtime_primitives/hot_profile.h"
+#include "berberis/runtime_primitives/mapped_aot.h"
+#include "berberis/runtime_primitives/persistent_code_cache.h"
 #include "berberis/runtime_primitives/runtime_library.h"
 #include "berberis/runtime_primitives/translation_cache.h"
 
@@ -55,12 +65,25 @@ TranslationMode g_translation_mode = TranslationMode::kInterpretOnly;
 // points.  A value of four means translation starts on the fifth dispatch.
 constexpr uint32_t kDefaultJitThreshold = 4;
 constexpr uint32_t kMaxJitThreshold = 64;
-constexpr uint32_t kDefaultMaxRegionInsns = 64;
+constexpr uint32_t kDefaultMaxRegionInsns = 128;
 constexpr uint32_t kMaxRegionInsns = 256;
 uint32_t g_jit_threshold = kDefaultJitThreshold;
 uint32_t g_gear_switch_threshold = config::kGearSwitchThreshold;
 uint32_t g_max_region_insns = kDefaultMaxRegionInsns;
 bool g_runtime_diagnostics_enabled;
+bool g_integer_ir_enabled;
+bool g_unified_native_enabled = false;
+bool g_memory_ir_enabled = true;
+bool g_address_folding_enabled = true;
+bool g_forward_links_enabled = true;
+bool g_region_bundles_enabled = true;
+std::atomic<uint64_t> g_jit_bundle_units;
+std::atomic<uint64_t> g_jit_bundle_regions;
+std::atomic<uint64_t> g_jit_bundle_published;
+bool g_lbt_enabled = true;
+bool g_lbt_flag_spans_enabled = true;
+bool g_branchless_select_enabled = true;
+bool g_return_cache_enabled = false;
 std::atomic<uint64_t> g_jit_successes;
 std::atomic<uint64_t> g_jit_gear_ups;
 std::atomic<uint64_t> g_jit_fallbacks;
@@ -74,7 +97,12 @@ std::array<std::atomic<uint64_t>, kJitRegionBucketCount> g_jit_region_buckets{};
 // next PC back to the translator immediately, while runs of unsupported code
 // need progressively more interpretation to amortize failed translation.
 thread_local uint32_t g_consecutive_jit_fallbacks;
-thread_local int g_next_interpreter_batch_size;
+struct InterpreterBatchState {
+  int next_size = 0;
+  uint32_t monitor_poll = 0;
+  bool monitor_enabled = false;
+};
+thread_local InterpreterBatchState g_interpreter_batch;
 
 constexpr int kDefaultJitInterpreterBatchSize = 16;
 constexpr uint32_t kMaxJitFallbackBackoffShift = 4;
@@ -190,8 +218,142 @@ void UpdateRuntimeDiagnostics() {
   const char* profiling = GetProfilingConfig();
   const char* package = GetAppPackageName();
   g_runtime_diagnostics_enabled =
-      profiling &&
-      (strcmp(profiling, "1") == 0 || (package && strcmp(profiling, package) == 0));
+      profiling && (strcmp(profiling, "1") == 0 || (package && strcmp(profiling, package) == 0));
+}
+
+// Metrics are disabled with the existing profiling switch. Counts and wall
+// times are per host thread and tier; no atomics or clocks on region execution.
+class RuntimeCompilationSample {
+ public:
+  explicit RuntimeCompilationSample(bool gear_up)
+      : enabled_(g_runtime_diagnostics_enabled),
+        gear_up_(gear_up),
+        start_(enabled_ ? TranslationClockNanos() : 0) {}
+  TranslationMetrics* get() { return enabled_ ? &metrics : nullptr; }
+  ~RuntimeCompilationSample() {
+    if (!enabled_) return;
+    const uint64_t end = TranslationClockNanos();
+    metrics.total_ns = start_ && end >= start_ ? end - start_ : 0;
+    struct Totals {
+      TranslationMetrics stages;
+      uint64_t attempts = 0;
+      uint64_t installs = 0;
+    };
+    static thread_local Totals totals[2];
+    static thread_local pid_t owner_pid = 0;
+    const pid_t pid = getpid();
+    if (owner_pid != pid) {
+      // A fork inherits TLS values, but its compile totals belong to a new
+      // process. Do not charge the parent's translation work to the child.
+      totals[0] = {};
+      totals[1] = {};
+      owner_pid = pid;
+    }
+    auto& sum = totals[gear_up_];
+    ++sum.attempts;
+    sum.installs += installed;
+#define ADD_STAGE(field) sum.stages.field += metrics.field
+    ADD_STAGE(decode_ns);
+    ADD_STAGE(optimize_ns);
+    ADD_STAGE(analysis_ns);
+    ADD_STAGE(emit_ns);
+    ADD_STAGE(install_ns);
+    ADD_STAGE(lookup_ns);
+    ADD_STAGE(total_ns);
+    ADD_STAGE(profile_ns);
+    ADD_STAGE(ir_regions);
+    ADD_STAGE(ir_instructions);
+    ADD_STAGE(ir_folds);
+    ADD_STAGE(ir_spans);
+    ADD_STAGE(direct_analysis_instructions);
+    ADD_STAGE(decoded_analysis_instructions);
+    ADD_STAGE(unified_native_regions);
+    ADD_STAGE(unified_native_instructions);
+    ADD_STAGE(unified_native_spills);
+#undef ADD_STAGE
+    const bool sample_attempts = (sum.attempts & (sum.attempts - 1)) == 0;
+    const bool sample_install = installed && (sum.installs & (sum.installs - 1)) == 0;
+    if (!sample_attempts && !sample_install) return;
+    const auto& m = sum.stages;
+    TRACE_AND_ALOGD(
+        "berberis-la64: compile-stats tier=%u attempts=%" PRIu64 " installs=%" PRIu64
+        " total_ns=%" PRIu64 " lookup_ns=%" PRIu64 " decode_ns=%" PRIu64 " optimize_ns=%" PRIu64
+        " analysis_ns=%" PRIu64 " emit_ns=%" PRIu64 " install_ns=%" PRIu64 " profile_ns=%" PRIu64
+        " ir_regions=%" PRIu64 " ir_insns=%" PRIu64 " ir_folds=%" PRIu64 " ir_spans=%" PRIu64
+        " direct_analysis_insns=%" PRIu64 " decoded_analysis_insns=%" PRIu64
+        " unified_regions=%" PRIu64 " unified_insns=%" PRIu64 " unified_spills=%" PRIu64,
+        gear_up_ ? 2u : 1u,
+        sum.attempts,
+        sum.installs,
+        m.total_ns,
+        m.lookup_ns,
+        m.decode_ns,
+        m.optimize_ns,
+        m.analysis_ns,
+        m.emit_ns,
+        m.install_ns,
+        m.profile_ns,
+        m.ir_regions,
+        m.ir_instructions,
+        m.ir_folds,
+        m.ir_spans,
+        m.direct_analysis_instructions,
+        m.decoded_analysis_instructions,
+        m.unified_native_regions,
+        m.unified_native_instructions,
+        m.unified_native_spills);
+  }
+  TranslationMetrics metrics;
+  bool installed = false;
+
+ private:
+  bool enabled_;
+  bool gear_up_;
+  uint64_t start_;
+};
+
+void UpdateIntegerIRMode() {
+  static ConfigStr unified_config("BERBERIS_UNIFIED_NATIVE", "berberis.unified_native");
+  const char* unified = unified_config.get();
+  // Keep the baseline default off. A package override permits isolated APK
+  // acceptance before the global switch, and an explicit environment value
+  // retains precedence for runners and tests through ConfigStr.
+  if (const char* package = GetAppPackageName()) {
+    const std::string key = std::string("berberis.unified_native.") + package;
+    ConfigStr app_config("BERBERIS_UNIFIED_NATIVE", key.c_str());
+    if (app_config.get() && *app_config.get()) unified = app_config.get();
+  }
+  g_unified_native_enabled = unified && strcmp(unified, "1") == 0;
+  static ConfigStr config("BERBERIS_INTEGER_IR", "berberis.integer_ir");
+  const char* value = config.get();
+  g_integer_ir_enabled = value && strcmp(value, "1") == 0;
+  static ConfigStr memory_config("BERBERIS_MEMORY_IR", "berberis.memory_ir");
+  static ConfigStr address_config("BERBERIS_ADDRESS_FOLDING", "berberis.address_folding");
+  static ConfigStr forward_config("BERBERIS_FORWARD_LINKS", "berberis.forward_links");
+  static ConfigStr bundle_config("BERBERIS_REGION_BUNDLES", "berberis.region_bundles");
+  const char* memory = memory_config.get();
+  const char* address = address_config.get();
+  const char* forward = forward_config.get();
+  const char* bundles = bundle_config.get();
+  g_memory_ir_enabled = !memory || strcmp(memory, "0") != 0;
+  g_address_folding_enabled = !address || strcmp(address, "0") != 0;
+  g_forward_links_enabled = !forward || strcmp(forward, "0") != 0;
+  g_region_bundles_enabled = !bundles || strcmp(bundles, "0") != 0;
+}
+
+void UpdateLbtMode() {
+  static ConfigStr lbt_config("BERBERIS_LBT", "berberis.lbt");
+  const char* lbt = lbt_config.get();
+  g_lbt_enabled = !lbt || strcmp(lbt, "0") != 0;
+  static ConfigStr spans_config("BERBERIS_LBT_FLAG_SPANS", "berberis.lbt_flag_spans");
+  const char* spans = spans_config.get();
+  g_lbt_flag_spans_enabled = !spans || strcmp(spans, "0") != 0;
+  static ConfigStr select_config("BERBERIS_BRANCHLESS_SELECT", "berberis.branchless_select");
+  const char* select = select_config.get();
+  g_branchless_select_enabled = !select || strcmp(select, "0") != 0;
+  static ConfigStr return_config("BERBERIS_RETURN_CACHE", "berberis.return_cache");
+  const char* returns = return_config.get();
+  g_return_cache_enabled = returns && !strcmp(returns, "1");
 }
 
 void UpdateTranslationMode() {
@@ -215,16 +377,14 @@ void UpdateJitThreshold() {
   char* end = nullptr;
   unsigned long threshold = std::strtoul(value, &end, 10);
   if (errno != 0 || end == value || *end != '\0' || threshold > kMaxJitThreshold) {
-    LOG_ALWAYS_FATAL("Invalid LoongArch64 JIT threshold '%s' (expected 0..%u)",
-                     value,
-                     kMaxJitThreshold);
+    LOG_ALWAYS_FATAL(
+        "Invalid LoongArch64 JIT threshold '%s' (expected 0..%u)", value, kMaxJitThreshold);
   }
   g_jit_threshold = static_cast<uint32_t>(threshold);
 }
 
 void UpdateGearSwitchThreshold() {
-  static ConfigStr config("BERBERIS_GEAR_SWITCH_THRESHOLD",
-                          "berberis.gear_switch_threshold");
+  static ConfigStr config("BERBERIS_GEAR_SWITCH_THRESHOLD", "berberis.gear_switch_threshold");
   const char* value = config.get();
   if (!value || *value == '\0') {
     return;
@@ -232,11 +392,9 @@ void UpdateGearSwitchThreshold() {
   errno = 0;
   char* end = nullptr;
   unsigned long threshold = std::strtoul(value, &end, 10);
-  if (errno != 0 || end == value || *end != '\0' || threshold == 0 ||
-      threshold > UINT32_MAX) {
-    LOG_ALWAYS_FATAL("Invalid LoongArch64 gear-switch threshold '%s' (expected 1..%u)",
-                     value,
-                     UINT32_MAX);
+  if (errno != 0 || end == value || *end != '\0' || threshold == 0 || threshold > UINT32_MAX) {
+    LOG_ALWAYS_FATAL(
+        "Invalid LoongArch64 gear-switch threshold '%s' (expected 1..%u)", value, UINT32_MAX);
   }
   g_gear_switch_threshold = static_cast<uint32_t>(threshold);
 }
@@ -250,8 +408,7 @@ void UpdateMaxRegionInsns() {
   errno = 0;
   char* end = nullptr;
   unsigned long insns = std::strtoul(value, &end, 10);
-  if (errno != 0 || end == value || *end != '\0' || insns == 0 ||
-      insns > kMaxRegionInsns) {
+  if (errno != 0 || end == value || *end != '\0' || insns == 0 || insns > kMaxRegionInsns) {
     LOG_ALWAYS_FATAL("Invalid LoongArch64 max region instruction count '%s' (expected 1..%u)",
                      value,
                      kMaxRegionInsns);
@@ -267,20 +424,94 @@ size_t GetExecutableRegionSize(GuestAddr pc) {
 }
 
 std::tuple<bool, HostCodePiece, size_t> TryLiteTranslateAndInstallRegion(
-    GuestAddr pc, LiteTranslateParams params = {}) {
+    GuestAddr pc,
+    LiteTranslateParams params,
+    std::vector<TranslationCache::AdditionalRegion>* additional,
+    bool* optimized) {
+  additional->clear();
+  *optimized = false;
   size_t executable_size = GetExecutableRegionSize(pc);
   size_t max_size = g_max_region_insns * sizeof(uint32_t);
   params.end_pc = pc + (executable_size < max_size ? executable_size : max_size);
   params.allow_dispatch = true;
   params.enable_guest_memory = true;
 
+  auto install_code = [&](MachineCode* code,
+                          size_t coverage,
+                          const char* name,
+                          bool cached = false,
+                          GuestAddr origin = 0) {
+    if (!origin) origin = pc;
+    *optimized = cached || !params.enable_self_profiling;
+    auto piece = InstallTranslated(code, origin, coverage, name);
+    if (piece.code == kNullHostCodeAddr) return std::tuple{false, piece, coverage};
+    if (!code->entry_points().empty()) {
+      HostCodePiece selected{};
+      for (const auto& e : code->entry_points()) {
+        HostCodePiece entry_piece{piece.code + e.host_offset, e.host_size};
+        if (origin + e.guest_offset == pc) {
+          selected = entry_piece;
+          coverage = e.guest_size;
+        } else {
+          additional->push_back({origin + e.guest_offset, e.guest_size, entry_piece});
+        }
+      }
+      CHECK_NE(selected.code, kNullHostCodeAddr);
+      piece = selected;
+    }
+    return std::tuple{true, piece, coverage};
+  };
+
+  auto* persistent = GetPersistentCodeCache();
+  auto cache_params = params;
+  // A previously hot region can skip both baseline emission and its next hot
+  // upgrade. Cold interpretation thresholds remain unchanged.
+  if (params.enable_self_profiling) {
+    cache_params.enable_self_profiling = false;
+    cache_params.counter_location = nullptr;
+    cache_params.enable_reg_mapping = true;
+    cache_params.enable_integer_ir = g_integer_ir_enabled;
+    cache_params.enable_unified_native = g_unified_native_enabled;
+    cache_params.enable_forward_links = g_forward_links_enabled;
+    cache_params.enable_region_bundles = g_region_bundles_enabled;
+  }
+  HostCodePiece aot_piece{};
+  size_t aot_coverage = 0;
+  if (TryMappedAot(pc, cache_params, &aot_piece, &aot_coverage)) {
+    *optimized = true;
+    return {true, aot_piece, aot_coverage};
+  }
+  PersistentCodeTicket cached_ticket;
+  MachineCode cached_code;
+  size_t cached_size = 0;
+  if (persistent &&
+      persistent->LoadForExecution(pc, cache_params, &cached_code, &cached_size, &cached_ticket) ==
+          PersistentCodeLoadResult::kHit) {
+    if (g_runtime_diagnostics_enabled) {
+      auto hits = persistent->stats().hits;
+      if (hits <= 20 || hits % 1000 == 0)
+        TRACE_AND_ALOGD("berberis-la64: persistent-hit #%lu pc=0x%lx insns=%lu",
+                        static_cast<unsigned long>(hits),
+                        static_cast<unsigned long>(pc),
+                        static_cast<unsigned long>(cached_size / 4));
+    }
+    return install_code(&cached_code, cached_size, "cached_la64", true, cached_ticket.pc);
+  }
+  // Reuse the already validated foreground ticket on ordinary misses. Only an
+  // alias miss needs a fresh ticket rooted at the entry we will compile.
+  auto ticket = cached_ticket.pc == pc
+                    ? std::move(cached_ticket)
+                    : (persistent ? persistent->Prepare(pc, cache_params) : PersistentCodeTicket{});
   MachineCode machine_code;
-  auto [success, stop_pc] = TryLiteTranslateRegion(pc, &machine_code, params);
+  machine_code.RecordCodeReferences(ticket && !params.enable_self_profiling);
+  auto [success, stop_pc] = TryLiteTranslateRegionBundle(pc, &machine_code, params);
   size_t size = stop_pc - pc;
   if (success) {
-    HostCodePiece piece = InstallTranslated(&machine_code, pc, size, "lite_la64");
-    return {piece.code != kNullHostCodeAddr, piece, size};
+    TranslationStageTimer install(params.metrics ? &params.metrics->install_ns : nullptr);
+    if (ticket && !params.enable_self_profiling) persistent->Store(ticket, machine_code, size);
+    return install_code(&machine_code, size, "lite_la64");
   }
+  RecordJitRejection(stop_pc);
   if (size == 0) {
     return {false, {}, 0};
   }
@@ -289,19 +520,25 @@ std::tuple<bool, HostCodePiece, size_t> TryLiteTranslateAndInstallRegion(
   // implemented.  Re-emitting with a clamped end adds a normal dispatcher
   // exit at the exact unsupported instruction.
   MachineCode prefix_code;
+  prefix_code.RecordCodeReferences(ticket && !params.enable_self_profiling);
   params.end_pc = stop_pc;
   std::tie(success, stop_pc) = TryLiteTranslateRegion(pc, &prefix_code, params);
   CHECK(success);
-  HostCodePiece piece = InstallTranslated(&prefix_code, pc, size, "lite_la64_prefix");
-  return {piece.code != kNullHostCodeAddr, piece, size};
+  TranslationStageTimer install(params.metrics ? &params.metrics->install_ns : nullptr);
+  if (ticket && !params.enable_self_profiling) persistent->Store(ticket, prefix_code, size);
+  return install_code(&prefix_code, size, "lite_la64_prefix");
 }
 
 bool TranslateRegion(GuestAddr pc, bool gear_up = false) {
+  RuntimeCompilationSample sample(gear_up);
+  auto* metrics = sample.get();
+  TranslationStageTimer lookup(metrics ? &metrics->lookup_ns : nullptr);
   TranslationCache* cache = TranslationCache::GetInstance();
   uint32_t threshold =
       g_translation_mode == TranslationMode::kLiteTranslateOrInterpret ? g_jit_threshold : 0;
   GuestCodeEntry* entry = gear_up ? cache->LockForGearUpTranslation(pc)
                                   : cache->AddAndLockForTranslation(pc, threshold);
+  lookup.End();
   if (!entry) {
     // AddAndLockForTranslation leaves the entry at NotTranslated only when its
     // cold counter has not reached the requested threshold.  A translating or
@@ -319,25 +556,39 @@ bool TranslateRegion(GuestAddr pc, bool gear_up = false) {
   if (g_translation_mode == TranslationMode::kLiteTranslateOrInterpret) {
     LiteTranslateParams params;
     params.enable_reg_mapping = gear_up;
+    params.enable_integer_ir = gear_up && g_integer_ir_enabled;
+    params.enable_unified_native = g_unified_native_enabled;
+    params.enable_memory_ir = g_memory_ir_enabled;
+    params.enable_address_folding = g_address_folding_enabled;
+    params.enable_forward_links = gear_up && g_forward_links_enabled;
+    params.enable_region_bundles = gear_up && g_region_bundles_enabled;
+    params.enable_lbt = g_lbt_enabled;
+    params.enable_lbt_flag_spans = g_lbt_flag_spans_enabled;
+    params.enable_branchless_select = g_branchless_select_enabled;
+    params.enable_return_cache = g_return_cache_enabled;
+    params.metrics = metrics;
     params.enable_self_profiling = !gear_up;
     params.counter_location = !gear_up ? &entry->invocation_counter : nullptr;
     params.counter_threshold = g_gear_switch_threshold;
-    auto [success, piece, size] = TryLiteTranslateAndInstallRegion(pc, params);
+    std::vector<TranslationCache::AdditionalRegion> additional;
+    bool optimized;
+    auto [success, piece, size] =
+        TryLiteTranslateAndInstallRegion(pc, params, &additional, &optimized);
     if (!success && gear_up) {
       // The optimized pass uses the same decoder and instruction lowerings as
       // first gear.  Still keep a single-pass fallback so allocation pressure
       // can never turn a working hot region into interpreted code.
       params.enable_reg_mapping = false;
-      auto fallback = TryLiteTranslateAndInstallRegion(pc, params);
+      params.enable_integer_ir = false;
+      auto fallback = TryLiteTranslateAndInstallRegion(pc, params, &additional, &optimized);
       std::tie(success, piece, size) = fallback;
     }
     if (success) {
       g_consecutive_jit_fallbacks = 0;
-      g_next_interpreter_batch_size = 0;
+      g_interpreter_batch.next_size = 0;
       if (gear_up) {
         uint64_t gear_ups = g_jit_gear_ups.fetch_add(1, std::memory_order_relaxed) + 1;
-        if (g_runtime_diagnostics_enabled &&
-            (gear_ups <= 20 || gear_ups % 1000 == 0)) {
+        if (g_runtime_diagnostics_enabled && (gear_ups <= 20 || gear_ups % 1000 == 0)) {
           TRACE_AND_ALOGD("berberis-la64: gear-up #%lu pc=0x%lx insns=%lu",
                           static_cast<unsigned long>(gear_ups),
                           static_cast<unsigned long>(pc),
@@ -345,15 +596,39 @@ bool TranslateRegion(GuestAddr pc, bool gear_up = false) {
         }
       } else {
         uint64_t jit_successes = RecordJitRegion(size, piece.size);
-        if (g_runtime_diagnostics_enabled &&
-            (jit_successes <= 20 || jit_successes % 1000 == 0)) {
+        if (g_runtime_diagnostics_enabled && (jit_successes <= 20 || jit_successes % 1000 == 0)) {
           TRACE_AND_ALOGD("berberis-la64: JIT #%lu pc=0x%lx insns=%lu",
                           static_cast<unsigned long>(jit_successes),
                           static_cast<unsigned long>(pc),
                           static_cast<unsigned long>(size / 4));
         }
       }
-      cache->SetTranslatedAndUnlock(pc, entry, size, GuestCodeEntry::Kind::kLiteTranslated, piece);
+      size_t published = cache->SetTranslatedRegionsAndUnlock(
+          pc,
+          entry,
+          size,
+          optimized ? GuestCodeEntry::Kind::kLiteOptimized : GuestCodeEntry::Kind::kLiteTranslated,
+          piece,
+          additional);
+      if (published && !additional.empty()) {
+        auto units = g_jit_bundle_units.fetch_add(1, std::memory_order_relaxed) + 1;
+        auto regions =
+            g_jit_bundle_regions.fetch_add(additional.size() + 1, std::memory_order_relaxed) +
+            additional.size() + 1;
+        auto entries =
+            g_jit_bundle_published.fetch_add(published, std::memory_order_relaxed) + published;
+        if (g_runtime_diagnostics_enabled && (units & (units - 1)) == 0) {
+          TRACE_AND_ALOGD("berberis-la64: bundle-stats units=%lu regions=%lu published=%lu",
+                          static_cast<unsigned long>(units),
+                          static_cast<unsigned long>(regions),
+                          static_cast<unsigned long>(entries));
+        }
+      }
+      sample.installed = true;
+      if (gear_up) {
+        TranslationStageTimer profile(metrics ? &metrics->profile_ns : nullptr);
+        RecordHotRegionForProfiling(pc, size);
+      }
       return false;
     }
   }
@@ -361,16 +636,14 @@ bool TranslateRegion(GuestAddr pc, bool gear_up = false) {
     if (g_consecutive_jit_fallbacks < kMaxJitFallbackBackoffShift + 1) {
       ++g_consecutive_jit_fallbacks;
     }
-    g_next_interpreter_batch_size =
-        GetJitFallbackBatchSize(g_consecutive_jit_fallbacks);
+    g_interpreter_batch.next_size = GetJitFallbackBatchSize(g_consecutive_jit_fallbacks);
     uint64_t jit_fallbacks = g_jit_fallbacks.fetch_add(1, std::memory_order_relaxed) + 1;
-    if (g_runtime_diagnostics_enabled &&
-        (jit_fallbacks <= 20 || jit_fallbacks % 1000 == 0)) {
+    if (g_runtime_diagnostics_enabled && (jit_fallbacks <= 20 || jit_fallbacks % 1000 == 0)) {
       TRACE_AND_ALOGD("berberis-la64: fallback #%lu pc=0x%lx insn=0x%08x batch=%d",
                       static_cast<unsigned long>(jit_fallbacks),
                       static_cast<unsigned long>(pc),
                       *ToHostAddr<const uint32_t>(pc),
-                      g_next_interpreter_batch_size);
+                      g_interpreter_batch.next_size);
     }
   }
   cache->SetTranslatedAndUnlock(
@@ -381,18 +654,42 @@ bool TranslateRegion(GuestAddr pc, bool gear_up = false) {
 }  // namespace
 
 void InitTranslatorArch() {
+  InitFallbackMonitor();
   ClaimHostFaultSignals();
   UpdateTranslationMode();
   UpdateJitThreshold();
   UpdateGearSwitchThreshold();
   UpdateMaxRegionInsns();
   UpdateRuntimeDiagnostics();
+  UpdateIntegerIRMode();
+  UpdateLbtMode();
+  // NativeBridge has supplied the app-private directory before this point.
+  // Start optional cache preloading before guest code creates its threads.
+  if (auto* cache = GetPersistentCodeCache()) {
+    LiteTranslateParams hot;
+    hot.allow_dispatch = true;
+    hot.enable_reg_mapping = true;
+    hot.enable_guest_memory = true;
+    hot.enable_integer_ir = g_integer_ir_enabled;
+    hot.enable_unified_native = g_unified_native_enabled;
+    hot.enable_memory_ir = g_memory_ir_enabled;
+    hot.enable_address_folding = g_address_folding_enabled;
+    hot.enable_forward_links = g_forward_links_enabled;
+    hot.enable_region_bundles = g_region_bundles_enabled;
+    hot.enable_lbt = g_lbt_enabled;
+    hot.enable_lbt_flag_spans = g_lbt_flag_spans_enabled;
+    hot.enable_branchless_select = g_branchless_select_enabled;
+    hot.enable_return_cache = g_return_cache_enabled;
+    hot.counter_threshold = g_gear_switch_threshold;
+    cache->ConfigureRuntime(hot, g_max_region_insns * sizeof(uint32_t));
+  }
   if (g_runtime_diagnostics_enabled) {
-    TRACE_AND_ALOGD("berberis-la64: JIT cold threshold=%u gear-switch threshold=%u "
-                    "max-region-insns=%u",
-                    g_jit_threshold,
-                    g_gear_switch_threshold,
-                    g_max_region_insns);
+    TRACE_AND_ALOGD(
+        "berberis-la64: JIT cold threshold=%u gear-switch threshold=%u "
+        "max-region-insns=%u",
+        g_jit_threshold,
+        g_gear_switch_threshold,
+        g_max_region_insns);
   }
 }
 
@@ -411,8 +708,7 @@ extern "C" __attribute__((used, __visibility__("hidden"))) void berberis_HandleN
   }
   if (TranslateRegion(state->cpu.insn_addr)) {
     uint64_t cold = g_jit_cold_interpretations.fetch_add(1, std::memory_order_relaxed) + 1;
-    if (g_runtime_diagnostics_enabled &&
-        (cold <= 20 || (cold & (cold - 1)) == 0)) {
+    if (g_runtime_diagnostics_enabled && (cold <= 20 || (cold & (cold - 1)) == 0)) {
       TRACE_AND_ALOGD("berberis-la64: cold-interpret #%lu pc=0x%lx threshold=%u",
                       static_cast<unsigned long>(cold),
                       static_cast<unsigned long>(state->cpu.insn_addr),
@@ -432,13 +728,28 @@ extern "C" __attribute__((used, __visibility__("hidden"))) void berberis_HandleI
           ? InterpreterCacheLookupMode::kAll
           : InterpreterCacheLookupMode::kNonSequentialOnly;
   int max_insns = 500;
+  auto& batch = g_interpreter_batch;
   if (g_translation_mode == TranslationMode::kLiteTranslateOrInterpret) {
-    max_insns = g_next_interpreter_batch_size != 0 ? g_next_interpreter_batch_size
-                                                   : kDefaultJitInterpreterBatchSize;
+    max_insns = batch.next_size != 0 ? batch.next_size : kDefaultJitInterpreterBatchSize;
     // Consume the one-shot response to the most recent translation failure.
     // Re-entering an already cached interpreter block uses the bounded default
     // instead of remaining stuck at a one-instruction batch indefinitely.
-    g_next_interpreter_batch_size = 0;
+    batch.next_size = 0;
+  }
+  // Reuse the existing batch-state TLS lookup. Query the property serial on
+  // the first batch and every 64 batches, rather than every isolated fallback.
+  // Live control needs neither a worker thread nor an application restart.
+  if ((batch.monitor_poll++ & 63) == 0) {
+    batch.monitor_enabled = IsFallbackMonitorEnabled();
+  }
+  if (__builtin_expect(batch.monitor_enabled, false)) {
+    auto observer = GetFallbackMonitorObserver(
+        state->cpu.insn_addr, g_translation_mode == TranslationMode::kLiteTranslateOrInterpret);
+    if (observer.record) {
+      InterpretBatchObserved(
+          state, max_insns, TranslationCache::GetInstance(), lookup_mode, observer);
+      return;
+    }
   }
   InterpretBatch(state, max_insns, TranslationCache::GetInstance(), lookup_mode);
 }
@@ -450,6 +761,34 @@ extern "C" __attribute__((used, __visibility__("hidden"))) const void* berberis_
     return AsHostCode(kEntryExitGeneratedCode);
   }
   return AsHostCode(TranslationCache::GetInstance()->GetHostCodePtr(state->cpu.insn_addr)->load());
+}
+
+extern "C" __attribute__((used, __visibility__("hidden"))) void
+berberis_HandleLiteRuntime(ThreadState* state, uint64_t operand, LiteRuntimeOperation operation) {
+  // The entry stub publishes the instruction PC and leaves generated code
+  // before calling us. No interpreter decode or fallback recording occurs.
+  switch (operation) {
+    case LiteRuntimeOperation::kSyscall:
+      // Preserve the existing ABI conversion, signal/restart, clone and exit
+      // handling. A raw host syscall instruction cannot implement that ABI.
+      RunGuestSyscall(state);
+      break;
+    case LiteRuntimeOperation::kReadCounter: {
+      // Match the interpreter's CNTFRQ_EL0 = 19.2 MHz and clock epoch.
+      const uint64_t ns = std::chrono::duration_cast<std::chrono::nanoseconds>(
+                              std::chrono::steady_clock::now().time_since_epoch())
+                              .count();
+      if (operand != 31)
+        state->cpu.x[operand] = (static_cast<__uint128_t>(ns) * 19200000) / 1000000000;
+      break;
+    }
+    case LiteRuntimeOperation::kInvalidateInstructionLine: {
+      const GuestAddr line = operand & ~GuestAddr{63};
+      InvalidateGuestRange(line, line + 64);
+      break;
+    }
+  }
+  state->cpu.insn_addr += 4;
 }
 
 extern "C" __attribute__((used, __visibility__("hidden"))) void

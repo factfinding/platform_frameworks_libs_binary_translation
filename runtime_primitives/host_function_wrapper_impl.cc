@@ -16,11 +16,16 @@
 
 #include "berberis/runtime_primitives/host_function_wrapper_impl.h"
 
+#include <setjmp.h>
+#include <ucontext.h>
+#include <array>
+#include <atomic>
+#include <cstring>
 #include <map>
 #include <mutex>
-#include <setjmp.h>
 
 #include "berberis/assembler/machine_code.h"
+#include "berberis/base/host_signal.h"
 #include "berberis/base/tracing.h"
 #include "berberis/code_gen_lib/gen_adaptor.h"
 #include "berberis/guest_state/guest_addr.h"
@@ -39,11 +44,39 @@ namespace {
 struct HostCallData {
   TrampolineFunc trampoline;
   HostCode func;
+  bool mask_neutral;
 };
+
+// Only exact libc implementations with no callbacks or signal-mask effects.
+// Do not infer this property from symbol names or extend it to arbitrary Vulkan
+// calls. Their standard generated trampolines only marshal scalar/pointer args.
+// A fault in these leaves can use the interrupted mask from the signal frame.
+// This avoids both a per-call query and a cache of masks across native calls.
+bool IsMaskNeutralMemoryCall(HostCode function) {
+  return function == AsHostCode(std::memcpy) || function == AsHostCode(std::memmove) ||
+         function == AsHostCode(std::memset) || function == AsHostCode(std::memcmp) ||
+         function == AsHostCode(std::strlen) || function == AsHostCode(::strnlen) ||
+         function == AsHostCode(std::strcmp) || function == AsHostCode(std::strncmp);
+}
 
 std::mutex g_host_calls_mutex;
 std::map<GuestAddr, HostCallData> g_host_calls;
-thread_local sigjmp_buf* g_host_call_fault_recovery;
+// Published under the registration lock, before the dispatch entry is exposed.
+// Rewrapping an invalidated address must retire every thread's cached tuple.
+std::atomic<uint64_t> g_host_calls_generation{1};
+struct CachedHostCall {
+  GuestAddr pc = 0;
+  uint64_t generation = 0;
+  HostCallData call{};
+};
+// Bounded per-thread storage; collisions fall back to the authoritative map.
+thread_local std::array<CachedHostCall, 64> g_cached_host_calls;
+struct HostCallRecovery {
+  sigjmp_buf jump;
+  HostSigset mask;
+  bool mask_captured;
+};
+thread_local HostCallRecovery* g_host_call_fault_recovery;
 
 }  // namespace
 #endif
@@ -70,7 +103,11 @@ void MakeTrampolineCallable(GuestAddr pc,
 #if defined(__loongarch__)
     {
       std::lock_guard<std::mutex> lock(g_host_calls_mutex);
-      g_host_calls.insert_or_assign(pc, HostCallData{func, arg});
+      g_host_calls.insert_or_assign(
+          pc,
+          HostCallData{
+              func, arg, is_host_func && pc == ToGuestAddr(arg) && IsMaskNeutralMemoryCall(arg)});
+      g_host_calls_generation.fetch_add(1, std::memory_order_release);
     }
     cache->SetWrappedAndUnlock(
         pc, entry, is_host_func, {AsHostCodeAddr(AsHostCode(berberis_entry_WrappedHostCall)), 0});
@@ -90,25 +127,32 @@ void RunHostCallFromGuest(ThreadState* state) {
 #if defined(__loongarch__)
   CPUState& cpu = GetCPUState(*state);
   const GuestAddr pc = GetInsnAddr(cpu);
-  // A wrapped function has a process-lifetime-stable trampoline mapping, and
-  // native-heavy code commonly calls the same function repeatedly.  Avoid
-  // taking the global registration lock and walking std::map on every call.
-  thread_local GuestAddr cached_pc = 0;
-  thread_local HostCallData cached_call{};
-  if (pc != cached_pc) {
+  // Include higher address bits so separately aligned wrappers do not all
+  // alias. The complete PC is checked; the hash is never an identity proof.
+  const size_t slot = ((pc >> 2) ^ (pc >> 8) ^ (pc >> 16)) & 63;
+  auto& cached = g_cached_host_calls[slot];
+  auto generation = g_host_calls_generation.load(std::memory_order_acquire);
+  if (pc != cached.pc || generation != cached.generation) {
     std::lock_guard<std::mutex> lock(g_host_calls_mutex);
     auto it = g_host_calls.find(pc);
     CHECK(it != g_host_calls.end());
-    cached_call = it->second;
-    cached_pc = pc;
+    cached = {pc, g_host_calls_generation.load(std::memory_order_relaxed), it->second};
   }
+  // A nested native-to-guest callback may replace this TLS slot. Keep the
+  // selected trampoline and its argument together for this invocation.
+  const HostCallData call = cached.call;
   // A synchronous fault in a proxied host function has no generated-code
   // recovery PC.  Establish a per-thread escape point so HandleHostSignal can
   // abort the host transaction without terminating the process.
-  sigjmp_buf recovery;
-  sigjmp_buf* previous_recovery = g_host_call_fault_recovery;
-  g_host_call_fault_recovery = &recovery;
-  if (sigsetjmp(recovery, 1) != 0) {
+  HostCallRecovery recovery;
+  HostCallRecovery* previous_recovery = g_host_call_fault_recovery;
+  // A query (new_set == nullptr) is unfiltered by both bionic and sigchain.
+  // Avoid their interposition/TLS path on every native call, but still read
+  // the actual mask every time: successful calls may deliberately change it.
+  // Keep the public jump-buffer ABI; never patch libc's private buffer layout.
+  recovery.mask_captured = !call.mask_neutral;
+  if (recovery.mask_captured) RTSigprocmaskSyscallOrDie(SIG_SETMASK, nullptr, &recovery.mask);
+  if (sigsetjmp(recovery.jump, 0) != 0) {
     g_host_call_fault_recovery = previous_recovery;
     // The native proxy call was unwound, so it cannot be retried at the guest
     // wrapper address.  Resume its caller and retain x0 as the compatibility
@@ -116,7 +160,8 @@ void RunHostCallFromGuest(ThreadState* state) {
     SetInsnAddr(cpu, GetLinkRegister(cpu));
     return;
   }
-  cached_call.trampoline(cached_call.func, state);
+  g_host_call_fault_recovery = &recovery;
+  call.trampoline(call.func, state);
   g_host_call_fault_recovery = previous_recovery;
   SetInsnAddr(cpu, GetLinkRegister(cpu));
 #else
@@ -125,13 +170,35 @@ void RunHostCallFromGuest(ThreadState* state) {
 }
 
 #if defined(__loongarch__)
+void PrepareHostCallsForFork() {
+  g_host_calls_mutex.lock();
+}
+
+void FinishHostCallsFork() {
+  g_host_calls_mutex.unlock();
+}
+
 bool IsHostCallFaultRecoveryActive() {
   return g_host_call_fault_recovery != nullptr;
 }
 
 [[noreturn]] void RecoverHostCallFault() {
+  RecoverHostCallFault(nullptr);
+}
+
+[[noreturn]] void RecoverHostCallFault(void* context) {
   CHECK(g_host_call_fault_recovery);
-  siglongjmp(*g_host_call_fault_recovery, 1);
+  // Restore through the same interposed API as siglongjmp(..., savesigs=1),
+  // retaining reserved/claimed signal filtering on this exceptional path.
+  HostCallRecovery* recovery = g_host_call_fault_recovery;
+  // Unknown/native-callback calls retain the exact entry snapshot. A verified
+  // mask-neutral libc leaf instead uses the kernel's pre-handler mask, so no
+  // handler-added blocked signals leak through siglongjmp(..., savesigs=0).
+  CHECK(recovery->mask_captured || context);
+  const HostSigset* mask =
+      recovery->mask_captured ? &recovery->mask : &static_cast<ucontext_t*>(context)->uc_sigmask;
+  sigprocmask(SIG_SETMASK, mask, nullptr);
+  siglongjmp(recovery->jump, 1);
 }
 #endif
 

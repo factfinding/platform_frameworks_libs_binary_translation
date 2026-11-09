@@ -46,7 +46,7 @@ class GuestContext {
     memcpy(ctx_.uc_mcontext.regs, cpu->x, sizeof(ctx_.uc_mcontext.regs));
     ctx_.uc_mcontext.sp = cpu->sp;
     ctx_.uc_mcontext.pc = cpu->insn_addr;
-    ctx_.uc_mcontext.pstate = cpu->flags;
+    ctx_.uc_mcontext.pstate = (static_cast<uint64_t>(cpu->flags) & 15) << 28;
 
     // Per the Linux arm64 ABI, FPSIMD state is delivered to the guest signal
     // handler as a chained _aarch64_ctx block at the start of
@@ -60,12 +60,7 @@ class GuestContext {
         reinterpret_cast<Guest_fpsimd_context*>(ctx_.uc_mcontext.__reserved);
     fpsimd->head.magic = FPSIMD_MAGIC;
     fpsimd->head.size = sizeof(Guest_fpsimd_context);
-    // FPSR bit layout (ARM ARM C5.2.8): bits[31:27]=N,Z,C,V,QC; bit[7]=IDC;
-    // bit[4]=IXC; etc. Bionic-built handlers reading uc_mcontext FPSIMD see
-    // QC (saturation) — populated when SIMD ops saturate — as well as IDC
-    // for the emulated input-denormal flag. We don't currently emulate the
-    // arithmetic exception bits beyond IDC, so this is the full set of FPSR
-    // bits we can faithfully report.
+    // Preserve all emulated cumulative FP exceptions and SIMD saturation state.
     fpsimd->fpsr = cpu->emulated_fpsr;
     fpsimd->fpcr = cpu->cached_fpcr;
     static_assert(sizeof(cpu->v) == sizeof(fpsimd->vregs));
@@ -80,7 +75,7 @@ class GuestContext {
     memcpy(cpu->x, ctx_.uc_mcontext.regs, sizeof(ctx_.uc_mcontext.regs));
     cpu->sp = ctx_.uc_mcontext.sp;
     cpu->insn_addr = ctx_.uc_mcontext.pc;
-    cpu->flags = static_cast<uint16_t>(ctx_.uc_mcontext.pstate);
+    cpu->flags = static_cast<uint16_t>((ctx_.uc_mcontext.pstate >> 28) & 15);
 
     // Restore FPSIMD from the chained block at the start of __reserved.
     // If the guest handler clobbered or unchained the FPSIMD context, the
@@ -88,7 +83,7 @@ class GuestContext {
     // copied from cpu_.
     const auto* fpsimd =
         reinterpret_cast<const Guest_fpsimd_context*>(ctx_.uc_mcontext.__reserved);
-    if (fpsimd->head.magic == FPSIMD_MAGIC) {
+    if (fpsimd->head.magic == FPSIMD_MAGIC && fpsimd->head.size == sizeof(Guest_fpsimd_context)) {
       memcpy(cpu->v, fpsimd->vregs, sizeof(fpsimd->vregs));
       cpu->emulated_fpsr = fpsimd->fpsr;
       cpu->cached_fpcr = fpsimd->fpcr;

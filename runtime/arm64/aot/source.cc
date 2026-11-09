@@ -1,0 +1,68 @@
+// Copyright (C) 2026 The Android Open Source Project
+// SPDX-License-Identifier: Apache-2.0
+#include "format.h"
+
+#include <elf.h>
+#include <sys/stat.h>
+#include <ziparchive/zip_archive.h>
+#include <cstring>
+#include "berberis/base/config_globals.h"
+
+namespace berberis::aot {
+std::vector<AotSourceRange> SourceRanges(int fd) {
+  struct stat st{};
+  Elf64_Ehdr h{};
+  if (fstat(fd, &st) || !S_ISREG(st.st_mode) || st.st_size < int64_t(sizeof(h)) ||
+      !ReadAt(fd, &h, sizeof(h), 0))
+    return {};
+  auto arm64 = [](const Elf64_Ehdr& e) {
+    return !memcmp(e.e_ident, ELFMAG, SELFMAG) && e.e_ident[EI_CLASS] == ELFCLASS64 &&
+           e.e_ident[EI_DATA] == ELFDATA2LSB && e.e_machine == EM_AARCH64;
+  };
+  // Preserve the canonical whole-file key used by the standalone CLI.
+  if (arm64(h)) return {{0, 0}};
+  if (h.e_ident[0] != 'P' || h.e_ident[1] != 'K') return {};
+  ZipArchiveHandle archive;
+  if (OpenArchiveFd(fd, "berberis-aot-source", &archive, false)) return {};
+  std::vector<AotSourceRange> result;
+  void* cookie;
+  if (!StartIteration(archive, &cookie, "lib/arm64-v8a/", ".so")) {
+    ZipEntry64 entry;
+    std::string_view name;
+    while (!Next(cookie, &entry, &name)) {
+      // Compressed members cannot back executable VMAs. The package installer
+      // extracts them; those extracted ELF files are discovered independently.
+      if (entry.method != kCompressStored || entry.offset < 0 || entry.offset % kPage ||
+          entry.uncompressed_length != entry.compressed_length ||
+          entry.uncompressed_length < sizeof(h) ||
+          !Range(entry.offset, entry.uncompressed_length, st.st_size) ||
+          !ReadAt(fd, &h, sizeof(h), entry.offset) || !arm64(h))
+        continue;
+      result.push_back({uint64_t(entry.offset), entry.uncompressed_length});
+    }
+    EndIteration(cookie);
+  }
+  CloseArchive(archive);
+  return result;
+}
+
+LiteTranslateParams SystemCompileParams() {
+  LiteTranslateParams p;
+  auto enabled = [](const char* env, const char* property, bool fallback) {
+    ConfigStr config(env, property);
+    const char* value = config.get();
+    return value ? !strcmp(value, "1") : fallback;
+  };
+  p.enable_integer_ir = enabled("BERBERIS_INTEGER_IR", "berberis.integer_ir", false);
+  p.enable_unified_native = enabled("BERBERIS_UNIFIED_NATIVE", "berberis.unified_native", false);
+  p.enable_memory_ir = enabled("BERBERIS_MEMORY_IR", "berberis.memory_ir", true);
+  p.enable_address_folding = enabled("BERBERIS_ADDRESS_FOLDING", "berberis.address_folding", true);
+  p.enable_forward_links = enabled("BERBERIS_FORWARD_LINKS", "berberis.forward_links", true);
+  p.enable_lbt = enabled("BERBERIS_LBT", "berberis.lbt", true);
+  p.enable_lbt_flag_spans = enabled("BERBERIS_LBT_FLAG_SPANS", "berberis.lbt_flag_spans", true);
+  p.enable_return_cache = enabled("BERBERIS_RETURN_CACHE", "berberis.return_cache", false);
+  p.enable_branchless_select =
+      enabled("BERBERIS_BRANCHLESS_SELECT", "berberis.branchless_select", true);
+  return Normalize(p);
+}
+}  // namespace berberis::aot

@@ -318,3 +318,9 @@ cc_test_library {
         "libberberis_guest_os_primitives_riscv64_headers",
     ],
 }
+
+// Shared ARM64 signal ABI checks also run in the native backend device suite.
+filegroup {
+    name: "berberis_arm64_ucontext_layout_test_srcs",
+    srcs: ["arm64/ucontext_layout_test.cc"],
+}

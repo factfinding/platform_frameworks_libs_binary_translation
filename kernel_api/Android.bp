@@ -152,6 +152,7 @@ cc_library_static {
         loongarch64: {
             srcs: [
                 "arm64/open_emulation.cc",
+                "arm64/ptrace_emulation.cc",
                 "open_emulation.cc",
                 "runtime_bridge.cc",
                 "sigevent_emulation.cc",

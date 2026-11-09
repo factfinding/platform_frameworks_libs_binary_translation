@@ -51,7 +51,7 @@ void HandleFatalSignal(int sig, siginfo_t* info, void* context) {
   if ((sig == SIGSEGV || sig == SIGBUS) && info && info->si_code > 0 &&
       reinterpret_cast<uintptr_t>(info->si_addr) < 4096 &&
       IsHostCallFaultRecoveryActive()) {
-    RecoverHostCallFault();
+    RecoverHostCallFault(context);
   }
 #endif
 

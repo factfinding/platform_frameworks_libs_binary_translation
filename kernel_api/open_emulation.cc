@@ -41,6 +41,10 @@
 #include "berberis/guest_state/guest_addr.h"
 #include "berberis/kernel_api/main_executable_real_path_emulation.h"
 
+#if defined(NATIVE_BRIDGE_GUEST_ARCH_ARM64)
+#include "berberis/kernel_api/arm64_linker_view.h"
+#endif
+
 namespace berberis {
 
 namespace {
@@ -146,6 +150,17 @@ int OpenatProcSelfMapsForGuest(int dirfd, int flags, mode_t mode) {
     uintptr_t end;
     int prot_offset;
     auto& cur_line = lines.at(i);
+#if defined(NATIVE_BRIDGE_GUEST_ARCH_ARM64)
+    int path_offset = 0;
+    sscanf(cur_line.c_str(), "%*s %*s %*s %*s %*s %n", &path_offset);
+    if (path_offset > 0) {
+      if (const char* path = Arm64LinkerMapsPath(
+              std::string_view(cur_line.data() + path_offset, cur_line.size() - path_offset))) {
+        cur_line.erase(path_offset);
+        cur_line.append(path);
+      }
+    }
+#endif
     if (sscanf(cur_line.c_str(), "%" SCNxPTR "-%" SCNxPTR " %n", &start, &end, &prot_offset) != 2) {
       if (!cur_line.empty()) {
         TRACE("Cannot parse " PROC_SELF_MAPS " line : %s", cur_line.c_str());
@@ -341,6 +356,9 @@ int OpenatForGuest(int dirfd, const char* path, int guest_flags, mode_t mode) {
 
   // region digitalis
 #if defined(NATIVE_BRIDGE_GUEST_ARCH_ARM64)
+  if (real_path == nullptr && path != nullptr) {
+    real_path = Arm64LinkerReadPath(path, host_flags);
+  }
   if (real_path == nullptr) {
     real_path = TryRedirectNdkLibcxxLinkerScript(path);
   }
