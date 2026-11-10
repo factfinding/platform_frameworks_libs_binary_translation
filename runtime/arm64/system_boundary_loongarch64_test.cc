@@ -91,7 +91,11 @@ TEST_F(SystemBoundaryTest, FpControlWritesAffectRoundingAndPreserveHostFcsr) {
       asm volatile("movfcsr2gr %0, $fcsr0\nmovgr2fcsr $fcsr0, %1" : "=r"(saved) : "r"(sentinel));
       berberis_RunGeneratedCode(state_, AsHostCode(exec.GetHostCodeAddr()));
       asm volatile("movfcsr2gr %0, $fcsr0\nmovgr2fcsr $fcsr0, %1" : "=r"(after) : "r"(saved));
-      EXPECT_EQ(after, sentinel);
+      // Host rounding mode and trap enables are restored exactly. Sticky flags
+      // are shared with guest arithmetic (as ARM shares FPSR with native code
+      // on one thread): existing host flags survive, guest ops may add flags.
+      EXPECT_EQ(after & 0x31fu, sentinel & 0x31fu);
+      EXPECT_EQ(after & sentinel, sentinel);
       EXPECT_EQ(state_->cpu.v[0], rounding < 2 ? 0x40000000u : 0x3f800000u);
       EXPECT_EQ(state_->cpu.x[2], 0x08000090u);
       EXPECT_EQ(state_->cpu.x[3], uint64_t{rounding} << 22);

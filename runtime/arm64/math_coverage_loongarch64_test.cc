@@ -24,6 +24,7 @@
 #include "berberis/runtime_primitives/runtime_library.h"
 #include "berberis/test_utils/scoped_exec_region.h"
 #include "gtest/gtest.h"
+#include "host_fcsr_contract.h"
 
 namespace berberis {
 namespace {
@@ -333,7 +334,7 @@ void CheckMathFpOracle(const Oracle& test, const uint64_t (&values)[2][128]) {
                            : "=&r"(observed)
                            : "r"(saved)
                            : "memory");
-              ASSERT_EQ(observed, sentinel) << test.name;
+              ASSERT_TRUE(HostFcsrPreserved(observed, sentinel)) << test.name;
             } else
               InterpretBatch(
                   &state, words.size(), nullptr, InterpreterCacheLookupMode::kNonSequentialOnly);
@@ -771,7 +772,7 @@ TEST(FpZeroFastPathTest, ZeroAndTinyResultsPreserveState) {
                            : "=&r"(after)
                            : "r"(saved)
                            : "memory");
-              ASSERT_EQ(after, sentinel)
+              ASSERT_TRUE(HostFcsrPreserved(after, sentinel))
                   << std::hex << word << " c=" << control << " i=" << i << " j=" << j;
               for (unsigned reg = 0; reg < 3; ++reg) {
                 hash = (hash ^ uint64_t(actual.cpu.v[reg])) * 1099511628211ULL;
@@ -877,7 +878,7 @@ TEST(FpDensityTest, IndexedLanesAliasesAndSpecialValuesMatchNativeArm) {
                        : "=&r"(after)
                        : "r"(saved)
                        : "memory");
-          ASSERT_EQ(after, sentinel);
+          ASSERT_TRUE(HostFcsrPreserved(after, sentinel));
           for (unsigned reg = 0; reg < 3; ++reg) {
             hash = (hash ^ uint64_t(state.cpu.v[reg])) * 1099511628211ULL;
             hash = (hash ^ uint64_t(state.cpu.v[reg] >> 64)) * 1099511628211ULL;

@@ -179,14 +179,21 @@ void EmitFpLeaf(A& as, const FpDescriptor& descriptor, unsigned width, bool hard
   as.LdWU(A::t6, frame, base + 256);
   as.LdWU(A::t7, frame, base + 264);
   if (hardware_environment) {
-    // ARM RMode 0,1,2,3 -> host 0,2,3,1; clear host flags and disable traps.
+    // ARM RMode 0,1,2,3 -> host 0,2,3,1 with traps disabled. Lanes read only
+    // the per-operation Cause of their own instruction, never sticky Flags, so
+    // skip the serializing write when rounding and enables already match.
     as.BstrpickD(A::t0, A::t6, 23, 22);
     as.SlliD(A::t0, A::t0, 1);
     as.LiOptimized(A::t1, 0x78);
     as.SrlD(A::t1, A::t1, A::t0);
     as.Andi(A::t1, A::t1, 3);
     as.SlliD(A::t1, A::t1, 8);
+    auto* environment_ready = as.MakeLabel();
+    as.Movfcsr2gr(A::t0);
+    as.Andi(A::t0, A::t0, 0x31f);
+    as.Beq(A::t0, A::t1, *environment_ready);
     as.Movgr2fcsr(A::t1);
+    as.Bind(environment_ready);
   }
   arm64::MathFpInsn x;
   x.width = width;
@@ -2000,7 +2007,13 @@ class Emitter {
     as_.LdD(A::t0, A::sp, FpBase() + 272);
     auto* restored = as_.MakeLabel();
     as_.Movfcsr2gr(A::t1);
-    as_.Beq(A::t0, A::t1, *restored);
+    // FCSR writes serialize the FP pipeline (~22 cycles on 3A6000). Only the
+    // rounding mode and exception enables affect later host code; sticky Flags
+    // and per-operation Cause are never imported as guest state (guest FPSR is
+    // tracked separately), so differences confined to them need no write.
+    as_.Xor(A::t1, A::t1, A::t0);
+    as_.Andi(A::t1, A::t1, 0x31f);
+    as_.Beqz(A::t1, *restored);
     as_.Movgr2fcsr(A::t0);
     as_.Bind(restored);
   }

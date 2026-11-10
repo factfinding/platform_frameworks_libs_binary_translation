@@ -20,6 +20,7 @@
 #include "berberis/runtime_primitives/runtime_library.h"
 #include "berberis/test_utils/scoped_exec_region.h"
 #include "gtest/gtest.h"
+#include "host_fcsr_contract.h"
 
 namespace berberis {
 namespace {
@@ -476,7 +477,7 @@ TEST(ExtendedValueIRTest, MixedFpPrefixesMatchIndependentArmAndPreserveIntegerVa
                        : "=&r"(after)
                        : "r"(saved)
                        : "memory");
-          EXPECT_EQ(after, sentinel);
+          EXPECT_TRUE(HostFcsrPreserved(after, sentinel));
           const auto& expected = kFpSpanExpected[seq][prefix - 1][c][input];
           for (unsigned r = 0; r < 4; ++r) {
             EXPECT_EQ(static_cast<uint64_t>(state.cpu.v[r]), expected[2 * r]);

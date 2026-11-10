@@ -5704,9 +5704,13 @@ class LiteTranslator {
     as_.StW(Assembler::a5, Assembler::s8, offsetof(ThreadState, cpu.emulated_fpsr));
     // FCSR writes serialize the FP pipeline. Ordinary mixed loops often
     // already have the saved control/flags/cause after the last operation.
+    // Only rounding mode and enables matter to later code; sticky Flags and
+    // Cause are not guest state, so ignore differences confined to them.
     auto* restored = as_.MakeLabel();
     as_.Movfcsr2gr(Assembler::t0);
-    as_.Beq(Assembler::t0, Assembler::a3, *restored);
+    as_.Xor(Assembler::t0, Assembler::t0, Assembler::a3);
+    as_.Andi(Assembler::t0, Assembler::t0, 0x31f);
+    as_.Beqz(Assembler::t0, *restored);
     as_.Movgr2fcsr(Assembler::a3);
     as_.Bind(restored);
   }

@@ -41,6 +41,7 @@
 #include "berberis/runtime_primitives/translation_cache.h"
 #include "berberis/test_utils/scoped_exec_region.h"
 #include "gtest/gtest.h"
+#include "host_fcsr_contract.h"
 
 namespace berberis {
 namespace {
@@ -2743,7 +2744,7 @@ void NativeFpOracle(const Oracle& test,
                        : "=&r"(observed)
                        : "r"(saved)
                        : "memory");
-          ASSERT_EQ(observed, sentinel);
+          ASSERT_TRUE(HostFcsrPreserved(observed, sentinel));
           ASSERT_EQ(state.cpu.cached_fpcr,
                     ((control & 3) << 22) | (((control >> 2) & 7) << 24) | ((control >> 5) << 19));
           for (unsigned reg : {0u, 1u, 2u, 31u}) {
