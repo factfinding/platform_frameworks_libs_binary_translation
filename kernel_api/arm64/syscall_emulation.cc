@@ -29,6 +29,7 @@
 #include <cerrno>
 #include <cstring>
 
+#include "berberis/base/host_signal.h"
 #include "berberis/base/macros.h"
 #include "berberis/base/scoped_errno.h"
 #include "berberis/base/tracing.h"
@@ -233,6 +234,12 @@ long RunGuestSyscallImpl(long guest_nr,
       return RunGuestSyscall___NR_mremap(arg_1, arg_2, arg_3, arg_4, arg_5);
     case __NR_newfstatat:
       return RunGuestSyscall___NR_newfstatat(arg_1, arg_2, arg_3, arg_4);
+    case __NR_rt_sigprocmask: {
+      // Forwarded unchanged, but cached host masks must observe the update.
+      const long result = syscall(guest_nr, arg_1, arg_2, arg_3, arg_4);
+      if (arg_2) NoteHostSignalMaskChange();
+      return result;
+    }
   }
   return syscall(guest_nr, arg_1, arg_2, arg_3, arg_4, arg_5, arg_6);
 }

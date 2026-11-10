@@ -25,6 +25,7 @@
 #include <mutex>
 
 #include "berberis/assembler/machine_code.h"
+#include "berberis/base/config_globals.h"
 #include "berberis/base/host_signal.h"
 #include "berberis/base/tracing.h"
 #include "berberis/code_gen_lib/gen_adaptor.h"
@@ -45,7 +46,64 @@ struct HostCallData {
   TrampolineFunc trampoline;
   HostCode func;
   bool mask_neutral;
+  // Persistently changes the calling thread's signal mask on success.
+  bool changes_mask;
 };
+
+// libc entry points that can leave the thread's mask changed after a normal
+// return. Temporary changes that are restored before returning (ppoll,
+// pselect, pthread_create's internal blocking) do not invalidate the cache.
+bool ChangesSignalMask(const char* name) {
+  if (!name) return false;
+  static constexpr const char* kNames[] = {"sigprocmask", "pthread_sigmask", "sigsuspend",
+                                           "sigpause",    "sigblock",        "sigsetmask",
+                                           "sighold",     "sigrelse",        "sigset",
+                                           "siglongjmp",  "longjmp",         "_longjmp",
+                                           "setcontext",  "swapcontext"};
+  for (const char* candidate : kNames)
+    if (!strcmp(name, candidate)) return true;
+  return false;
+}
+
+// The last queried mask of this thread, valid while no Berberis path has
+// changed the mask since (g_host_signal_mask_generation).
+struct CachedHostMask {
+  HostSigset mask;
+  uint64_t generation;
+  bool valid;
+};
+thread_local CachedHostMask g_cached_host_mask{};
+std::atomic<int> g_host_mask_cache_override{-1};  // -1: use configuration.
+std::atomic<int> g_host_mask_verify_override{-1};
+bool HostMaskCacheEnabled() {
+  if (int forced = g_host_mask_cache_override.load(std::memory_order_relaxed); forced >= 0)
+    return forced;
+  static const bool enabled = [] {
+    ConfigStr config("BERBERIS_HOST_MASK_CACHE", "berberis.host_mask_cache");
+    return config.get() && !strcmp(config.get(), "1");
+  }();
+  return enabled;
+}
+bool HostMaskCacheVerify() {
+  if (int forced = g_host_mask_verify_override.load(std::memory_order_relaxed); forced >= 0)
+    return forced;
+  static const bool verify = getenv("BERBERIS_VERIFY_HOST_MASK") != nullptr;
+  return verify;
+}
+void QueryHostMask(HostSigset* mask) {
+  if (HostMaskCacheEnabled() && g_cached_host_mask.valid &&
+      g_cached_host_mask.generation == g_host_signal_mask_generation) {
+    *mask = g_cached_host_mask.mask;
+    if (HostMaskCacheVerify()) {
+      HostSigset actual;
+      RTSigprocmaskSyscallOrDie(SIG_SETMASK, nullptr, &actual);
+      CHECK(memcmp(&actual, mask, sizeof(actual)) == 0);
+    }
+    return;
+  }
+  RTSigprocmaskSyscallOrDie(SIG_SETMASK, nullptr, mask);
+  if (HostMaskCacheEnabled()) g_cached_host_mask = {*mask, g_host_signal_mask_generation, true};
+}
 
 // Only exact libc implementations with no callbacks or signal-mask effects.
 // Do not infer this property from symbol names or extend it to arbitrary Vulkan
@@ -110,7 +168,8 @@ void MakeTrampolineCallable(GuestAddr pc,
           // pass a chain object as arg and never match the list.
           HostCallData{func,
                        arg,
-                       IsMaskNeutralMemoryCall(arg) && (!is_host_func || pc == ToGuestAddr(arg))});
+                       IsMaskNeutralMemoryCall(arg) && (!is_host_func || pc == ToGuestAddr(arg)),
+                       ChangesSignalMask(name)});
       g_host_calls_generation.fetch_add(1, std::memory_order_release);
     }
     cache->SetWrappedAndUnlock(
@@ -155,7 +214,7 @@ void RunHostCallFromGuest(ThreadState* state) {
   // the actual mask every time: successful calls may deliberately change it.
   // Keep the public jump-buffer ABI; never patch libc's private buffer layout.
   recovery.mask_captured = !call.mask_neutral;
-  if (recovery.mask_captured) RTSigprocmaskSyscallOrDie(SIG_SETMASK, nullptr, &recovery.mask);
+  if (recovery.mask_captured) QueryHostMask(&recovery.mask);
   if (sigsetjmp(recovery.jump, 0) != 0) {
     g_host_call_fault_recovery = previous_recovery;
     // The native proxy call was unwound, so it cannot be retried at the guest
@@ -167,6 +226,7 @@ void RunHostCallFromGuest(ThreadState* state) {
   g_host_call_fault_recovery = &recovery;
   call.trampoline(call.func, state);
   g_host_call_fault_recovery = previous_recovery;
+  if (call.changes_mask) NoteHostSignalMaskChange();
   SetInsnAddr(cpu, GetLinkRegister(cpu));
 #else
   UNUSED(state);
@@ -180,6 +240,12 @@ void PrepareHostCallsForFork() {
 
 void FinishHostCallsFork() {
   g_host_calls_mutex.unlock();
+}
+
+void SetHostMaskCacheForTesting(bool enabled, bool verify) {
+  g_host_mask_cache_override.store(enabled, std::memory_order_relaxed);
+  g_host_mask_verify_override.store(verify, std::memory_order_relaxed);
+  g_cached_host_mask.valid = false;
 }
 
 bool IsHostCallFaultRecoveryActive() {
@@ -202,6 +268,7 @@ bool IsHostCallFaultRecoveryActive() {
   const HostSigset* mask =
       recovery->mask_captured ? &recovery->mask : &static_cast<ucontext_t*>(context)->uc_sigmask;
   sigprocmask(SIG_SETMASK, mask, nullptr);
+  NoteHostSignalMaskChange();
   siglongjmp(recovery->jump, 1);
 }
 #endif

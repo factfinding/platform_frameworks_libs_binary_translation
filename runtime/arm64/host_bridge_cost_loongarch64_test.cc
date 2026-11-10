@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: Apache-2.0
 #include <setjmp.h>
 #include <signal.h>
+#include <sys/syscall.h>
 #include <sys/wait.h>
 #include <time.h>
 #include <unistd.h>
@@ -12,6 +13,7 @@
 #include <cstring>
 #include <thread>
 
+#include "berberis/base/host_signal.h"
 #include "berberis/guest_state/guest_state.h"
 #include "berberis/runtime_primitives/host_function_wrapper_impl.h"
 #include "berberis/runtime_primitives/translation_cache.h"
@@ -191,6 +193,56 @@ void Replace(size_t i, uintptr_t value) {
 void Invoke(ThreadState& state, size_t i) {
   state.cpu.insn_addr = BridgePc(i);
   RunHostCallFromGuest(&state);
+}
+// berberis.host_mask_cache: a cached entry mask must never be stale when a
+// NULL-fault recovery uses it. Verification mode re-queries the real mask on
+// every cache hit and CHECK-fails on a mismatch, so staleness cannot pass.
+bool Blocked(int sig) {
+  sigset_t mask;
+  sigprocmask(SIG_SETMASK, nullptr, &mask);
+  return sigismember(&mask, sig) == 1;
+}
+TEST(HostBridgeBoundaryTest, CachedMaskTracksBerberisGuestAndListedChanges) {
+  SignalScope signals;
+  EstablishMask();
+  SetHostMaskCacheForTesting(true, true);
+  InitHostEntries();
+  // Fresh addresses: an already wrapped PC keeps its first registration.
+  MakeTrampolineCallable(BridgePc(90), false, MaskThenFault, nullptr, "mask-then-fault");
+  MakeTrampolineCallable(BridgePc(91), false, Increment, nullptr, "increment");
+  MakeTrampolineCallable(BridgePc(92), false, NormalMaskChange, nullptr, "pthread_sigmask");
+  ThreadState state{};
+  state.cpu.x[30] = BridgePc(60);
+  // Cache fill, then a fault restores the cached entry mask.
+  Invoke(state, 91);
+  Invoke(state, 91);
+  Invoke(state, 90);
+  EXPECT_EQ(state.cpu.insn_addr, BridgePc(60));
+  ExpectEntryMask();
+  // A listed libc function changes the mask: the next entry mask is the new one.
+  Invoke(state, 92);
+  EXPECT_TRUE(Blocked(SIGUSR1));
+  EXPECT_FALSE(Blocked(SIGUSR2));
+  Invoke(state, 90);
+  EXPECT_TRUE(Blocked(SIGUSR1));
+  EXPECT_FALSE(Blocked(SIGUSR2));
+  // A Berberis-internal change through RTSigprocmaskSyscallOrDie.
+  HostSigset set;
+  memset(&set, 0, sizeof(set));
+  sigaddset(reinterpret_cast<sigset_t*>(&set), SIGUSR1);
+  RTSigprocmaskSyscallOrDie(SIG_UNBLOCK, &set, nullptr);
+  Invoke(state, 91);
+  EXPECT_FALSE(Blocked(SIGUSR1));
+  // A forwarded guest rt_sigprocmask reports the change explicitly.
+  memset(&set, 0, sizeof(set));
+  sigaddset(reinterpret_cast<sigset_t*>(&set), SIGUSR2);
+  ASSERT_EQ(syscall(SYS_rt_sigprocmask, SIG_BLOCK, &set, nullptr, _NSIG / 8), 0);
+  NoteHostSignalMaskChange();
+  Invoke(state, 91);
+  Invoke(state, 90);
+  ExpectEntryMask();
+  EXPECT_FALSE(IsHostCallFaultRecoveryActive());
+  SetHostMaskCacheForTesting(false, false);
 }
 TEST(HostBridgeBoundaryTest, ReregistrationInvalidatesSameAndOtherThreadCaches) {
   InitHostEntries();

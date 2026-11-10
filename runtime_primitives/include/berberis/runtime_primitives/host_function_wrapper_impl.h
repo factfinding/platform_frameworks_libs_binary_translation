@@ -57,6 +57,8 @@ bool IsHostCallFaultRecoveryActive();
 // both parent and child (also on clone failure) before allowing host calls.
 void PrepareHostCallsForFork();
 void FinishHostCallsFork();
+// Host-call mask cache (berberis.host_mask_cache, default off). Tests only.
+void SetHostMaskCacheForTesting(bool enabled, bool verify);
 #endif
 
 inline void WrapHostFunctionImpl(HostCode func, TrampolineFunc trampoline_func, const char* name) {

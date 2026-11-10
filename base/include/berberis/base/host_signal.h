@@ -44,6 +44,11 @@ using HostStructSigaction = struct sigaction;
 
 #endif
 
+// Incremented whenever Berberis changes, or observes a change to, this
+// thread's host signal mask. Cached copies of the mask compare generations.
+inline thread_local uint64_t g_host_signal_mask_generation = 0;
+inline void NoteHostSignalMaskChange() { ++g_host_signal_mask_generation; }
+
 // Use syscall to avoid libc (filters out TIMER) or libsigchain (filters out SIGSEGV).
 inline void RTSigprocmaskSyscallOrDie(int how, const HostSigset* new_set, HostSigset* old_set) {
   // Note that we cannot use sizeof(HostSigset) as the last argument here since
@@ -51,6 +56,7 @@ inline void RTSigprocmaskSyscallOrDie(int how, const HostSigset* new_set, HostSi
   long res = syscall(SYS_rt_sigprocmask, how, new_set, old_set, _NSIG / 8);
   // CHECK_EQ() formatting doesn't support long.
   CHECK(res == 0);
+  if (new_set) NoteHostSignalMaskChange();
 }
 
 }  // namespace berberis

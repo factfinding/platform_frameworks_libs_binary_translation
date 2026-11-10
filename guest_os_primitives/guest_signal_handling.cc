@@ -27,6 +27,7 @@
 #include <platform/bionic/reserved_signals.h>
 #endif
 
+#include "berberis/base/host_signal.h"
 #include "berberis/base/bit_util.h"
 #include "berberis/base/checks.h"
 #include "berberis/base/config_globals.h"
@@ -151,6 +152,13 @@ static thread_local int g_handle_host_signal_depth = 0;
 
 // Can be interrupted by another HandleHostSignal!
 void HandleHostSignal(int sig, siginfo_t* info, void* context) {
+  // The kernel replaces the thread mask for the handler and restores it on
+  // return. Invalidate cached masks on entry and again on every return path,
+  // so no value observed inside the handler outlives it.
+  struct MaskGenerationScope {
+    MaskGenerationScope() { NoteHostSignalMaskChange(); }
+    ~MaskGenerationScope() { NoteHostSignalMaskChange(); }
+  } mask_generation_scope;
   ucontext_t* ucontext = bit_cast<ucontext_t*>(context);
   // region digitalis
   ++g_handle_host_signal_depth;
