@@ -313,6 +313,8 @@ void CopyCall(HostCode function, ThreadState* state) {
   state->cpu.x[0] = ToGuestAddr(fn(
       ToHostAddr<void>(state->cpu.x[0]), ToHostAddr<const void>(state->cpu.x[1]), state->cpu.x[2]));
 }
+// Same work as strlen but not on the audited list, so it keeps the conservative mask query.
+__attribute__((noinline)) size_t ConservativeLength(const char* s) { return std::strlen(s); }
 void RegisterMemoryLeaf(HostCode function, TrampolineFunc trampoline) {
   InitHostEntries();
   const auto pc = ToGuestAddr(function);
@@ -358,6 +360,49 @@ TEST(HostBridgeBoundaryTest, MemoryLeafFaultUsesSignalFrameWithoutLeakingHandler
   RunHostCallFromGuest(&state);
   EXPECT_EQ(state.cpu.x[0], 3u);
 }
+// Proxied libc symbols register a guest stub address (pc != host function)
+// with the standard marshaller. They must behave exactly like the audited
+// direct leaves: correct results, NULL-fault recovery to LR, and no leaked
+// handler mask whether or not a preceding call changed the thread mask.
+TEST(HostBridgeBoundaryTest, ProxiedMemoryLeafMatchesDirectLeafSemantics) {
+  SignalScope signals;
+  InitHostEntries();
+  MakeTrampolineCallable(BridgePc(70), false, LengthCall, AsHostCode(std::strlen), "strlen");
+  MakeTrampolineCallable(BridgePc(71), false, CopyCall, AsHostCode(std::memcpy), "memcpy");
+  Register(3, NormalMaskChange);
+  for (bool changed : {false, true}) {
+    EstablishMask();
+    ThreadState state{};
+    state.cpu.x[30] = BridgePc(60);
+    if (changed) Invoke(state, 3);
+    for (size_t target : {size_t{70}, size_t{71}}) {
+      state.cpu.insn_addr = BridgePc(target);
+      state.cpu.x[0] = 0;
+      state.cpu.x[1] = ToGuestAddr("abc");
+      state.cpu.x[2] = 4;
+      RunHostCallFromGuest(&state);
+      EXPECT_EQ(state.cpu.insn_addr, BridgePc(60));
+      EXPECT_FALSE(IsHostCallFaultRecoveryActive());
+      sigset_t mask;
+      ASSERT_EQ(sigprocmask(SIG_SETMASK, nullptr, &mask), 0);
+      EXPECT_EQ(sigismember(&mask, SIGUSR1), int(changed));
+      EXPECT_EQ(sigismember(&mask, SIGUSR2), int(!changed));
+      EXPECT_EQ(sigismember(&mask, SIGSEGV), 0);
+    }
+  }
+  char buffer[8]{};
+  ThreadState state{};
+  state.cpu.x[30] = BridgePc(60);
+  state.cpu.insn_addr = BridgePc(71);
+  state.cpu.x[0] = ToGuestAddr(buffer);
+  state.cpu.x[1] = ToGuestAddr("abc");
+  state.cpu.x[2] = 4;
+  RunHostCallFromGuest(&state);
+  EXPECT_STREQ(buffer, "abc");
+  state.cpu.insn_addr = BridgePc(70);
+  RunHostCallFromGuest(&state);
+  EXPECT_EQ(state.cpu.x[0], 3u);
+}
 void NestedMemoryFault(HostCode, ThreadState* state) {
   const auto lr = state->cpu.x[30];
   ChangeMask();
@@ -390,7 +435,7 @@ TEST(HostBridgeBoundaryTest, MemoryLeafCostComparison) {
   if (!getenv("BERBERIS_BRIDGE_BENCH")) GTEST_SKIP() << "Opt-in matched memory-call benchmark";
   RegisterMemoryLeaf(AsHostCode(std::strlen), LengthCall);
   MakeTrampolineCallable(
-      BridgePc(6), false, LengthCall, AsHostCode(std::strlen), "conservative-leaf");
+      BridgePc(6), false, LengthCall, AsHostCode(ConservativeLength), "conservative-leaf");
   for (unsigned round = 0; round < 6; ++round)
     for (unsigned sequence = 0; sequence < 2; ++sequence) {
       const bool leaf = (sequence + round) % 2;

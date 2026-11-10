@@ -105,8 +105,12 @@ void MakeTrampolineCallable(GuestAddr pc,
       std::lock_guard<std::mutex> lock(g_host_calls_mutex);
       g_host_calls.insert_or_assign(
           pc,
-          HostCallData{
-              func, arg, is_host_func && pc == ToGuestAddr(arg) && IsMaskNeutralMemoryCall(arg)});
+          // Proxied libc symbols register their guest stub (pc != arg) with the
+          // standard generated marshaller for the listed function. Overrides
+          // pass a chain object as arg and never match the list.
+          HostCallData{func,
+                       arg,
+                       IsMaskNeutralMemoryCall(arg) && (!is_host_func || pc == ToGuestAddr(arg))});
       g_host_calls_generation.fetch_add(1, std::memory_order_release);
     }
     cache->SetWrappedAndUnlock(
