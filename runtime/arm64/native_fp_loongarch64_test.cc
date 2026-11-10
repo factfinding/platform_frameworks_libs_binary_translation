@@ -76,6 +76,22 @@ constexpr Form kForms[] = {
     {"fcmpe d1, d2", 0x1e622030},
     {"fcmp s1, #0.0", 0x1e202028},
     {"fcmpe d1, #0.0", 0x1e602038},
+    {"fcvtzs w0, s1", 0x1e380020},
+    {"fcvtzs x0, d1", 0x9e780020},
+    {"fcvtzs x0, s1", 0x9e380020},
+    {"fcvtzs w0, d1", 0x1e780020},
+    {"fcvtns w0, s1", 0x1e200020},
+    {"fcvtps x0, d1", 0x9e680020},
+    {"fcvtms w0, d1", 0x1e700020},
+    {"fcvtns x0, d1", 0x9e600020},
+    {"scvtf s0, w1", 0x1e220020},
+    {"scvtf d0, x1", 0x9e620020},
+    {"scvtf s0, x1", 0x9e220020},
+    {"scvtf d0, w1", 0x1e620020},
+    {"ucvtf s0, w1", 0x1e230020},
+    {"ucvtf d0, w1", 0x1e630020},
+    {"fcvt d0, s1", 0x1e22c020},
+    {"fcvt s0, d1", 0x1e624020},
 };
 
 uint64_t g_rng;
@@ -129,7 +145,17 @@ __uint128_t Vector(bool single) {
   return v;
 }
 bool IsDouble(const char* name) {
+  if (strstr(name, "cvtf") || strstr(name, "fcvt ")) return strstr(name, ", d1") != nullptr;
   return strstr(name, " d0") || strstr(name, " d1") || strstr(name, ".2d") || strstr(name, ".d[");
+}
+// Integer operands for SCVTF/UCVTF: edge values and mixed magnitudes.
+uint64_t IntegerValue() {
+  constexpr uint64_t kEdges[] = {0,          1,          ~0ULL,      0x7fffffffULL,
+                                 0x80000000, 0xffffffff, 1ULL << 63, (1ULL << 63) - 1,
+                                 0x1000001,  0x20000000000001ULL};
+  const uint64_t r = Next();
+  if ((r & 3) == 0) return kEdges[(r >> 2) % std::size(kEdges)];
+  return Next() >> ((r >> 8) & 63);
 }
 size_t CompileWords(const std::vector<uint32_t>& body,
                     bool native_fp,
@@ -194,6 +220,7 @@ void MatchesExactPath(bool lazy_fpsr) {
       for (unsigned i = 0; i < 2048; ++i) {
         ThreadState expected{}, actual{};
         for (unsigned reg = 0; reg < 4; ++reg) expected.cpu.v[reg] = Vector(single);
+        for (unsigned reg = 0; reg < 4; ++reg) expected.cpu.x[reg] = IntegerValue();
         expected.cpu.x[5] = 0x1234;
         expected.cpu.flags = 0xb;
         expected.cpu.cached_fpcr = fpcr;
@@ -206,7 +233,9 @@ void MatchesExactPath(bool lazy_fpsr) {
           ASSERT_TRUE(actual.cpu.v[reg] == expected.cpu.v[reg])
               << "reg v" << reg << " fpcr=" << std::hex << fpcr << " in v1="
               << uint64_t(expected.cpu.v[1]);
-        ASSERT_EQ(actual.cpu.x[5], expected.cpu.x[5]);
+        for (unsigned reg = 0; reg < 8; ++reg)
+          ASSERT_EQ(actual.cpu.x[reg], expected.cpu.x[reg]) << "x" << reg << " fpcr=" << std::hex
+                                                            << fpcr << " v1=" << uint64_t(expected.cpu.v[1]);
         ASSERT_EQ(actual.cpu.flags, expected.cpu.flags);
         ASSERT_EQ(actual.cpu.cached_fpcr, expected.cpu.cached_fpcr);
         // Separate translations live at different guest addresses.

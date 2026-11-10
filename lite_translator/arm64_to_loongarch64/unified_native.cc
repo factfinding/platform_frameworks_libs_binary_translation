@@ -147,12 +147,34 @@ bool NativeFloatShape(const Node& n) {
   const bool vector = f.lanes > 1;
   return !vector || f.lanes * n.width == 128 || f.lanes * n.width == 64;
 }
+// Scalar conversions lowered by NativeConvert. ARM rounding 0..3 (N, P, M, Z)
+// maps to ftintrne/rp/rm/rz; ties-away (4), fixed-point, vector and unsigned
+// results stay exact. UCVTF only for 32-bit sources (exact via int64).
+bool NativeConvertShape(const Node& n) {
+  const auto& f = n.fp;
+  if (f.lanes != 1 || f.fractional || f.high || f.pair || f.reduction || f.indexed ||
+      f.conditional || f.absolute || f.zero || f.negate_addend || (n.width != 32 && n.width != 64))
+    return false;
+  switch (f.operation) {
+    case FpOperation::kToInt:
+      return f.general && !f.uns && f.rounding <= 3 && (f.int_width == 32 || f.int_width == 64);
+    case FpOperation::kFromInt:
+      return f.from_general && !f.general && (f.int_width == 32 || f.int_width == 64) &&
+             (!f.uns || f.int_width == 32);
+    case FpOperation::kConvert:
+      return (n.width == 32 && f.output_width == 64) || (n.width == 64 && f.output_width == 32);
+    default:
+      return false;
+  }
+}
 // Lazy FPSR pays an FCSR save/restore around every exact leaf call, so it is
 // only profitable when no FP node in the region needs the leaf by shape.
 bool AllFloatNative(const Region& r) {
   for (const auto& b : r.blocks)
     for (const auto& n : b.nodes)
-      if (n.op == Op::kFloat && !NativeFloatShape(n) && !NativeCompareShape(n)) return false;
+      if (n.op == Op::kFloat && !NativeFloatShape(n) && !NativeCompareShape(n) &&
+          !NativeConvertShape(n))
+        return false;
   return true;
 }
 // True when guest code reads FPSR as data (MRS FPSR) inside the region. Lazy
@@ -2685,6 +2707,86 @@ class Emitter {
     }
     return true;
   }
+  // Differential-tested against qemu (fcvtzs/scvtf/fcvt forms) and checked
+  // against the exact path by NativeFpTest. ftint saturates and returns 0 for
+  // NaN exactly like ARM; Cause I/V match IXC/IOC.
+  bool NativeConvert(const Node& n, A::Label* slow) {
+    if (!params_.enable_native_fp || !NativeConvertShape(n)) return false;
+    const auto& f = n.fp;
+    {
+      const R control = Input(n.fpcr_in, A::t1);
+      as_.RotriW(A::t0, control, 24);
+      as_.Andi(A::t0, A::t0, 0x703);
+      as_.Bnez(A::t0, *slow);
+    }
+    EnsureFpEnvironment(n.fpcr_in);
+    const bool status = plan_.locations[n.fpsr_out].has_value();
+    const auto& output = plan_.locations[n.output];
+    // Results stay in vr3 until FPSR is written: the GPR output, the FPSR
+    // output and the dying integer/FPSR inputs may share registers.
+    const V d = A::vr3;
+    unsigned result_width = 0;  // FP result width; 0 for an integer result.
+    if (f.operation == FpOperation::kToInt) {
+      static constexpr unsigned kMode[] = {3, 1, 0, 2};  // N, P, M, Z -> rne, rp, rm, rz
+      const V in = VectorInput(n.inputs[0], A::vr0);
+      as_.FtintRounded(kMode[f.rounding], f.int_width == 64, n.width == 64, d, in);
+    } else if (f.operation == FpOperation::kFromInt) {
+      // from_general operands are W/X values lifted into a V128 value.
+      const V in = VectorInput(n.inputs[0], A::vr0);
+      const bool single = n.width == 32;
+      if (f.uns) {
+        as_.Movfr2grD(A::t0, in);
+        as_.BstrpickD(A::t0, A::t0, 31, 0);
+        as_.Movgr2frD(A::vr0, A::t0);
+        single ? as_.FfintSL(d, A::vr0) : as_.FfintDL(d, A::vr0);
+      } else if (f.int_width == 64) {
+        single ? as_.FfintSL(d, in) : as_.FfintDL(d, in);
+      } else {
+        single ? as_.FfintSW(d, in) : as_.FfintDW(d, in);
+      }
+      result_width = n.width;
+    } else {
+      const V in = VectorInput(n.inputs[0], A::vr0);
+      if (n.width == 32)
+        as_.FcvtDS(d, in);
+      else
+        as_.FcvtSD(d, in);
+      result_width = f.output_width;
+    }
+    if (status) {
+      if (lazy_fpsr_) {
+        Copy(*plan_.locations[n.fpsr_in], *plan_.locations[n.fpsr_out]);
+      } else {
+        as_.Movfcsr2gr(A::t1);
+        as_.BitrevW(A::t1, A::t1);
+        as_.BstrpickD(A::t1, A::t1, 7, 3);
+        const R previous = Input(n.fpsr_in, A::t0);
+        const auto& location = *plan_.locations[n.fpsr_out];
+        const R fpsr = location.kind == LocationKind::kGpr ? Physical(location.index) : A::t1;
+        as_.Or(fpsr, A::t1, previous);
+        Write(location, fpsr);
+      }
+    }
+    if (output) {
+      if (!result_width) {
+        const R out = output->kind == LocationKind::kGpr ? Physical(output->index) : A::t0;
+        as_.Movfr2grD(out, d);
+        if (f.int_width == 32) as_.BstrpickD(out, out, 31, 0);
+        if (output->kind != LocationKind::kGpr) Write(*output, out);
+      } else {
+        if (result_width == 32) {
+          as_.Movfr2grD(A::t0, d);
+          as_.BstrpickD(A::t0, A::t0, 31, 0);
+          as_.VxorV(d, d, d);
+          as_.Vinsgr2vrD(d, A::t0, 0);
+        } else {
+          as_.Vinsgr2vrD(d, A::zero, 1);
+        }
+        WriteVector(*output, d);
+      }
+    }
+    return true;
+  }
   bool NativeFloat(const Node& n, A::Label* slow) {
     if (!params_.enable_native_fp || !NativeFloatShape(n)) return false;
     const auto& f = n.fp;
@@ -2849,7 +2951,7 @@ class Emitter {
   void Float(const Node& n, const Block& block) {
     auto* done = as_.MakeLabel();
     auto* slow = as_.MakeLabel();
-    const bool fast = NativeCompare(n, slow) || NativeFloat(n, slow) ||
+    const bool fast = NativeCompare(n, slow) || NativeConvert(n, slow) || NativeFloat(n, slow) ||
                       ScalarToIntFast(n, *done, slow) ||
                       ScalarMinMaxFast(n, slow) ||
                       VectorFloatFast(n, slow) || ScalarFloatFast(n, slow);

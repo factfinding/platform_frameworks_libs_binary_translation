@@ -598,6 +598,13 @@ class Assembler : public AssemblerBase {
     Emit32(0x0c11'0000 | EncodeVk(fk) | EncodeVj(fj));
   }
   // Signaling unordered compares raise invalid for any NaN operand.
+  // ftint{rm,rp,rz,rne}.{w,l}.{s,d}: mode 0=rm, 1=rp, 2=rz, 3=rne.
+  void FtintRounded(unsigned mode, bool long_result, bool double_source, SimdRegister fd,
+                    SimdRegister fj) {
+    CHECK_LT(mode, 4u);
+    Emit32(0x011a'0000 | (mode << 14) | (long_result ? 0x2000 : 0) |
+           (double_source ? 0x800 : 0x400) | EncodeVj(fj) | EncodeVd(fd));
+  }
   void FcmpSunS(SimdRegister fj, SimdRegister fk) {
     Emit32(0x0c14'8000 | EncodeVk(fk) | EncodeVj(fj));
   }
