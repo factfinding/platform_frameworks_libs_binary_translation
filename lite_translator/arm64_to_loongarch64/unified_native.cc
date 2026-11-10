@@ -121,8 +121,9 @@ bool NativeCompareShape(const Node& n) {
 }
 bool NativeFloatShape(const Node& n) {
   const auto& f = n.fp;
+  const bool fused = f.operation == FpOperation::kFma || f.operation == FpOperation::kFms;
   if ((n.width != 32 && n.width != 64) || f.absolute || f.zero || f.pair || f.general ||
-      f.from_general || f.reduction || f.conditional || f.negate_addend)
+      f.from_general || f.reduction || f.conditional || (f.negate_addend && !fused))
     return false;
   switch (f.operation) {
     case FpOperation::kAdd:
@@ -135,6 +136,7 @@ bool NativeFloatShape(const Node& n) {
     case FpOperation::kMax:
     case FpOperation::kMin:
     case FpOperation::kFma:
+    case FpOperation::kFms:
     case FpOperation::kAbs:
     case FpOperation::kNeg:
       break;
@@ -2802,6 +2804,7 @@ class Emitter {
       case FpOperation::kMax:
       case FpOperation::kMin:
       case FpOperation::kFma:
+      case FpOperation::kFms:
       case FpOperation::kAbs:
       case FpOperation::kNeg:
         break;
@@ -2811,7 +2814,7 @@ class Emitter {
     const bool unary =
         op == FpOperation::kSqrt || op == FpOperation::kAbs || op == FpOperation::kNeg;
     const bool bitwise = op == FpOperation::kAbs || op == FpOperation::kNeg;
-    const bool fused = op == FpOperation::kFma;
+    const bool fused = op == FpOperation::kFma || op == FpOperation::kFms;
     if (f.indexed && unary) return false;
     const bool single = n.width == 32;
     const bool vector = f.lanes > 1;
@@ -2849,7 +2852,7 @@ class Emitter {
         in[i] = kScratch[i];
       }
     }
-    const V a = in[0], b = in[1], c = in[2];
+    V a = in[0], b = in[1], c = in[2];
     // Documented deviations go to the exact path before anything is written.
     if (op == FpOperation::kMax || op == FpOperation::kMin || fused) {
       const V x = fused ? c : a, y = fused ? c : b;
@@ -2868,6 +2871,16 @@ class Emitter {
         as_.Movcf2gr(A::t0);
       }
       as_.Bnez(A::t0, *slow);
+    }
+    // FMSUB/FMLS/FNMADD/FNMSUB: ARM applies FPNeg to the operands (NaN sign
+    // included) before one fused multiply-add, so a sign flip is exact.
+    if (op == FpOperation::kFms) {
+      single ? as_.VbitreviW(A::vr0, a, 31) : as_.VbitreviD(A::vr0, a, 63);
+      a = A::vr0;
+    }
+    if (fused && f.negate_addend) {
+      single ? as_.VbitreviW(A::vr2, c, 31) : as_.VbitreviD(A::vr2, c, 63);
+      c = A::vr2;
     }
     const V d = A::vr3;
     switch (op) {
@@ -2902,6 +2915,7 @@ class Emitter {
                : (single ? as_.FminS(d, a, b) : as_.FminD(d, a, b));
         break;
       case FpOperation::kFma:
+      case FpOperation::kFms:
         vector ? (single ? as_.VfmaddS(d, a, b, c) : as_.VfmaddD(d, a, b, c))
                : (single ? as_.FmaddS(d, a, b, c) : as_.FmaddD(d, a, b, c));
         break;
