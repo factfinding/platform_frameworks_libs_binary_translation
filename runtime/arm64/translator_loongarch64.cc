@@ -73,6 +73,7 @@ uint32_t g_max_region_insns = kDefaultMaxRegionInsns;
 bool g_runtime_diagnostics_enabled;
 bool g_integer_ir_enabled;
 bool g_unified_native_enabled = false;
+bool g_native_fp_enabled = false;
 bool g_memory_ir_enabled = true;
 bool g_address_folding_enabled = true;
 bool g_forward_links_enabled = true;
@@ -324,6 +325,9 @@ void UpdateIntegerIRMode() {
     if (app_config.get() && *app_config.get()) unified = app_config.get();
   }
   g_unified_native_enabled = unified && strcmp(unified, "1") == 0;
+  static ConfigStr native_fp_config("BERBERIS_NATIVE_FP", "berberis.native_fp");
+  const char* native_fp = native_fp_config.get();
+  g_native_fp_enabled = native_fp && strcmp(native_fp, "1") == 0;
   static ConfigStr config("BERBERIS_INTEGER_IR", "berberis.integer_ir");
   const char* value = config.get();
   g_integer_ir_enabled = value && strcmp(value, "1") == 0;
@@ -558,6 +562,7 @@ bool TranslateRegion(GuestAddr pc, bool gear_up = false) {
     params.enable_reg_mapping = gear_up;
     params.enable_integer_ir = gear_up && g_integer_ir_enabled;
     params.enable_unified_native = g_unified_native_enabled;
+    params.enable_native_fp = g_native_fp_enabled;
     params.enable_memory_ir = g_memory_ir_enabled;
     params.enable_address_folding = g_address_folding_enabled;
     params.enable_forward_links = gear_up && g_forward_links_enabled;

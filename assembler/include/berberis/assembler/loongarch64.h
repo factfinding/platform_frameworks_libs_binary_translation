@@ -436,6 +436,25 @@ class Assembler : public AssemblerBase {
     CHECK_LT(shift, 64u);
     Emit32(0x7331'0000 | (shift << 10) | EncodeVj(vj) | EncodeVd(vd));
   }
+  void VfmaxD(SimdRegister vd, SimdRegister vj, SimdRegister vk) {
+    Emit32(0x713d'0000 | EncodeVk(vk) | EncodeVj(vj) | EncodeVd(vd));
+  }
+  void VbitclriW(SimdRegister vd, SimdRegister vj, uint32_t bit) {
+    CHECK_LT(bit, 32u);
+    Emit32(0x7310'8000 | (bit << 10) | EncodeVj(vj) | EncodeVd(vd));
+  }
+  void VbitclriD(SimdRegister vd, SimdRegister vj, uint32_t bit) {
+    CHECK_LT(bit, 64u);
+    Emit32(0x7311'0000 | (bit << 10) | EncodeVj(vj) | EncodeVd(vd));
+  }
+  void VbitreviW(SimdRegister vd, SimdRegister vj, uint32_t bit) {
+    CHECK_LT(bit, 32u);
+    Emit32(0x7318'8000 | (bit << 10) | EncodeVj(vj) | EncodeVd(vd));
+  }
+  void VbitreviD(SimdRegister vd, SimdRegister vj, uint32_t bit) {
+    CHECK_LT(bit, 64u);
+    Emit32(0x7319'0000 | (bit << 10) | EncodeVj(vj) | EncodeVd(vd));
+  }
   void VfminS(SimdRegister vd, SimdRegister vj, SimdRegister vk) {
     Emit32(0x713e'8000 | EncodeVk(vk) | EncodeVj(vj) | EncodeVd(vd));
   }
@@ -575,6 +594,13 @@ class Assembler : public AssemblerBase {
   }
   void FcmpCltS(SimdRegister fj, SimdRegister fk) {
     Emit32(0x0c11'0000 | EncodeVk(fk) | EncodeVj(fj));
+  }
+  // Signaling unordered compares raise invalid for any NaN operand.
+  void FcmpSunS(SimdRegister fj, SimdRegister fk) {
+    Emit32(0x0c14'8000 | EncodeVk(fk) | EncodeVj(fj));
+  }
+  void FcmpSunD(SimdRegister fj, SimdRegister fk) {
+    Emit32(0x0c24'8000 | EncodeVk(fk) | EncodeVj(fj));
   }
   void FcmpCunD(SimdRegister fj, SimdRegister fk) {
     Emit32(0x0c24'0000 | EncodeVk(fk) | EncodeVj(fj));

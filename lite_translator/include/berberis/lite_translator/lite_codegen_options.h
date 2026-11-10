@@ -49,6 +49,7 @@ inline constexpr auto kLiteCodegenOptions = std::to_array<bool LiteTranslatePara
     &LiteTranslateParams::enable_live_range_splitting,
     &LiteTranslateParams::enable_shared_fp_helpers,
     &LiteTranslateParams::enable_fp_helper_cost_model,
+    &LiteTranslateParams::enable_native_fp,
 });
 static_assert(kLiteCodegenOptions.size() <= 64);
 }  // namespace berberis

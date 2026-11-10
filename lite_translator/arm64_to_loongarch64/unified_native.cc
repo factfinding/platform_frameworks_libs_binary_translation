@@ -2530,10 +2530,244 @@ class Emitter {
     A::Label* resume;
   };
   std::vector<FpCallSite> fp_call_sites_;
+  // enable_native_fp: plain LoongArch instructions for ARM FP arithmetic.
+  // With FPCR.{FZ,DN,AH,FIZ,NEP} clear and the rounding mode mapped to FCSR,
+  // host results, NaN propagation and IOC/DZC/OFC/IXC are bit-identical to ARM
+  // (tests/translation-gap-20261110/fp-diff, 41 opcodes x 786k inputs). Only
+  // the documented deviations take the exact path: an FMA NaN addend (covers
+  // inf*0+qNaN) and a NaN input of non-NM FMAX/FMIN. FPSR.UFC follows host
+  // tininess-after-rounding detection. Nothing is committed before a guard.
+  // FCMP/FCMPE (and #0.0 forms) to NZCV with three host compares; validated
+  // with the same differential test. N=lt, Z=eq, C=!lt, V=unordered. The
+  // unordered compare runs last so its Cause gives ARM's IOC rule: quiet for
+  // FCMP (sNaN only), signaling for FCMPE (any NaN).
+  bool NativeCompare(const Node& n, A::Label* slow) {
+    if (!params_.enable_native_fp) return false;
+    const auto& f = n.fp;
+    if (f.operation != FpOperation::kCompareFlags || f.conditional || f.lanes != 1 ||
+        (n.width != 32 && n.width != 64))
+      return false;
+    const bool single = n.width == 32;
+    {
+      const R control = Input(n.fpcr_in, A::t1);
+      as_.RotriW(A::t0, control, 24);
+      as_.Andi(A::t0, A::t0, 0x703);
+      as_.Bnez(A::t0, *slow);
+    }
+    // Compares do not round; no FCSR mode change is required.
+    const V a = VectorInput(n.inputs[0], A::vr0);
+    V b = A::vr1;
+    if (f.zero)
+      as_.VxorV(b, b, b);
+    else
+      b = VectorInput(n.inputs[1], A::vr1);
+    // Build NZCV in t1, never in the output register: it may share a register
+    // with the dying FPSR input that is read below.
+    const auto& output = plan_.locations[n.output];
+    const R out = A::t1;
+    single ? as_.FcmpCltS(a, b) : as_.FcmpCltD(a, b);
+    as_.Movcf2gr(A::t0);
+    as_.AlslD(out, A::t0, A::t0, 1);  // 3 * lt
+    as_.SlliD(out, out, 1);           // 6 * lt
+    as_.AddiD(out, out, 2);           // lt ? 8 : 2
+    single ? as_.FcmpCeqS(a, b) : as_.FcmpCeqD(a, b);
+    as_.Movcf2gr(A::t0);
+    as_.AlslD(out, A::t0, out, 2);  // | Z
+    if (f.exact)
+      single ? as_.FcmpSunS(a, b) : as_.FcmpSunD(a, b);
+    else
+      single ? as_.FcmpCunS(a, b) : as_.FcmpCunD(a, b);
+    as_.Movcf2gr(A::t0);
+    as_.Or(out, out, A::t0);  // | V
+    const bool status = plan_.locations[n.fpsr_out].has_value();
+    bool merged = false;
+    if (status) {
+      as_.Movfcsr2gr(A::t0);
+      as_.BitrevW(A::t0, A::t0);
+      as_.BstrpickD(A::t0, A::t0, 7, 3);
+      const auto& previous = *plan_.locations[n.fpsr_in];
+      if (previous.kind == LocationKind::kGpr) {
+        as_.Or(A::t0, A::t0, Physical(previous.index));
+        merged = true;
+      }
+    }
+    if (output) Write(*output, out);
+    if (status) {
+      // A non-register FPSR input cannot alias the output register.
+      if (!merged) as_.Or(A::t0, A::t0, Input(n.fpsr_in, A::t1));
+      Write(*plan_.locations[n.fpsr_out], A::t0);
+    }
+    return true;
+  }
+  bool NativeFloat(const Node& n, A::Label* slow) {
+    if (!params_.enable_native_fp) return false;
+    const auto& f = n.fp;
+    if ((n.width != 32 && n.width != 64) || f.absolute || f.zero || f.pair || f.general ||
+        f.from_general || f.reduction || f.conditional || f.negate_addend)
+      return false;
+    const auto op = f.operation;
+    switch (op) {
+      case FpOperation::kAdd:
+      case FpOperation::kSub:
+      case FpOperation::kMul:
+      case FpOperation::kDiv:
+      case FpOperation::kSqrt:
+      case FpOperation::kMaxNum:
+      case FpOperation::kMinNum:
+      case FpOperation::kMax:
+      case FpOperation::kMin:
+      case FpOperation::kFma:
+      case FpOperation::kAbs:
+      case FpOperation::kNeg:
+        break;
+      default:
+        return false;
+    }
+    const bool unary =
+        op == FpOperation::kSqrt || op == FpOperation::kAbs || op == FpOperation::kNeg;
+    const bool bitwise = op == FpOperation::kAbs || op == FpOperation::kNeg;
+    const bool fused = op == FpOperation::kFma;
+    if (f.indexed && unary) return false;
+    const bool single = n.width == 32;
+    const bool vector = f.lanes > 1;
+    const bool half_vector = vector && f.lanes * n.width == 64;
+    if (vector && f.lanes * n.width != 128 && !half_vector) return false;
+    {
+      // FPCR bits 24/25 (FZ/DN) rotate to 0/1, bits 0..2 (FIZ/AH/NEP) to 8..10.
+      // AH also changes FABS/FNEG of NaNs, so bitwise forms check it as well.
+      const R control = Input(n.fpcr_in, A::t1);
+      as_.RotriW(A::t0, control, 24);
+      as_.Andi(A::t0, A::t0, 0x703);
+      as_.Bnez(A::t0, *slow);
+    }
+    if (!bitwise) EnsureFpEnvironment(n.fpcr_in);
+    const unsigned count = unary ? 1 : fused ? 3 : 2;
+    std::array<V, 3> in{A::vr0, A::vr1, A::vr2};
+    for (unsigned i = 0; i < count; ++i) in[i] = VectorInput(n.inputs[i], in[i]);
+    if (f.indexed) {
+      if (vector) {
+        if (single)
+          as_.VreplveiW(A::vr1, in[1], f.element);
+        else
+          as_.VreplveiD(A::vr1, in[1], f.element);
+      } else {
+        as_.VbsrlV(A::vr1, in[1], f.element * (n.width / 8));
+      }
+      in[1] = A::vr1;
+    }
+    if (half_vector) {
+      // ARM ignores the upper 64 bits; clear them so they raise no flags.
+      static constexpr V kScratch[3] = {A::vr0, A::vr1, A::vr2};
+      for (unsigned i = 0; i < count; ++i) {
+        as_.VbsllV(kScratch[i], in[i], 8);
+        as_.VbsrlV(kScratch[i], kScratch[i], 8);
+        in[i] = kScratch[i];
+      }
+    }
+    const V a = in[0], b = in[1], c = in[2];
+    // Documented deviations go to the exact path before anything is written.
+    if (op == FpOperation::kMax || op == FpOperation::kMin || fused) {
+      const V x = fused ? c : a, y = fused ? c : b;
+      if (vector) {
+        if (single)
+          as_.VfcmpCunS(A::vr4, x, y);
+        else
+          as_.VfcmpCunD(A::vr4, x, y);
+        as_.VsetnezV(0, A::vr4);
+        as_.Movcf2gr(A::t0, 0);
+      } else {
+        if (single)
+          as_.FcmpCunS(x, y);
+        else
+          as_.FcmpCunD(x, y);
+        as_.Movcf2gr(A::t0);
+      }
+      as_.Bnez(A::t0, *slow);
+    }
+    const V d = A::vr3;
+    switch (op) {
+      case FpOperation::kAdd:
+        vector ? (single ? as_.VfaddS(d, a, b) : as_.VfaddD(d, a, b))
+               : (single ? as_.FaddS(d, a, b) : as_.FaddD(d, a, b));
+        break;
+      case FpOperation::kSub:
+        vector ? (single ? as_.VfsubS(d, a, b) : as_.VfsubD(d, a, b))
+               : (single ? as_.FsubS(d, a, b) : as_.FsubD(d, a, b));
+        break;
+      case FpOperation::kMul:
+        vector ? (single ? as_.VfmulS(d, a, b) : as_.VfmulD(d, a, b))
+               : (single ? as_.FmulS(d, a, b) : as_.FmulD(d, a, b));
+        break;
+      case FpOperation::kDiv:
+        vector ? (single ? as_.VfdivS(d, a, b) : as_.VfdivD(d, a, b))
+               : (single ? as_.FdivS(d, a, b) : as_.FdivD(d, a, b));
+        break;
+      case FpOperation::kSqrt:
+        vector ? (single ? as_.VfsqrtS(d, a) : as_.VfsqrtD(d, a))
+               : (single ? as_.FsqrtS(d, a) : as_.FsqrtD(d, a));
+        break;
+      case FpOperation::kMaxNum:
+      case FpOperation::kMax:
+        vector ? (single ? as_.VfmaxS(d, a, b) : as_.VfmaxD(d, a, b))
+               : (single ? as_.FmaxS(d, a, b) : as_.FmaxD(d, a, b));
+        break;
+      case FpOperation::kMinNum:
+      case FpOperation::kMin:
+        vector ? (single ? as_.VfminS(d, a, b) : as_.VfminD(d, a, b))
+               : (single ? as_.FminS(d, a, b) : as_.FminD(d, a, b));
+        break;
+      case FpOperation::kFma:
+        vector ? (single ? as_.VfmaddS(d, a, b, c) : as_.VfmaddD(d, a, b, c))
+               : (single ? as_.FmaddS(d, a, b, c) : as_.FmaddD(d, a, b, c));
+        break;
+      case FpOperation::kAbs:
+        single ? as_.VbitclriW(d, a, 31) : as_.VbitclriD(d, a, 63);
+        break;
+      case FpOperation::kNeg:
+        single ? as_.VbitreviW(d, a, 31) : as_.VbitreviD(d, a, 63);
+        break;
+      default:
+        UNREACHABLE();
+    }
+    // Cause[28:24] belongs to this single operation; capture it immediately.
+    if (!bitwise && plan_.locations[n.fpsr_out]) as_.Movfcsr2gr(A::t1);
+    if (plan_.locations[n.output]) {
+      if (!vector && single) {
+        as_.Movfr2grD(A::t0, d);
+        as_.BstrpickD(A::t0, A::t0, 31, 0);
+        as_.VxorV(d, d, d);
+        as_.Vinsgr2vrD(d, A::t0, 0);
+      } else if (!vector || half_vector) {
+        if (!vector)
+          as_.Vinsgr2vrD(d, A::zero, 1);
+        else {
+          as_.VbsllV(d, d, 8);
+          as_.VbsrlV(d, d, 8);
+        }
+      }
+      WriteVector(*plan_.locations[n.output], d);
+    }
+    if (plan_.locations[n.fpsr_out]) {
+      if (bitwise) {
+        Copy(*plan_.locations[n.fpsr_in], *plan_.locations[n.fpsr_out]);
+      } else {
+        as_.BitrevW(A::t1, A::t1);
+        as_.BstrpickD(A::t1, A::t1, 7, 3);
+        const R previous = Input(n.fpsr_in, A::t0);
+        const auto& location = *plan_.locations[n.fpsr_out];
+        const R status = location.kind == LocationKind::kGpr ? Physical(location.index) : A::t1;
+        as_.Or(status, A::t1, previous);
+        Write(location, status);
+      }
+    }
+    return true;
+  }
   void Float(const Node& n, const Block& block) {
     auto* done = as_.MakeLabel();
     auto* slow = as_.MakeLabel();
-    const bool fast = ScalarToIntFast(n, *done, slow) || ScalarMinMaxFast(n, slow) ||
+    const bool fast = NativeCompare(n, slow) || NativeFloat(n, slow) ||
+                      ScalarToIntFast(n, *done, slow) ||
+                      ScalarMinMaxFast(n, slow) ||
                       VectorFloatFast(n, slow) || ScalarFloatFast(n, slow);
     if (!fast) as_.B(*slow);
     // Successful arithmetic falls through into the next guest operation.

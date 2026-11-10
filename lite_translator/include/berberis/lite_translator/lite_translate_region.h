@@ -72,6 +72,12 @@ struct LiteTranslateParams {
   // Restrict sharing to large guarded leaves reused by distinct regions.
   // Disable only for explicit forced-sharing tests/experiments.
   bool enable_fp_helper_cost_model = true;
+  // Use plain LoongArch FP instructions for ARM FP arithmetic when FPCR has
+  // FZ/DN/AH/FIZ/NEP clear. Results, NaN propagation and IOC/DZC/OFC/IXC are
+  // bit-identical (differential test: tests/translation-gap-20261110/fp-diff);
+  // FMA with a NaN addend and non-NM FMAX/FMIN with a NaN input keep the exact
+  // path. FPSR.UFC follows host tininess-after-rounding detection.
+  bool enable_native_fp = false;
   // Per-artifact planning state, not serialized. Null uses bounded JIT history;
   // symbolic translation without an explicit context conservatively stays local.
   FpHelperSharingContext* fp_helper_sharing_context = nullptr;
