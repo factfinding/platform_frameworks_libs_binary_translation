@@ -74,6 +74,7 @@ bool g_runtime_diagnostics_enabled;
 bool g_integer_ir_enabled;
 bool g_unified_native_enabled = false;
 bool g_native_fp_enabled = false;
+bool g_lazy_fpsr_enabled = false;
 bool g_memory_ir_enabled = true;
 bool g_address_folding_enabled = true;
 bool g_forward_links_enabled = true;
@@ -328,6 +329,9 @@ void UpdateIntegerIRMode() {
   static ConfigStr native_fp_config("BERBERIS_NATIVE_FP", "berberis.native_fp");
   const char* native_fp = native_fp_config.get();
   g_native_fp_enabled = native_fp && strcmp(native_fp, "1") == 0;
+  static ConfigStr lazy_fpsr_config("BERBERIS_LAZY_FPSR", "berberis.lazy_fpsr");
+  const char* lazy_fpsr = lazy_fpsr_config.get();
+  g_lazy_fpsr_enabled = g_native_fp_enabled && lazy_fpsr && strcmp(lazy_fpsr, "1") == 0;
   static ConfigStr config("BERBERIS_INTEGER_IR", "berberis.integer_ir");
   const char* value = config.get();
   g_integer_ir_enabled = value && strcmp(value, "1") == 0;
@@ -563,6 +567,7 @@ bool TranslateRegion(GuestAddr pc, bool gear_up = false) {
     params.enable_integer_ir = gear_up && g_integer_ir_enabled;
     params.enable_unified_native = g_unified_native_enabled;
     params.enable_native_fp = g_native_fp_enabled;
+    params.enable_lazy_fpsr = g_lazy_fpsr_enabled;
     params.enable_memory_ir = g_memory_ir_enabled;
     params.enable_address_folding = g_address_folding_enabled;
     params.enable_forward_links = gear_up && g_forward_links_enabled;
@@ -759,9 +764,24 @@ extern "C" __attribute__((used, __visibility__("hidden"))) void berberis_HandleI
   InterpretBatch(state, max_insns, TranslationCache::GetInstance(), lookup_mode);
 }
 
+// Restores the lazy-FPSR invariant before generated code resumes: runtime C++
+// code, host calls and the interpreter may leave host FCSR Flags that guest
+// FPSR does not contain. Regions folded their own bits on exit, so clearing
+// every Flag is safe. Only writes FCSR when a spurious bit is present.
+void ReconcileHostFpFlagsBeforeGeneratedCode(ThreadState* state) {
+  if (!g_lazy_fpsr_enabled) return;
+  uint32_t fcsr;
+  asm volatile("movfcsr2gr %0, $fcsr0" : "=r"(fcsr));
+  const uint32_t f = (fcsr >> 16) & 0x1f;  // I U O Z V
+  const uint32_t arm = ((f >> 4) & 1) | (((f >> 3) & 1) << 1) | (((f >> 2) & 1) << 2) |
+                       (((f >> 1) & 1) << 3) | ((f & 1) << 4);  // IOC DZC OFC UFC IXC
+  if (arm & ~state->cpu.emulated_fpsr) asm volatile("movgr2fcsr $fcsr2, $zero" ::: "memory");
+}
+
 extern "C" __attribute__((used, __visibility__("hidden"))) const void* berberis_GetDispatchAddress(
     ThreadState* state) {
   CHECK(state);
+  ReconcileHostFpFlagsBeforeGeneratedCode(state);
   if (ArePendingSignalsPresent(*state)) {
     return AsHostCode(kEntryExitGeneratedCode);
   }

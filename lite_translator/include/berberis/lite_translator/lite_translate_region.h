@@ -78,6 +78,11 @@ struct LiteTranslateParams {
   // FMA with a NaN addend and non-NM FMAX/FMIN with a NaN input keep the exact
   // path. FPSR.UFC follows host tininess-after-rounding detection.
   bool enable_native_fp = false;
+  // With enable_native_fp: native FP ops leave their exceptions in host FCSR
+  // Flags and region exits fold them into guest FPSR once, instead of reading
+  // FCSR after every operation (which serializes the FP pipeline). Invariant:
+  // host Flags never contain bits absent from guest FPSR at region entry.
+  bool enable_lazy_fpsr = false;
   // Per-artifact planning state, not serialized. Null uses bounded JIT history;
   // symbolic translation without an explicit context conservatively stays local.
   FpHelperSharingContext* fp_helper_sharing_context = nullptr;

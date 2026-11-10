@@ -112,6 +112,70 @@ bool NeedsHardwareFpEnvironment(const Region& r) {
       if (n.op == Op::kFloat && n.fp.operation != FpOperation::kToInt) return true;
   return false;
 }
+// Node shapes that NativeFloat/NativeCompare lower without an unconditional
+// exact leaf. Keep in sync with their early returns.
+bool NativeCompareShape(const Node& n) {
+  const auto& f = n.fp;
+  return f.operation == FpOperation::kCompareFlags && !f.conditional && f.lanes == 1 &&
+         (n.width == 32 || n.width == 64);
+}
+bool NativeFloatShape(const Node& n) {
+  const auto& f = n.fp;
+  if ((n.width != 32 && n.width != 64) || f.absolute || f.zero || f.pair || f.general ||
+      f.from_general || f.reduction || f.conditional || f.negate_addend)
+    return false;
+  switch (f.operation) {
+    case FpOperation::kAdd:
+    case FpOperation::kSub:
+    case FpOperation::kMul:
+    case FpOperation::kDiv:
+    case FpOperation::kSqrt:
+    case FpOperation::kMaxNum:
+    case FpOperation::kMinNum:
+    case FpOperation::kMax:
+    case FpOperation::kMin:
+    case FpOperation::kFma:
+    case FpOperation::kAbs:
+    case FpOperation::kNeg:
+      break;
+    default:
+      return false;
+  }
+  const bool unary = f.operation == FpOperation::kSqrt || f.operation == FpOperation::kAbs ||
+                     f.operation == FpOperation::kNeg;
+  if (f.indexed && unary) return false;
+  const bool vector = f.lanes > 1;
+  return !vector || f.lanes * n.width == 128 || f.lanes * n.width == 64;
+}
+// Lazy FPSR pays an FCSR save/restore around every exact leaf call, so it is
+// only profitable when no FP node in the region needs the leaf by shape.
+bool AllFloatNative(const Region& r) {
+  for (const auto& b : r.blocks)
+    for (const auto& n : b.nodes)
+      if (n.op == Op::kFloat && !NativeFloatShape(n) && !NativeCompareShape(n)) return false;
+  return true;
+}
+// True when guest code reads FPSR as data (MRS FPSR) inside the region. Lazy
+// FPSR keeps native exception bits in host Flags until a region exit, so such
+// regions keep exact per-operation FPSR instead.
+bool ObservesFpsr(const Region& r) {
+  std::vector<bool> fpsr(r.values.size(), false);
+  auto mark = [&](ValueId id) {
+    if (id != kInvalid && id < fpsr.size()) fpsr[id] = true;
+  };
+  for (const auto& b : r.blocks) {
+    mark(b.parameters[kFpsrSlot]);
+    for (const auto& n : b.nodes) {
+      mark(n.fpsr_out);
+      if (n.op == Op::kWriteFpsr) mark(n.output);
+    }
+  }
+  for (const auto& b : r.blocks)
+    for (const auto& n : b.nodes)
+      for (ValueId input : n.inputs)
+        if (input != kInvalid && input < fpsr.size() && fpsr[input]) return true;
+  return false;
+}
 bool HasAtomic(const Region& r) {
   for (const auto& b : r.blocks)
     for (const auto& n : b.nodes)
@@ -130,7 +194,7 @@ bool HasRepeatedFpPair(const Region& r) {
   }
   return false;
 }
-constexpr unsigned kFpScratchBytes = 320;
+constexpr unsigned kFpScratchBytes = 336;  // +16: lazy-FPSR FCSR save slot.
 unsigned FrameBytes(const Region& r, const NativeAllocation& plan) {
   // A small leaf with no spills, memory effects or cyclic home copies needs
   // neither private temporaries nor a recovery frame. Keep all other cases
@@ -411,6 +475,8 @@ class Emitter {
       if (seed) fp_classes_ = opt::AnalyzeFpClasses(r);
     }
     unaligned_vector_load_ = (hwcap & HWCAP_LOONGARCH_UAL) != 0;
+    lazy_fpsr_ = p.enable_native_fp && p.enable_lazy_fpsr && NeedsHardwareFpEnvironment(r) &&
+                 !ObservesFpsr(r) && AllFloatNative(r);
     lbt_arm_ = p.enable_lbt && (hwcap & HWCAP_LOONGARCH_LBT_ARM);
     lbt_x86_ = lbt_arm_ && (hwcap & HWCAP_LOONGARCH_LBT_X86);
   }
@@ -454,6 +520,7 @@ class Emitter {
           operation = LiteRuntimeOperation::kInvalidateInstructionLine;
         as_.LiOptimized(A::a2, static_cast<uint64_t>(operation));
         as_.AddiD(A::s7, A::s7, block.runtime_pc - region_.source_begin);
+        FoldHostFpFlags();
         RestoreFpEnvironment();
         if (frame_) as_.AddiD(A::sp, A::sp, frame_);
         auto* entry = params_.allow_dispatch && config::kLinkJumpsBetweenRegions
@@ -468,6 +535,7 @@ class Emitter {
         // never use it, so no activation store/reload is needed here.
         Read(*plan_.locations[block.dynamic_target], A::s7);
         Materialize(Locations(block.successors[0].arguments));
+        FoldHostFpFlags();
         RestoreFpEnvironment();
         if (frame_) as_.AddiD(A::sp, A::sp, frame_);
         IndirectDispatch(block.is_return);
@@ -576,6 +644,7 @@ class Emitter {
       as_.Li(reg, address);
   }
   void Exit(uint64_t pc, bool dispatch) {
+    FoldHostFpFlags();
     const int64_t delta = static_cast<int64_t>(pc - region_.source_begin);
     if (delta >= -2048 && delta <= 2047)
       as_.AddiD(A::s7, A::s7, delta);
@@ -1970,6 +2039,18 @@ class Emitter {
     if (output && output->kind == LocationKind::kSpill) WriteVector(*output, dst);
   }
   ValueId known_fpcr_ = kInvalid;
+  bool lazy_fpsr_ = false;
+  // Lazy FPSR: OR host FCSR Flags (I U O Z V, bits 16..20) into the guest FPSR
+  // home (IOC DZC OFC UFC IXC). Must follow Materialize on every region exit.
+  void FoldHostFpFlags() {
+    if (!lazy_fpsr_) return;
+    as_.Movfcsr2gr(A::t0);
+    as_.BitrevW(A::t0, A::t0);
+    as_.BstrpickD(A::t0, A::t0, 15, 11);
+    as_.LdWU(A::t1, A::s8, Home(kFpsrSlot));
+    as_.Or(A::t1, A::t1, A::t0);
+    as_.StW(A::t1, A::s8, Home(kFpsrSlot));
+  }
   // t0 holds the canonical ARM FPCR; t0/t1 are dedicated scratch registers.
   void SetFpEnvironment(bool entering = false) {
     as_.StW(A::t0, A::sp, FpBase() + 256);
@@ -1988,6 +2069,12 @@ class Emitter {
     // affect guest causes. Only rounding and exception enables need matching.
     as_.Andi(A::t0, A::t0, 0x31f);
     as_.Beq(A::t0, A::t1, *ready);
+    if (lazy_fpsr_) {
+      // Keep unfolded native exception Flags; replace only mode and enables.
+      as_.Movfcsr2gr(A::t0);
+      as_.BstrinsD(A::t0, A::zero, 9, 0);
+      as_.Or(A::t1, A::t1, A::t0);
+    }
     as_.Movgr2fcsr(A::t1);
     as_.Bind(ready);
   }
@@ -2542,11 +2629,8 @@ class Emitter {
   // unordered compare runs last so its Cause gives ARM's IOC rule: quiet for
   // FCMP (sNaN only), signaling for FCMPE (any NaN).
   bool NativeCompare(const Node& n, A::Label* slow) {
-    if (!params_.enable_native_fp) return false;
+    if (!params_.enable_native_fp || !NativeCompareShape(n)) return false;
     const auto& f = n.fp;
-    if (f.operation != FpOperation::kCompareFlags || f.conditional || f.lanes != 1 ||
-        (n.width != 32 && n.width != 64))
-      return false;
     const bool single = n.width == 32;
     {
       const R control = Input(n.fpcr_in, A::t1);
@@ -2579,7 +2663,9 @@ class Emitter {
       single ? as_.FcmpCunS(a, b) : as_.FcmpCunD(a, b);
     as_.Movcf2gr(A::t0);
     as_.Or(out, out, A::t0);  // | V
-    const bool status = plan_.locations[n.fpsr_out].has_value();
+    const bool status = plan_.locations[n.fpsr_out].has_value() && !lazy_fpsr_;
+    if (plan_.locations[n.fpsr_out] && lazy_fpsr_)
+      Copy(*plan_.locations[n.fpsr_in], *plan_.locations[n.fpsr_out]);
     bool merged = false;
     if (status) {
       as_.Movfcsr2gr(A::t0);
@@ -2600,11 +2686,8 @@ class Emitter {
     return true;
   }
   bool NativeFloat(const Node& n, A::Label* slow) {
-    if (!params_.enable_native_fp) return false;
+    if (!params_.enable_native_fp || !NativeFloatShape(n)) return false;
     const auto& f = n.fp;
-    if ((n.width != 32 && n.width != 64) || f.absolute || f.zero || f.pair || f.general ||
-        f.from_general || f.reduction || f.conditional || f.negate_addend)
-      return false;
     const auto op = f.operation;
     switch (op) {
       case FpOperation::kAdd:
@@ -2730,7 +2813,8 @@ class Emitter {
         UNREACHABLE();
     }
     // Cause[28:24] belongs to this single operation; capture it immediately.
-    if (!bitwise && plan_.locations[n.fpsr_out]) as_.Movfcsr2gr(A::t1);
+    // Lazy FPSR leaves it in host Flags for the region exit instead.
+    if (!bitwise && !lazy_fpsr_ && plan_.locations[n.fpsr_out]) as_.Movfcsr2gr(A::t1);
     if (plan_.locations[n.output]) {
       if (!vector && single) {
         as_.Movfr2grD(A::t0, d);
@@ -2748,7 +2832,7 @@ class Emitter {
       WriteVector(*plan_.locations[n.output], d);
     }
     if (plan_.locations[n.fpsr_out]) {
-      if (bitwise) {
+      if (bitwise || lazy_fpsr_) {
         Copy(*plan_.locations[n.fpsr_in], *plan_.locations[n.fpsr_out]);
       } else {
         as_.BitrevW(A::t1, A::t1);
@@ -2779,6 +2863,12 @@ class Emitter {
   }
   void FloatSlow(const Node& n, const Block& block) {
     const int base = FpBase();
+    if (lazy_fpsr_) {
+      // Exact leaves report their own exceptions through FPSR SSA; their host
+      // helper operations must not add Flags that a later exit would fold.
+      as_.Movfcsr2gr(A::t0);
+      as_.StD(A::t0, A::sp, base + 320);
+    }
     // Stage sources before overwriting any allocated register: destination may
     // alias any guest operand and both outputs can be independently dead/spilled.
     for (unsigned i = 0; i < 3; ++i) {
@@ -2832,6 +2922,10 @@ class Emitter {
       if (scalar_live[i]) as_.LdD(kRegisters[8 + i], A::sp, base + i * 8);
     for (unsigned i = 0; i < 8; ++i)
       if (vector_live[i]) as_.Vld(kVectorRegisters[i], A::sp, base + 64 + i * 16);
+    if (lazy_fpsr_) {
+      as_.LdD(A::t0, A::sp, base + 320);
+      as_.Movgr2fcsr(A::t0);
+    }
     if (plan_.locations[n.output]) {
       if (n.fp.general) {
         as_.LdD(A::t0, A::sp, base + 240);
@@ -3183,6 +3277,8 @@ class Emitter {
     R dst = output && output->kind == LocationKind::kGpr ? Physical(output->index) : A::t0;
     if (n.op == Op::kWriteFpcr || n.op == Op::kWriteFpsr) {
       Read(*plan_.locations[n.inputs[0]], dst);
+      // The written value replaces guest FPSR; unfolded host bits are stale.
+      if (n.op == Op::kWriteFpsr && lazy_fpsr_) as_.Movgr2fcsrStatus(A::zero);
     } else if (n.op == Op::kBarrier) {
       if (n.shift == 2)
         as_.Ibar(0);

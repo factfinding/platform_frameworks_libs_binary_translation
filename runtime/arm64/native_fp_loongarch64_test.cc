@@ -131,15 +131,21 @@ __uint128_t Vector(bool single) {
 bool IsDouble(const char* name) {
   return strstr(name, " d0") || strstr(name, " d1") || strstr(name, ".2d") || strstr(name, ".d[");
 }
-size_t Compile(uint32_t word, bool native_fp, MachineCode& code, std::vector<uint32_t>& words) {
+size_t CompileWords(const std::vector<uint32_t>& body,
+                    bool native_fp,
+                    bool lazy_fpsr,
+                    MachineCode& code,
+                    std::vector<uint32_t>& words) {
   InitHostEntries();
-  words = {word, 0xd503201f, 0xd503201f, 0xd503201f};
+  words = body;
+  for (unsigned i = 0; i < 3; ++i) words.push_back(0xd503201f);
   LiteTranslateParams p;
   p.allow_dispatch = false;
   p.enable_integer_ir = true;
   p.enable_unified_native = true;
   p.enable_forward_links = true;
   p.enable_native_fp = native_fp;
+  p.enable_lazy_fpsr = lazy_fpsr;
   // Shared-helper sharing depends on process history (first sighting stays
   // local), which would bias the size comparison by compile order.
   p.enable_shared_fp_helpers = false;
@@ -152,13 +158,20 @@ size_t Compile(uint32_t word, bool native_fp, MachineCode& code, std::vector<uin
   EXPECT_EQ(m.unified_native_regions, 1u);
   return code.install_size();
 }
+size_t Compile(uint32_t word, bool native_fp, MachineCode& code, std::vector<uint32_t>& words,
+               bool lazy_fpsr = false) {
+  return CompileWords({word}, native_fp, lazy_fpsr, code, words);
+}
 void Execute(HostCodeAddr code, const std::vector<uint32_t>& words, ThreadState& state) {
+  // ExecuteGuest/GetDispatchAddress reconcile host Flags with guest FPSR before
+  // generated code runs; test-framework FP code may leave arbitrary Flags.
+  asm volatile("movgr2fcsr $fcsr2, $zero" ::: "memory");
   state.cpu.insn_addr = ToGuestAddr(words.data());
   SetResidence(state, kOutsideGeneratedCode);
   berberis_RunGeneratedCode(&state, AsHostCode(code));
 }
 
-TEST(NativeFpTest, MatchesExactPathExceptDocumentedUfc) {
+void MatchesExactPath(bool lazy_fpsr) {
   // RN, RP, RM, RZ use the native path; FZ, DN, AH and FZ|DN must fall back.
   constexpr uint32_t kFpcr[] = {0,         0x00400000, 0x00800000, 0x00c00000,
                                 0x01000000, 0x02000000, 0x00000002, 0x03000000};
@@ -168,7 +181,7 @@ TEST(NativeFpTest, MatchesExactPathExceptDocumentedUfc) {
     SCOPED_TRACE(form.name);
     MachineCode native_code, exact_code;
     std::vector<uint32_t> native_words, exact_words;
-    const size_t native_size = Compile(form.word, true, native_code, native_words);
+    const size_t native_size = Compile(form.word, true, native_code, native_words, lazy_fpsr);
     const size_t exact_size = Compile(form.word, false, exact_code, exact_words);
     native_bytes += native_size;
     exact_bytes += exact_size;
@@ -211,22 +224,80 @@ TEST(NativeFpTest, MatchesExactPathExceptDocumentedUfc) {
       }
     }
   }
-  RecordProperty("native_bytes", native_bytes);
-  RecordProperty("exact_bytes", exact_bytes);
-  RecordProperty("ufc_only_differences", ufc_only);
-  RecordProperty("executions", executions);
+  ::testing::Test::RecordProperty("native_bytes", native_bytes);
+  ::testing::Test::RecordProperty("exact_bytes", exact_bytes);
+  ::testing::Test::RecordProperty("ufc_only_differences", ufc_only);
+  ::testing::Test::RecordProperty("executions", executions);
   printf("NATIVE_FP forms=%zu executions=%llu ufc_only=%llu bytes native=%zu exact=%zu\n",
          std::size(kForms), (unsigned long long)executions, (unsigned long long)ufc_only,
          native_bytes, exact_bytes);
 }
 
+TEST(NativeFpTest, MatchesExactPathExceptDocumentedUfc) { MatchesExactPath(false); }
+TEST(NativeFpTest, LazyFpsrMatchesExactPathExceptDocumentedUfc) { MatchesExactPath(true); }
+
+// Multi-instruction regions: lazy FPSR must accumulate exceptions across
+// operations, honor MSR FPSR clearing and MSR FPCR mode changes inside the
+// region, and keep exact per-operation FPSR where MRS FPSR observes it.
+TEST(NativeFpTest, LazyFpsrSequencesMatchExactPath) {
+  const std::vector<std::vector<uint32_t>> sequences = {
+      {0x1e222820, 0x1e220803, 0x1e251824, 0x1e21c0e6},  // fadd, fmul, fdiv, fsqrt
+      {0x1e222820, 0xd51b443f, 0x1e220803},              // fadd, msr fpsr xzr, fmul
+      {0x1e222820, 0xd53b4420, 0x1e220803},              // fadd, mrs x0 fpsr, fmul
+      {0x1e222820, 0xd51b4401, 0x1e220803, 0x1e251824},  // fadd, msr fpcr x1, fmul, fdiv
+      {0x4e22cc28, 0x1e222030, 0x1e6b2949},              // fmla 4s, fcmpe, fadd d
+  };
+  uint64_t ufc_only = 0;
+  for (unsigned index = 0; index < sequences.size(); ++index) {
+    SCOPED_TRACE(testing::Message() << "sequence " << index);
+    MachineCode lazy_code, exact_code;
+    std::vector<uint32_t> lazy_words, exact_words;
+    CompileWords(sequences[index], true, true, lazy_code, lazy_words);
+    CompileWords(sequences[index], false, false, exact_code, exact_words);
+    ScopedExecRegion lazy(&lazy_code), exact(&exact_code);
+    g_rng = 0x51ED270B ^ index;
+    for (unsigned i = 0; i < 20000; ++i) {
+      ThreadState expected{}, actual{};
+      for (unsigned reg = 0; reg < 12; ++reg) expected.cpu.v[reg] = Vector(reg != 9 && reg < 10);
+      expected.cpu.v[10] = Vector(false);
+      expected.cpu.v[11] = Vector(false);
+      // MSR FPCR source: RN/RP/RM/RZ, occasionally FZ to force the exact path.
+      constexpr uint32_t kModes[] = {0, 0x00400000, 0x00800000, 0x00c00000, 0x01000000};
+      expected.cpu.x[1] = kModes[Next() % std::size(kModes)];
+      expected.cpu.flags = 0xb;
+      expected.cpu.emulated_fpsr = (i & 1) ? 0x08000010u : 0;
+      actual.cpu = expected.cpu;
+      Execute(exact.GetHostCodeAddr(), exact_words, expected);
+      Execute(lazy.GetHostCodeAddr(), lazy_words, actual);
+      for (unsigned reg = 0; reg < 12; ++reg)
+        ASSERT_TRUE(actual.cpu.v[reg] == expected.cpu.v[reg]) << "v" << reg << " sample " << i;
+      ASSERT_EQ(actual.cpu.x[0], expected.cpu.x[0]) << "MRS FPSR value, sample " << i;
+      ASSERT_EQ(actual.cpu.flags, expected.cpu.flags);
+      ASSERT_EQ(actual.cpu.cached_fpcr, expected.cpu.cached_fpcr);
+      const uint32_t diff = actual.cpu.emulated_fpsr ^ expected.cpu.emulated_fpsr;
+      ASSERT_EQ(diff & ~0x8u, 0u) << std::hex << "exact=" << expected.cpu.emulated_fpsr
+                                  << " lazy=" << actual.cpu.emulated_fpsr << " sample " << std::dec
+                                  << i;
+      ufc_only += diff != 0;
+    }
+  }
+  RecordProperty("ufc_only_differences", ufc_only);
+  printf("LAZY_FPSR_SEQUENCES ufc_only=%llu\n", (unsigned long long)ufc_only);
+}
+
 TEST(NativeFpTest, DisabledByDefaultAndKeyedSeparately) {
   LiteTranslateParams p;
   EXPECT_FALSE(p.enable_native_fp);
+  EXPECT_FALSE(p.enable_lazy_fpsr);
   // Persistent JIT records and AOT artifacts must not mix native/exact code.
   bool keyed = false;
-  for (auto member : kLiteCodegenOptions) keyed |= member == &LiteTranslateParams::enable_native_fp;
+  bool lazy_keyed = false;
+  for (auto member : kLiteCodegenOptions) {
+    keyed |= member == &LiteTranslateParams::enable_native_fp;
+    lazy_keyed |= member == &LiteTranslateParams::enable_lazy_fpsr;
+  }
   EXPECT_TRUE(keyed);
+  EXPECT_TRUE(lazy_keyed);
 }
 
 }  // namespace

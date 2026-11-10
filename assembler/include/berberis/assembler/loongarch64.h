@@ -553,6 +553,8 @@ class Assembler : public AssemblerBase {
   }
   void Movfcsr2gr(Register rd) { Emit32(0x0114c800 | EncodeRd(rd)); }
   void Movgr2fcsr(Register rj) { Emit32(0x0114c000 | EncodeRj(rj)); }
+  // $fcsr2 aliases only Cause and Flags; rounding mode and enables are kept.
+  void Movgr2fcsrStatus(Register rj) { Emit32(0x0114c002 | EncodeRj(rj)); }
   void FcvtDS(SimdRegister fd, SimdRegister fj) {
     Emit32(0x0119'2400 | EncodeVj(fj) | EncodeVd(fd));
   }

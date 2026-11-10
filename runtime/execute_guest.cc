@@ -27,6 +27,10 @@
 
 namespace berberis {
 
+#if defined(__loongarch__)
+void ReconcileHostFpFlagsBeforeGeneratedCode(ThreadState* state);
+#endif
+
 void ExecuteGuest(ThreadState* state) {
   CHECK(state);
   GuestThread* thread = GetGuestThread(*state);
@@ -58,6 +62,9 @@ void ExecuteGuest(ThreadState* state) {
       TRACE("RunGeneratedCode @ 0x%zx", pc);
     }
 
+#if defined(__loongarch__)
+    ReconcileHostFpFlagsBeforeGeneratedCode(state);
+#endif
     // ATTENTION: this should be the only place to run translated code!
     berberis_RunGeneratedCode(state, AsHostCode(code));
   }

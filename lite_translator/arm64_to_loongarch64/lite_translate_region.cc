@@ -972,6 +972,7 @@ class LiteTranslator {
         x_register_usage_(x_register_usage),
         block_start_pc_(start_pc) {
     symbolic_references_ = context && context->symbolic_references;
+    lazy_fpsr_ = context && context->enable_lazy_fpsr;
     if (enable_lbt) {
       // HWCAP includes kernel support for saving/restoring LBT state. Do not
       // infer support from the CPU model or emit LBT on an unsupported host.
@@ -5706,10 +5707,11 @@ class LiteTranslator {
     // already have the saved control/flags/cause after the last operation.
     // Only rounding mode and enables matter to later code; sticky Flags and
     // Cause are not guest state, so ignore differences confined to them.
+    // Lazy FPSR folds host Flags into guest FPSR, so restore them exactly.
     auto* restored = as_.MakeLabel();
     as_.Movfcsr2gr(Assembler::t0);
     as_.Xor(Assembler::t0, Assembler::t0, Assembler::a3);
-    as_.Andi(Assembler::t0, Assembler::t0, 0x31f);
+    if (!lazy_fpsr_) as_.Andi(Assembler::t0, Assembler::t0, 0x31f);
     as_.Beqz(Assembler::t0, *restored);
     as_.Movgr2fcsr(Assembler::a3);
     as_.Bind(restored);
@@ -10954,6 +10956,8 @@ class LiteTranslator {
   bool enable_guest_memory_;
   bool allow_dispatch_;
   bool symbolic_references_ = false;
+  // Lazy FPSR: Lite helpers must not leave spurious host Flags behind.
+  bool lazy_fpsr_ = false;
   bool lbt_arm_ = false;
   bool lbt_x86_ = false;
   bool lbt_flag_spans_ = false;
