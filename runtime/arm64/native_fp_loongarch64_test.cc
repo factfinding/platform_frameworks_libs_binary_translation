@@ -102,6 +102,33 @@ constexpr Form kForms[] = {
     {"ucvtf d0, w1", 0x1e630020},
     {"fcvt d0, s1", 0x1e22c020},
     {"fcvt s0, d1", 0x1e624020},
+    {"fcvtzu w0, s1", 0x1e390020},
+    {"fcvtzu x0, d1", 0x9e790020},
+    {"fcvtzs v0.4s, v1.4s", 0x4ea1b820},
+    {"fcvtzs v0.2d, v1.2d", 0x4ee1b820},
+    {"fcvtzs v0.2s, v1.2s", 0x0ea1b820},
+    {"fcvtns v0.4s, v1.4s", 0x4e21a820},
+    {"fcvtms v0.2d, v1.2d", 0x4e61b820},
+    {"fcvtzu v0.4s, v1.4s", 0x6ea1b820},
+    {"fcvtzu v0.2d, v1.2d", 0x6ee1b820},
+    {"scvtf v0.4s, v1.4s", 0x4e21d820},
+    {"scvtf v0.2d, v1.2d", 0x4e61d820},
+    {"scvtf v0.2s, v1.2s", 0x0e21d820},
+    {"ucvtf v0.4s, v1.4s", 0x6e21d820},
+    {"ucvtf v0.2d, v1.2d", 0x6e61d820},
+    {"fcvtzs s0, s1", 0x5ea1b820},
+    {"scvtf d0, d1", 0x5e61d820},
+    {"faddp v0.4s, v1.4s, v2.4s", 0x6e22d420},
+    {"faddp v0.2d, v1.2d, v2.2d", 0x6e62d420},
+    {"faddp v0.2s, v1.2s, v2.2s", 0x2e22d420},
+    {"faddp s0, v1.2s", 0x7e30d820},
+    {"faddp d0, v1.2d", 0x7e70d820},
+    {"fmaxnmp v0.4s, v1.4s, v2.4s", 0x6e22c420},
+    {"fminp v0.2d, v1.2d, v2.2d", 0x6ee2f420},
+    {"fmaxp s0, v1.2s", 0x7e30f820},
+    {"fmaxnmv s0, v1.4s", 0x6e30c820},
+    {"fminv s0, v1.4s", 0x6eb0f820},
+    {"fmaxv s0, v1.4s", 0x6e30f820},
 };
 
 uint64_t g_rng;
@@ -155,8 +182,9 @@ __uint128_t Vector(bool single) {
   return v;
 }
 bool IsDouble(const char* name) {
-  if (strstr(name, "cvtf") || strstr(name, "fcvt ")) return strstr(name, ", d1") != nullptr;
-  return strstr(name, " d0") || strstr(name, " d1") || strstr(name, ".2d") || strstr(name, ".d[");
+  if (strstr(name, ".2d") || strstr(name, ".d[")) return true;
+  if (strstr(name, "fcvt ") || strstr(name, "cvtf")) return strstr(name, ", d1") != nullptr;
+  return strstr(name, " d0") || strstr(name, " d1");
 }
 // Integer operands for SCVTF/UCVTF: edge values and mixed magnitudes.
 uint64_t IntegerValue() {

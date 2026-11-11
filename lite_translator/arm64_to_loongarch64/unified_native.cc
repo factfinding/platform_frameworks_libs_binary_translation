@@ -152,22 +152,57 @@ bool NativeFloatShape(const Node& n) {
 // Scalar conversions lowered by NativeConvert. ARM rounding 0..3 (N, P, M, Z)
 // maps to ftintrne/rp/rm/rz; ties-away (4), fixed-point, vector and unsigned
 // results stay exact. UCVTF only for 32-bit sources (exact via int64).
+// Lanes of a full 128-bit vector, a 64-bit vector, or a scalar SIMD element.
+bool LaneShape(const FpDescriptor& f, unsigned width) {
+  return f.lanes == 1 || f.lanes * width == 128 || f.lanes * width == 64;
+}
 bool NativeConvertShape(const Node& n) {
   const auto& f = n.fp;
-  if (f.lanes != 1 || f.fractional || f.high || f.pair || f.reduction || f.indexed ||
-      f.conditional || f.absolute || f.zero || f.negate_addend || (n.width != 32 && n.width != 64))
+  if (f.fractional || f.high || f.pair || f.reduction || f.indexed || f.conditional ||
+      f.absolute || f.zero || f.negate_addend || (n.width != 32 && n.width != 64))
     return false;
   switch (f.operation) {
     case FpOperation::kToInt:
-      return f.general && !f.uns && f.rounding <= 3 && (f.int_width == 32 || f.int_width == 64);
+      if (f.general) {
+        // To W/X: signed with ARM rounding 0..3; unsigned truncation for the
+        // same-width forms provided by LSX (W from S, X from D).
+        if (f.lanes != 1 || (f.int_width != 32 && f.int_width != 64)) return false;
+        return f.uns ? f.rounding == 3 && f.int_width == n.width : f.rounding <= 3;
+      }
+      // SIMD forms keep the lane width; LSX has unsigned truncation only.
+      return LaneShape(f, n.width) && f.int_width == n.width &&
+             (f.uns ? f.rounding == 3 : f.rounding <= 3);
     case FpOperation::kFromInt:
-      return f.from_general && !f.general && (f.int_width == 32 || f.int_width == 64) &&
-             (!f.uns || f.int_width == 32);
+      if (f.from_general)
+        return f.lanes == 1 && !f.general && (f.int_width == 32 || f.int_width == 64) &&
+               (!f.uns || f.int_width == 32);
+      return !f.general && LaneShape(f, n.width);
     case FpOperation::kConvert:
-      return (n.width == 32 && f.output_width == 64) || (n.width == 64 && f.output_width == 32);
+      return f.lanes == 1 &&
+             ((n.width == 32 && f.output_width == 64) || (n.width == 64 && f.output_width == 32));
     default:
       return false;
   }
+}
+// Pairwise (FADDP/FMAX[NM]P/FMIN[NM]P, vector or scalar) and the 4S tree
+// reductions (FMAX[NM]V/FMIN[NM]V): even/odd lanes in ARM operand order.
+bool NativePairShape(const Node& n) {
+  const auto& f = n.fp;
+  if (!(f.pair || f.reduction) || f.absolute || f.zero || f.indexed || f.general ||
+      f.from_general || f.conditional || f.negate_addend || (n.width != 32 && n.width != 64))
+    return false;
+  switch (f.operation) {
+    case FpOperation::kAdd:
+    case FpOperation::kMax:
+    case FpOperation::kMin:
+    case FpOperation::kMaxNum:
+    case FpOperation::kMinNum:
+      break;
+    default:
+      return false;
+  }
+  if (f.reduction) return n.width == 32 && f.operation != FpOperation::kAdd;
+  return f.lanes == 1 || f.lanes * n.width == 128 || (n.width == 32 && f.lanes == 2);
 }
 // Lazy FPSR pays an FCSR save/restore around every exact leaf call, so it is
 // only profitable when no FP node in the region needs the leaf by shape.
@@ -175,7 +210,7 @@ bool AllFloatNative(const Region& r) {
   for (const auto& b : r.blocks)
     for (const auto& n : b.nodes)
       if (n.op == Op::kFloat && !NativeFloatShape(n) && !NativeCompareShape(n) &&
-          !NativeConvertShape(n))
+          !NativeConvertShape(n) && !NativePairShape(n))
         return false;
   return true;
 }
@@ -2727,11 +2762,60 @@ class Emitter {
     // Results stay in vr3 until FPSR is written: the GPR output, the FPSR
     // output and the dying integer/FPSR inputs may share registers.
     const V d = A::vr3;
-    unsigned result_width = 0;  // FP result width; 0 for an integer result.
-    if (f.operation == FpOperation::kToInt) {
-      static constexpr unsigned kMode[] = {3, 1, 0, 2};  // N, P, M, Z -> rne, rp, rm, rz
+    unsigned result_width = 0;  // FP/SIMD result width; 0 for a GPR integer result.
+    const bool double_lanes = n.width == 64;
+    static constexpr unsigned kMode[] = {3, 1, 0, 2};  // N, P, M, Z -> rne, rp, rm, rz
+    const bool simd = (f.operation == FpOperation::kToInt && !f.general) ||
+                      (f.operation == FpOperation::kFromInt && !f.from_general);
+    const bool half_vector = simd && f.lanes > 1 && f.lanes * n.width == 64;
+    if (simd) {
+      V in = VectorInput(n.inputs[0], A::vr0);
+      if (half_vector) {
+        as_.VbsllV(A::vr0, in, 8);
+        as_.VbsrlV(A::vr0, A::vr0, 8);
+        in = A::vr0;
+      } else if (f.lanes == 1) {
+        // Scalar SIMD form through a vector instruction: other lanes would
+        // raise their own exceptions, so convert only the low element.
+        as_.VbsllV(A::vr0, in, 16 - n.width / 8);
+        as_.VbsrlV(A::vr0, A::vr0, 16 - n.width / 8);
+        in = A::vr0;
+      }
+      if (f.operation == FpOperation::kToInt) {
+        if (f.uns) {
+          // LSX raises invalid for (-1, 0); ARM gives 0 with only inexact.
+          // Any negative lane (including -0) takes the exact path.
+          double_lanes ? as_.VsrliD(A::vr1, in, 63) : as_.VsrliW(A::vr1, in, 31);
+          as_.VsetnezV(0, A::vr1);
+          as_.Movcf2gr(A::t0, 0);
+          as_.Bnez(A::t0, *slow);
+          as_.VftintrzUnsigned(double_lanes, d, in);
+        } else {
+          as_.VftintRounded(kMode[f.rounding], double_lanes, d, in);
+        }
+      } else if (f.uns) {
+        double_lanes ? as_.VffintDLu(d, in) : as_.VffintSWu(d, in);
+      } else {
+        double_lanes ? as_.VffintDL(d, in) : as_.VffintSW(d, in);
+      }
+      result_width = f.lanes == 1 ? n.width : half_vector ? 1 : 128;
+    } else if (f.operation == FpOperation::kToInt) {
       const V in = VectorInput(n.inputs[0], A::vr0);
-      as_.FtintRounded(kMode[f.rounding], f.int_width == 64, n.width == 64, d, in);
+      if (f.uns) {
+        // Negative inputs (including -0) take the exact path; see above.
+        as_.Movfr2grD(A::t0, in);
+        if (double_lanes)
+          as_.SrliD(A::t0, A::t0, 63);
+        else
+          as_.BstrpickD(A::t0, A::t0, 31, 31);
+        as_.Bnez(A::t0, *slow);
+        // Convert only the scalar element; other lanes would raise flags.
+        as_.VbsllV(A::vr0, in, 16 - n.width / 8);
+        as_.VbsrlV(A::vr0, A::vr0, 16 - n.width / 8);
+        as_.VftintrzUnsigned(double_lanes, d, A::vr0);
+      } else {
+        as_.FtintRounded(kMode[f.rounding], f.int_width == 64, double_lanes, d, in);
+      }
     } else if (f.operation == FpOperation::kFromInt) {
       // from_general operands are W/X values lifted into a V128 value.
       const V in = VectorInput(n.inputs[0], A::vr0);
@@ -2781,10 +2865,125 @@ class Emitter {
           as_.BstrpickD(A::t0, A::t0, 31, 0);
           as_.VxorV(d, d, d);
           as_.Vinsgr2vrD(d, A::t0, 0);
-        } else {
-          as_.Vinsgr2vrD(d, A::zero, 1);
+        } else if (result_width == 64 || result_width == 1) {
+          as_.Vinsgr2vrD(d, A::zero, 1);  // scalar D or a 64-bit vector
         }
         WriteVector(*output, d);
+      }
+    }
+    return true;
+  }
+  bool NativePairwise(const Node& n, A::Label* slow) {
+    if (!params_.enable_native_fp || !NativePairShape(n)) return false;
+    const auto& f = n.fp;
+    {
+      const R control = Input(n.fpcr_in, A::t1);
+      as_.RotriW(A::t0, control, 24);
+      as_.Andi(A::t0, A::t0, 0x703);
+      as_.Bnez(A::t0, *slow);
+    }
+    EnsureFpEnvironment(n.fpcr_in);
+    const bool single = n.width == 32;
+    const auto op = f.operation;
+    const bool nan_guard = op == FpOperation::kMax || op == FpOperation::kMin;
+    auto vector_op = [&](V dst, V a, V b) {
+      if (op == FpOperation::kAdd)
+        single ? as_.VfaddS(dst, a, b) : as_.VfaddD(dst, a, b);
+      else if (op == FpOperation::kMax || op == FpOperation::kMaxNum)
+        single ? as_.VfmaxS(dst, a, b) : as_.VfmaxD(dst, a, b);
+      else
+        single ? as_.VfminS(dst, a, b) : as_.VfminD(dst, a, b);
+    };
+    auto scalar_op = [&](V dst, V a, V b) {
+      if (op == FpOperation::kAdd)
+        single ? as_.FaddS(dst, a, b) : as_.FaddD(dst, a, b);
+      else if (op == FpOperation::kMax || op == FpOperation::kMaxNum)
+        single ? as_.FmaxS(dst, a, b) : as_.FmaxD(dst, a, b);
+      else
+        single ? as_.FminS(dst, a, b) : as_.FminD(dst, a, b);
+    };
+    auto vector_guard = [&](V a, V b) {
+      if (!nan_guard) return;
+      single ? as_.VfcmpCunS(A::vr4, a, b) : as_.VfcmpCunD(A::vr4, a, b);
+      as_.VsetnezV(0, A::vr4);
+      as_.Movcf2gr(A::t0, 0);
+      as_.Bnez(A::t0, *slow);
+    };
+    const bool status = plan_.locations[n.fpsr_out].has_value() && !lazy_fpsr_;
+    const V d = A::vr3;
+    const V a = VectorInput(n.inputs[0], A::vr0);
+    unsigned zero_from = 128;  // Result bits above this are zero.
+    if (f.reduction) {
+      // max(max(e0,e1), max(e2,e3)); duplicated lanes raise identical flags.
+      as_.VpickevW(A::vr1, a, a);
+      as_.VpickodW(A::vr2, a, a);
+      vector_guard(A::vr1, A::vr2);
+      vector_op(A::vr1, A::vr1, A::vr2);
+      if (status) as_.Movfcsr2gr(A::t1);
+      as_.VbsrlV(A::vr2, A::vr1, 4);
+      scalar_op(d, A::vr1, A::vr2);
+      zero_from = 32;
+    } else if (f.lanes == 1) {
+      // Scalar pair of the low two lanes.
+      as_.VbsrlV(A::vr1, a, n.width / 8);
+      if (nan_guard) {
+        single ? as_.FcmpCunS(a, A::vr1) : as_.FcmpCunD(a, A::vr1);
+        as_.Movcf2gr(A::t0);
+        as_.Bnez(A::t0, *slow);
+      }
+      scalar_op(d, a, A::vr1);
+      zero_from = n.width;
+    } else {
+      const V b = VectorInput(n.inputs[1], A::vr1);
+      if (single && f.lanes == 2) {
+        // 2S: [n0,n1,m0,m1] -> [n0+n1, m0+m1], upper half zero.
+        as_.VilvlD(A::vr2, b, a);
+        as_.VpickevW(A::vr0, A::vr2, A::vr2);
+        as_.VpickodW(A::vr1, A::vr2, A::vr2);
+        zero_from = 64;
+      } else if (single) {
+        as_.VpickevW(A::vr2, b, a);
+        as_.VpickodW(A::vr1, b, a);
+        as_.VorV(A::vr0, A::vr2, A::vr2);
+      } else {
+        as_.VpickevD(A::vr2, b, a);
+        as_.VpickodD(A::vr1, b, a);
+        as_.VorV(A::vr0, A::vr2, A::vr2);
+      }
+      vector_guard(A::vr0, A::vr1);
+      vector_op(d, A::vr0, A::vr1);
+    }
+    // Union of the Causes of every host FP operation above (eager FPSR).
+    if (status) {
+      if (f.reduction) {
+        as_.Movfcsr2gr(A::t0);
+        as_.Or(A::t1, A::t1, A::t0);
+      } else {
+        as_.Movfcsr2gr(A::t1);
+      }
+    }
+    if (plan_.locations[n.output]) {
+      if (zero_from == 32) {
+        as_.Movfr2grD(A::t0, d);
+        as_.BstrpickD(A::t0, A::t0, 31, 0);
+        as_.VxorV(d, d, d);
+        as_.Vinsgr2vrD(d, A::t0, 0);
+      } else if (zero_from == 64) {
+        as_.Vinsgr2vrD(d, A::zero, 1);
+      }
+      WriteVector(*plan_.locations[n.output], d);
+    }
+    if (plan_.locations[n.fpsr_out]) {
+      if (lazy_fpsr_) {
+        Copy(*plan_.locations[n.fpsr_in], *plan_.locations[n.fpsr_out]);
+      } else {
+        as_.BitrevW(A::t1, A::t1);
+        as_.BstrpickD(A::t1, A::t1, 7, 3);
+        const R previous = Input(n.fpsr_in, A::t0);
+        const auto& location = *plan_.locations[n.fpsr_out];
+        const R fpsr = location.kind == LocationKind::kGpr ? Physical(location.index) : A::t1;
+        as_.Or(fpsr, A::t1, previous);
+        Write(location, fpsr);
       }
     }
     return true;
@@ -2965,7 +3164,8 @@ class Emitter {
   void Float(const Node& n, const Block& block) {
     auto* done = as_.MakeLabel();
     auto* slow = as_.MakeLabel();
-    const bool fast = NativeCompare(n, slow) || NativeConvert(n, slow) || NativeFloat(n, slow) ||
+    const bool fast = NativeCompare(n, slow) || NativeConvert(n, slow) ||
+                      NativePairwise(n, slow) || NativeFloat(n, slow) ||
                       ScalarToIntFast(n, *done, slow) ||
                       ScalarMinMaxFast(n, slow) ||
                       VectorFloatFast(n, slow) || ScalarFloatFast(n, slow);

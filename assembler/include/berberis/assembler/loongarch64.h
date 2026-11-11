@@ -605,6 +605,16 @@ class Assembler : public AssemblerBase {
     Emit32(0x011a'0000 | (mode << 14) | (long_result ? 0x2000 : 0) |
            (double_source ? 0x800 : 0x400) | EncodeVj(fj) | EncodeVd(fd));
   }
+  // vftint{rm,rp,rz,rne}.{w.s,l.d}: mode 0=rm, 1=rp, 2=rz, 3=rne.
+  void VftintRounded(unsigned mode, bool double_lanes, SimdRegister vd, SimdRegister vj) {
+    CHECK_LT(mode, 4u);
+    static constexpr uint32_t kMode[] = {0x3800, 0x4000, 0x4800, 0x5000};
+    Emit32(0x729e'0000 | kMode[mode] | (double_lanes ? 0x400 : 0) | EncodeVj(vj) | EncodeVd(vd));
+  }
+  // vftintrz.{wu.s,lu.d}: unsigned truncation.
+  void VftintrzUnsigned(bool double_lanes, SimdRegister vd, SimdRegister vj) {
+    Emit32(0x729e'7000 | (double_lanes ? 0x400 : 0) | EncodeVj(vj) | EncodeVd(vd));
+  }
   void FcmpSunS(SimdRegister fj, SimdRegister fk) {
     Emit32(0x0c14'8000 | EncodeVk(fk) | EncodeVj(fj));
   }
