@@ -129,8 +129,78 @@ struct CachedHostCall {
 };
 // Bounded per-thread storage; collisions fall back to the authoritative map.
 thread_local std::array<CachedHostCall, 64> g_cached_host_calls;
+// Minimal setjmp/longjmp for host-call fault recovery. Saves exactly the
+// LP64D callee-saved state of the calling frame (ra, sp, fp, s0-s8, fs0-fs7).
+// Like sigsetjmp(..., 0) it does not touch the signal mask; unlike bionic's it
+// has no cookie/mangling work, which made sigsetjmp ~25% of a host call.
+struct HostCallJmpBuf {
+  uint64_t regs[20];
+};
+extern "C" int berberis_HostCallSetjmp(HostCallJmpBuf* buffer) __attribute__((returns_twice));
+extern "C" [[noreturn]] void berberis_HostCallLongjmp(HostCallJmpBuf* buffer);
+asm(R"(
+  .text
+  .p2align 2
+  .globl berberis_HostCallSetjmp
+  .hidden berberis_HostCallSetjmp
+  .type berberis_HostCallSetjmp, @function
+berberis_HostCallSetjmp:
+  st.d $ra, $a0, 0
+  st.d $sp, $a0, 8
+  st.d $fp, $a0, 16
+  st.d $s0, $a0, 24
+  st.d $s1, $a0, 32
+  st.d $s2, $a0, 40
+  st.d $s3, $a0, 48
+  st.d $s4, $a0, 56
+  st.d $s5, $a0, 64
+  st.d $s6, $a0, 72
+  st.d $s7, $a0, 80
+  st.d $s8, $a0, 88
+  fst.d $fs0, $a0, 96
+  fst.d $fs1, $a0, 104
+  fst.d $fs2, $a0, 112
+  fst.d $fs3, $a0, 120
+  fst.d $fs4, $a0, 128
+  fst.d $fs5, $a0, 136
+  fst.d $fs6, $a0, 144
+  fst.d $fs7, $a0, 152
+  move $a0, $zero
+  jr $ra
+  .size berberis_HostCallSetjmp, .-berberis_HostCallSetjmp
+
+  .p2align 2
+  .globl berberis_HostCallLongjmp
+  .hidden berberis_HostCallLongjmp
+  .type berberis_HostCallLongjmp, @function
+berberis_HostCallLongjmp:
+  fld.d $fs0, $a0, 96
+  fld.d $fs1, $a0, 104
+  fld.d $fs2, $a0, 112
+  fld.d $fs3, $a0, 120
+  fld.d $fs4, $a0, 128
+  fld.d $fs5, $a0, 136
+  fld.d $fs6, $a0, 144
+  fld.d $fs7, $a0, 152
+  ld.d $ra, $a0, 0
+  ld.d $sp, $a0, 8
+  ld.d $fp, $a0, 16
+  ld.d $s0, $a0, 24
+  ld.d $s1, $a0, 32
+  ld.d $s2, $a0, 40
+  ld.d $s3, $a0, 48
+  ld.d $s4, $a0, 56
+  ld.d $s5, $a0, 64
+  ld.d $s6, $a0, 72
+  ld.d $s7, $a0, 80
+  ld.d $s8, $a0, 88
+  addi.w $a0, $zero, 1
+  jr $ra
+  .size berberis_HostCallLongjmp, .-berberis_HostCallLongjmp
+)");
+
 struct HostCallRecovery {
-  sigjmp_buf jump;
+  HostCallJmpBuf jump;
   HostSigset mask;
   bool mask_captured;
 };
@@ -207,7 +277,8 @@ void RunHostCallFromGuest(ThreadState* state) {
   // A synchronous fault in a proxied host function has no generated-code
   // recovery PC.  Establish a per-thread escape point so HandleHostSignal can
   // abort the host transaction without terminating the process.
-  HostCallRecovery recovery;
+  // Fully assigned before use; avoid -ftrivial-auto-var-init zeroing per call.
+  [[clang::uninitialized]] HostCallRecovery recovery;
   HostCallRecovery* previous_recovery = g_host_call_fault_recovery;
   // A query (new_set == nullptr) is unfiltered by both bionic and sigchain.
   // Avoid their interposition/TLS path on every native call, but still read
@@ -215,7 +286,7 @@ void RunHostCallFromGuest(ThreadState* state) {
   // Keep the public jump-buffer ABI; never patch libc's private buffer layout.
   recovery.mask_captured = !call.mask_neutral;
   if (recovery.mask_captured) QueryHostMask(&recovery.mask);
-  if (sigsetjmp(recovery.jump, 0) != 0) {
+  if (berberis_HostCallSetjmp(&recovery.jump) != 0) {
     g_host_call_fault_recovery = previous_recovery;
     // The native proxy call was unwound, so it cannot be retried at the guest
     // wrapper address.  Resume its caller and retain x0 as the compatibility
@@ -269,7 +340,7 @@ bool IsHostCallFaultRecoveryActive() {
       recovery->mask_captured ? &recovery->mask : &static_cast<ucontext_t*>(context)->uc_sigmask;
   sigprocmask(SIG_SETMASK, mask, nullptr);
   NoteHostSignalMaskChange();
-  siglongjmp(recovery->jump, 1);
+  berberis_HostCallLongjmp(&recovery->jump);
 }
 #endif
 
