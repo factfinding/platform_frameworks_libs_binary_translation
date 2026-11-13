@@ -37,6 +37,10 @@ struct SignalScope {
   sigset_t mask{};
   struct sigaction previous{};
   SignalScope() {
+    // These cases describe the default contract with the mask cache off. A
+    // device may enable berberis.host_mask_cache persistently; the cache test
+    // below opts in explicitly.
+    SetHostMaskCacheForTesting(false, false);
     sigprocmask(SIG_SETMASK, nullptr, &mask);
     struct sigaction action{};
     action.sa_sigaction = FaultSignal;
