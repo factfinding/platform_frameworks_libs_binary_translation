@@ -92,6 +92,12 @@ struct LiteTranslateParams {
   // exact-path leaves touch LBT eflags, so a B.cond after FP work can still
   // read the hardware flags of an earlier SUBS/ADDS/CMP.
   bool enable_lbt_across_fp = false;
+  // With enable_native_fp: evaluate "FPCR has FZ/DN/FIZ/AH/NEP set" once in
+  // the FP prologue and after each MSR FPCR, into $s6 (never allocated by the
+  // unified backend; callee-saved across every helper and runtime call), so
+  // each native FP operation tests it with one BNEZ instead of three
+  // instructions on the FPCR value.
+  bool enable_fpcr_flag = false;
   // Per-artifact planning state, not serialized. Null uses bounded JIT history;
   // symbolic translation without an explicit context conservatively stays local.
   FpHelperSharingContext* fp_helper_sharing_context = nullptr;

@@ -201,7 +201,8 @@ size_t CompileWords(const std::vector<uint32_t>& body,
                     MachineCode& code,
                     std::vector<uint32_t>& words,
                     bool result_insert = false,
-                    bool lbt_across_fp = false) {
+                    bool lbt_across_fp = false,
+                    bool fpcr_flag = false) {
   InitHostEntries();
   words = body;
   for (unsigned i = 0; i < 3; ++i) words.push_back(0xd503201f);
@@ -214,6 +215,7 @@ size_t CompileWords(const std::vector<uint32_t>& body,
   p.enable_lazy_fpsr = lazy_fpsr;
   p.enable_fp_result_insert = result_insert;
   p.enable_lbt_across_fp = lbt_across_fp;
+  p.enable_fpcr_flag = fpcr_flag;
   // Shared-helper sharing depends on process history (first sighting stays
   // local), which would bias the size comparison by compile order.
   p.enable_shared_fp_helpers = false;
@@ -227,8 +229,8 @@ size_t CompileWords(const std::vector<uint32_t>& body,
   return code.install_size();
 }
 size_t Compile(uint32_t word, bool native_fp, MachineCode& code, std::vector<uint32_t>& words,
-               bool lazy_fpsr = false, bool result_insert = false) {
-  return CompileWords({word}, native_fp, lazy_fpsr, code, words, result_insert);
+               bool lazy_fpsr = false, bool result_insert = false, bool fpcr_flag = false) {
+  return CompileWords({word}, native_fp, lazy_fpsr, code, words, result_insert, false, fpcr_flag);
 }
 void Execute(HostCodeAddr code, const std::vector<uint32_t>& words, ThreadState& state) {
   // ExecuteGuest/GetDispatchAddress reconcile host Flags with guest FPSR before
@@ -239,7 +241,7 @@ void Execute(HostCodeAddr code, const std::vector<uint32_t>& words, ThreadState&
   berberis_RunGeneratedCode(&state, AsHostCode(code));
 }
 
-void MatchesExactPath(bool lazy_fpsr, bool result_insert = false) {
+void MatchesExactPath(bool lazy_fpsr, bool result_insert = false, bool fpcr_flag = false) {
   // RN, RP, RM, RZ use the native path; FZ, DN, AH and FZ|DN must fall back.
   constexpr uint32_t kFpcr[] = {0,         0x00400000, 0x00800000, 0x00c00000,
                                 0x01000000, 0x02000000, 0x00000002, 0x03000000};
@@ -249,8 +251,8 @@ void MatchesExactPath(bool lazy_fpsr, bool result_insert = false) {
     SCOPED_TRACE(form.name);
     MachineCode native_code, exact_code;
     std::vector<uint32_t> native_words, exact_words;
-    const size_t native_size =
-        Compile(form.word, true, native_code, native_words, lazy_fpsr, result_insert);
+    const size_t native_size = Compile(form.word, true, native_code, native_words, lazy_fpsr,
+                                       result_insert, fpcr_flag);
     const size_t exact_size = Compile(form.word, false, exact_code, exact_words);
     native_bytes += native_size;
     exact_bytes += exact_size;
@@ -313,6 +315,11 @@ TEST(NativeFpTest, ResultInsertMatchesExactPathExceptDocumentedUfc) {
 TEST(NativeFpTest, LazyResultInsertMatchesExactPathExceptDocumentedUfc) {
   MatchesExactPath(true, true);
 }
+// The FZ/DN/AH entries of kFpcr check that the prologue flag routes every
+// operation to the exact path.
+TEST(NativeFpTest, FpcrFlagMatchesExactPathExceptDocumentedUfc) {
+  MatchesExactPath(true, true, true);
+}
 
 // Multi-instruction regions: lazy FPSR must accumulate exceptions across
 // operations, honor MSR FPSR clearing and MSR FPCR mode changes inside the
@@ -320,7 +327,7 @@ TEST(NativeFpTest, LazyResultInsertMatchesExactPathExceptDocumentedUfc) {
 // The later sequences keep results in allocated registers and then read the
 // whole register with a 4S/2D operation, so any upper bits left set by the
 // scalar, 64-bit vector, conversion or pairwise result write would show.
-void SequencesMatchExactPath(bool result_insert) {
+void SequencesMatchExactPath(bool result_insert, bool fpcr_flag = false) {
   const std::vector<std::vector<uint32_t>> sequences = {
       {0x1e222820, 0x1e220803, 0x1e251824, 0x1e21c0e6},  // fadd, fmul, fdiv, fsqrt
       {0x1e222820, 0xd51b443f, 0x1e220803},              // fadd, msr fpsr xzr, fmul
@@ -345,7 +352,8 @@ void SequencesMatchExactPath(bool result_insert) {
     SCOPED_TRACE(testing::Message() << "sequence " << index);
     MachineCode lazy_code, exact_code;
     std::vector<uint32_t> lazy_words, exact_words;
-    CompileWords(sequences[index], true, true, lazy_code, lazy_words, result_insert);
+    CompileWords(sequences[index], true, true, lazy_code, lazy_words, result_insert, false,
+                 fpcr_flag);
     CompileWords(sequences[index], false, false, exact_code, exact_words);
     ScopedExecRegion lazy(&lazy_code), exact(&exact_code);
     g_rng = 0x51ED270B ^ index;
@@ -381,6 +389,8 @@ void SequencesMatchExactPath(bool result_insert) {
 
 TEST(NativeFpTest, LazyFpsrSequencesMatchExactPath) { SequencesMatchExactPath(false); }
 TEST(NativeFpTest, ResultInsertSequencesMatchExactPath) { SequencesMatchExactPath(true); }
+// Sequence 3 writes FPCR (sometimes FZ) mid-region: the flag must follow it.
+TEST(NativeFpTest, FpcrFlagSequencesMatchExactPath) { SequencesMatchExactPath(true, true); }
 
 // enable_lbt_across_fp: a B.cond after FP work reads the LBT flags of an
 // earlier SUBS. Compare against the same code with the flag owner dropped at
@@ -444,21 +454,25 @@ TEST(NativeFpTest, DisabledByDefaultAndKeyedSeparately) {
   EXPECT_FALSE(p.enable_lazy_fpsr);
   EXPECT_FALSE(p.enable_fp_result_insert);
   EXPECT_FALSE(p.enable_lbt_across_fp);
+  EXPECT_FALSE(p.enable_fpcr_flag);
   // Persistent JIT records and AOT artifacts must not mix native/exact code.
   bool keyed = false;
   bool lazy_keyed = false;
   bool insert_keyed = false;
   bool across_keyed = false;
+  bool flag_keyed = false;
   for (auto member : kLiteCodegenOptions) {
     keyed |= member == &LiteTranslateParams::enable_native_fp;
     lazy_keyed |= member == &LiteTranslateParams::enable_lazy_fpsr;
     insert_keyed |= member == &LiteTranslateParams::enable_fp_result_insert;
     across_keyed |= member == &LiteTranslateParams::enable_lbt_across_fp;
+    flag_keyed |= member == &LiteTranslateParams::enable_fpcr_flag;
   }
   EXPECT_TRUE(keyed);
   EXPECT_TRUE(lazy_keyed);
   EXPECT_TRUE(insert_keyed);
   EXPECT_TRUE(across_keyed);
+  EXPECT_TRUE(flag_keyed);
 }
 
 }  // namespace

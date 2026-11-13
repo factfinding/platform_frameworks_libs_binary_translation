@@ -77,6 +77,7 @@ bool g_native_fp_enabled = false;
 bool g_lazy_fpsr_enabled = false;
 bool g_fp_result_insert_enabled = false;
 bool g_lbt_across_fp_enabled = false;
+bool g_fpcr_flag_enabled = false;
 bool g_memory_ir_enabled = true;
 bool g_address_folding_enabled = true;
 bool g_forward_links_enabled = true;
@@ -337,6 +338,9 @@ void UpdateIntegerIRMode() {
   static ConfigStr insert_config("BERBERIS_FP_RESULT_INSERT", "berberis.fp_result_insert");
   const char* insert = insert_config.get();
   g_fp_result_insert_enabled = g_native_fp_enabled && insert && strcmp(insert, "1") == 0;
+  static ConfigStr fpcr_flag_config("BERBERIS_FPCR_FLAG", "berberis.fpcr_flag");
+  const char* fpcr_flag = fpcr_flag_config.get();
+  g_fpcr_flag_enabled = g_native_fp_enabled && fpcr_flag && strcmp(fpcr_flag, "1") == 0;
   static ConfigStr config("BERBERIS_INTEGER_IR", "berberis.integer_ir");
   const char* value = config.get();
   g_integer_ir_enabled = value && strcmp(value, "1") == 0;
@@ -384,6 +388,7 @@ LiteTranslateParams OptimizedCodegenParams() {
   params.enable_native_fp = g_native_fp_enabled;
   params.enable_lazy_fpsr = g_lazy_fpsr_enabled;
   params.enable_fp_result_insert = g_fp_result_insert_enabled;
+  params.enable_fpcr_flag = g_fpcr_flag_enabled;
   params.enable_memory_ir = g_memory_ir_enabled;
   params.enable_address_folding = g_address_folding_enabled;
   params.enable_forward_links = g_forward_links_enabled;

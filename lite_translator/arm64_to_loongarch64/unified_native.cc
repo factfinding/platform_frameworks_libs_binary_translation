@@ -534,6 +534,8 @@ class Emitter {
       if (seed) fp_classes_ = opt::AnalyzeFpClasses(r);
     }
     unaligned_vector_load_ = (hwcap & HWCAP_LOONGARCH_UAL) != 0;
+    // The prologue loads FPCR only for regions that need the FP environment.
+    fpcr_flag_ = p.enable_native_fp && p.enable_fpcr_flag && NeedsHardwareFpEnvironment(r);
     lazy_fpsr_ = p.enable_native_fp && p.enable_lazy_fpsr && NeedsHardwareFpEnvironment(r) &&
                  !ObservesFpsr(r) && AllFloatNative(r);
     lbt_arm_ = p.enable_lbt && (hwcap & HWCAP_LOONGARCH_LBT_ARM);
@@ -548,6 +550,7 @@ class Emitter {
       as_.Vst(A::vr4, A::sp, FpBase() + 288);
       if (cache_fp_pair_) as_.Vst(A::vr5, A::sp, FpBase() + 304);
       LoadHome(kFpcrSlot, A::t0);
+      if (fpcr_flag_) SetFpcrFlag(A::t0);
       SetFpEnvironment(true);
     }
     costs_.Area(CodeArea::kBody);
@@ -2137,6 +2140,31 @@ class Emitter {
   }
   ValueId known_fpcr_ = kInvalid;
   bool lazy_fpsr_ = false;
+  // enable_fpcr_flag: kFpcrFlag holds the native-FP check for the current
+  // FPCR. Written only by the FP prologue and MSR FPCR; the unified backend
+  // never allocates $s6 and every call it makes preserves it (LP64D
+  // callee-saved; the generated-code trampolines and host-call recovery
+  // setjmp save and restore $s0-$s8). Each region entry recomputes it, so
+  // Lite regions' use of $s0-$s6 as guest caches cannot leak in.
+  static constexpr R kFpcrFlag = A::s6;
+  bool fpcr_flag_ = false;
+  void SetFpcrFlag(R fpcr) {
+    // FPCR bits 24/25 (FZ/DN) rotate to 0/1, bits 0..2 (FIZ/AH/NEP) to 8..10.
+    as_.RotriW(kFpcrFlag, fpcr, 24);
+    as_.Andi(kFpcrFlag, kFpcrFlag, 0x703);
+  }
+  // Branches to `slow` unless FPCR.{FZ,DN,FIZ,AH,NEP} are all clear. AH also
+  // changes FABS/FNEG of NaNs, so bitwise forms use the same check.
+  void BranchIfSpecialFpcr(const Node& n, A::Label* slow) {
+    if (fpcr_flag_) {
+      as_.Bnez(kFpcrFlag, *slow);
+      return;
+    }
+    const R control = Input(n.fpcr_in, A::t1);
+    as_.RotriW(A::t0, control, 24);
+    as_.Andi(A::t0, A::t0, 0x703);
+    as_.Bnez(A::t0, *slow);
+  }
   // Lazy FPSR: OR host FCSR Flags (I U O Z V, bits 16..20) into the guest FPSR
   // home (IOC DZC OFC UFC IXC). Must follow Materialize on every region exit.
   void FoldHostFpFlags() {
@@ -2729,12 +2757,7 @@ class Emitter {
     if (!params_.enable_native_fp || !NativeCompareShape(n)) return false;
     const auto& f = n.fp;
     const bool single = n.width == 32;
-    {
-      const R control = Input(n.fpcr_in, A::t1);
-      as_.RotriW(A::t0, control, 24);
-      as_.Andi(A::t0, A::t0, 0x703);
-      as_.Bnez(A::t0, *slow);
-    }
+    BranchIfSpecialFpcr(n, slow);
     // Compares do not round; no FCSR mode change is required.
     const V a = VectorInput(n.inputs[0], A::vr0);
     V b = A::vr1;
@@ -2788,12 +2811,7 @@ class Emitter {
   bool NativeConvert(const Node& n, A::Label* slow) {
     if (!params_.enable_native_fp || !NativeConvertShape(n)) return false;
     const auto& f = n.fp;
-    {
-      const R control = Input(n.fpcr_in, A::t1);
-      as_.RotriW(A::t0, control, 24);
-      as_.Andi(A::t0, A::t0, 0x703);
-      as_.Bnez(A::t0, *slow);
-    }
+    BranchIfSpecialFpcr(n, slow);
     EnsureFpEnvironment(n.fpcr_in);
     const bool status = plan_.locations[n.fpsr_out].has_value();
     const auto& output = plan_.locations[n.output];
@@ -2910,12 +2928,7 @@ class Emitter {
   bool NativePairwise(const Node& n, A::Label* slow) {
     if (!params_.enable_native_fp || !NativePairShape(n)) return false;
     const auto& f = n.fp;
-    {
-      const R control = Input(n.fpcr_in, A::t1);
-      as_.RotriW(A::t0, control, 24);
-      as_.Andi(A::t0, A::t0, 0x703);
-      as_.Bnez(A::t0, *slow);
-    }
+    BranchIfSpecialFpcr(n, slow);
     EnsureFpEnvironment(n.fpcr_in);
     const bool single = n.width == 32;
     const auto op = f.operation;
@@ -3048,14 +3061,7 @@ class Emitter {
     const bool vector = f.lanes > 1;
     const bool half_vector = vector && f.lanes * n.width == 64;
     if (vector && f.lanes * n.width != 128 && !half_vector) return false;
-    {
-      // FPCR bits 24/25 (FZ/DN) rotate to 0/1, bits 0..2 (FIZ/AH/NEP) to 8..10.
-      // AH also changes FABS/FNEG of NaNs, so bitwise forms check it as well.
-      const R control = Input(n.fpcr_in, A::t1);
-      as_.RotriW(A::t0, control, 24);
-      as_.Andi(A::t0, A::t0, 0x703);
-      as_.Bnez(A::t0, *slow);
-    }
+    BranchIfSpecialFpcr(n, slow);
     if (!bitwise) EnsureFpEnvironment(n.fpcr_in);
     const unsigned count = unary ? 1 : fused ? 3 : 2;
     std::array<V, 3> in{A::vr0, A::vr1, A::vr2};
@@ -3624,6 +3630,8 @@ class Emitter {
     R dst = output && output->kind == LocationKind::kGpr ? Physical(output->index) : A::t0;
     if (n.op == Op::kWriteFpcr || n.op == Op::kWriteFpsr) {
       Read(*plan_.locations[n.inputs[0]], dst);
+      // Later native FP operations test the flag for this new FPCR value.
+      if (n.op == Op::kWriteFpcr && fpcr_flag_) SetFpcrFlag(dst);
       // The written value replaces guest FPSR; unfolded host bits are stale.
       if (n.op == Op::kWriteFpsr && lazy_fpsr_) as_.Movgr2fcsrStatus(A::zero);
     } else if (n.op == Op::kBarrier) {
