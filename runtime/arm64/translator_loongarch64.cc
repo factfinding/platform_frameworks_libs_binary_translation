@@ -75,6 +75,8 @@ bool g_integer_ir_enabled;
 bool g_unified_native_enabled = false;
 bool g_native_fp_enabled = false;
 bool g_lazy_fpsr_enabled = false;
+bool g_fp_result_insert_enabled = false;
+bool g_lbt_across_fp_enabled = false;
 bool g_memory_ir_enabled = true;
 bool g_address_folding_enabled = true;
 bool g_forward_links_enabled = true;
@@ -332,6 +334,9 @@ void UpdateIntegerIRMode() {
   static ConfigStr lazy_fpsr_config("BERBERIS_LAZY_FPSR", "berberis.lazy_fpsr");
   const char* lazy_fpsr = lazy_fpsr_config.get();
   g_lazy_fpsr_enabled = g_native_fp_enabled && lazy_fpsr && strcmp(lazy_fpsr, "1") == 0;
+  static ConfigStr insert_config("BERBERIS_FP_RESULT_INSERT", "berberis.fp_result_insert");
+  const char* insert = insert_config.get();
+  g_fp_result_insert_enabled = g_native_fp_enabled && insert && strcmp(insert, "1") == 0;
   static ConfigStr config("BERBERIS_INTEGER_IR", "berberis.integer_ir");
   const char* value = config.get();
   g_integer_ir_enabled = value && strcmp(value, "1") == 0;
@@ -362,6 +367,9 @@ void UpdateLbtMode() {
   static ConfigStr return_config("BERBERIS_RETURN_CACHE", "berberis.return_cache");
   const char* returns = return_config.get();
   g_return_cache_enabled = returns && !strcmp(returns, "1");
+  static ConfigStr across_config("BERBERIS_LBT_ACROSS_FP", "berberis.lbt_across_fp");
+  const char* across = across_config.get();
+  g_lbt_across_fp_enabled = across && !strcmp(across, "1");
 }
 
 // Every global codegen switch, as optimized (gear-up) translation uses it.
@@ -375,12 +383,14 @@ LiteTranslateParams OptimizedCodegenParams() {
   params.enable_unified_native = g_unified_native_enabled;
   params.enable_native_fp = g_native_fp_enabled;
   params.enable_lazy_fpsr = g_lazy_fpsr_enabled;
+  params.enable_fp_result_insert = g_fp_result_insert_enabled;
   params.enable_memory_ir = g_memory_ir_enabled;
   params.enable_address_folding = g_address_folding_enabled;
   params.enable_forward_links = g_forward_links_enabled;
   params.enable_region_bundles = g_region_bundles_enabled;
   params.enable_lbt = g_lbt_enabled;
   params.enable_lbt_flag_spans = g_lbt_flag_spans_enabled;
+  params.enable_lbt_across_fp = g_lbt_across_fp_enabled;
   params.enable_branchless_select = g_branchless_select_enabled;
   params.enable_return_cache = g_return_cache_enabled;
   params.counter_threshold = g_gear_switch_threshold;

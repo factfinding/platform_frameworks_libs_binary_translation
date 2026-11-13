@@ -834,6 +834,44 @@ class Emitter {
     } else
       UNREACHABLE();
   }
+  // Writes the low `width` bits (32 or 64) of the scratch register `src` with
+  // every higher bit clear, as ARM scalar and 64-bit vector results require.
+  // enable_fp_result_insert: the zero idiom does not depend on the result, so
+  // only VEXTRINS joins the dependency chain (+1 cycle on 3A6000, against +6
+  // for the FPR->GPR->vector round trip). `src` is never an allocated register.
+  void WriteLowVector(const ValueLocation& loc, V src, unsigned width) {
+    CHECK(width == 32 || width == 64);
+    if (!params_.enable_fp_result_insert) {
+      if (width == 32) {
+        as_.Movfr2grD(A::t0, src);
+        as_.BstrpickD(A::t0, A::t0, 31, 0);
+        as_.VxorV(src, src, src);
+        as_.Vinsgr2vrD(src, A::t0, 0);
+      } else {
+        as_.Vinsgr2vrD(src, A::zero, 1);
+      }
+      WriteVector(loc, src);
+      return;
+    }
+    const bool in_register = loc.kind == LocationKind::kVector;
+    const V dst = in_register ? VectorPhysical(loc.index) : src == A::vr0 ? A::vr1 : A::vr0;
+    CHECK(dst != src);
+    as_.VxorV(dst, dst, dst);
+    if (width == 32)
+      as_.VextrinsW(dst, src, 0, 0);
+    else
+      as_.VextrinsD(dst, src, 0, 0);
+    if (!in_register) WriteVector(loc, dst);
+  }
+  // Destination for a full 128-bit result: the allocated register itself when
+  // enable_fp_result_insert allows it (saves a dependent VOR), else `scratch`.
+  // Callers must emit every guard before writing the destination.
+  V VectorResult(ValueId id, V scratch) {
+    const auto& loc = plan_.locations[id];
+    if (params_.enable_fp_result_insert && loc && loc->kind == LocationKind::kVector)
+      return VectorPhysical(loc->index);
+    return scratch;
+  }
   void Copy(const ValueLocation& src, const ValueLocation& dst) {
     CHECK(src.type == dst.type);
     if (SameLocation(src, dst)) return;
@@ -2859,15 +2897,11 @@ class Emitter {
         as_.Movfr2grD(out, d);
         if (f.int_width == 32) as_.BstrpickD(out, out, 31, 0);
         if (output->kind != LocationKind::kGpr) Write(*output, out);
+      } else if (result_width == 32) {
+        WriteLowVector(*output, d, 32);
+      } else if (result_width == 64 || result_width == 1) {
+        WriteLowVector(*output, d, 64);  // scalar D or a 64-bit vector
       } else {
-        if (result_width == 32) {
-          as_.Movfr2grD(A::t0, d);
-          as_.BstrpickD(A::t0, A::t0, 31, 0);
-          as_.VxorV(d, d, d);
-          as_.Vinsgr2vrD(d, A::t0, 0);
-        } else if (result_width == 64 || result_width == 1) {
-          as_.Vinsgr2vrD(d, A::zero, 1);  // scalar D or a 64-bit vector
-        }
         WriteVector(*output, d);
       }
     }
@@ -2962,16 +2996,11 @@ class Emitter {
         as_.Movfcsr2gr(A::t1);
       }
     }
-    if (plan_.locations[n.output]) {
-      if (zero_from == 32) {
-        as_.Movfr2grD(A::t0, d);
-        as_.BstrpickD(A::t0, A::t0, 31, 0);
-        as_.VxorV(d, d, d);
-        as_.Vinsgr2vrD(d, A::t0, 0);
-      } else if (zero_from == 64) {
-        as_.Vinsgr2vrD(d, A::zero, 1);
-      }
-      WriteVector(*plan_.locations[n.output], d);
+    if (const auto& output = plan_.locations[n.output]) {
+      if (zero_from == 32 || zero_from == 64)
+        WriteLowVector(*output, d, zero_from);
+      else
+        WriteVector(*output, d);
     }
     if (plan_.locations[n.fpsr_out]) {
       if (lazy_fpsr_) {
@@ -3081,7 +3110,8 @@ class Emitter {
       single ? as_.VbitreviW(A::vr2, c, 31) : as_.VbitreviD(A::vr2, c, 63);
       c = A::vr2;
     }
-    const V d = A::vr3;
+    // Every guard has run; a full vector result may target its register.
+    const V d = vector && !half_vector ? VectorResult(n.output, A::vr3) : A::vr3;
     switch (op) {
       case FpOperation::kAdd:
         vector ? (single ? as_.VfaddS(d, a, b) : as_.VfaddD(d, a, b))
@@ -3130,21 +3160,18 @@ class Emitter {
     // Cause[28:24] belongs to this single operation; capture it immediately.
     // Lazy FPSR leaves it in host Flags for the region exit instead.
     if (!bitwise && !lazy_fpsr_ && plan_.locations[n.fpsr_out]) as_.Movfcsr2gr(A::t1);
-    if (plan_.locations[n.output]) {
-      if (!vector && single) {
-        as_.Movfr2grD(A::t0, d);
-        as_.BstrpickD(A::t0, A::t0, 31, 0);
-        as_.VxorV(d, d, d);
-        as_.Vinsgr2vrD(d, A::t0, 0);
-      } else if (!vector || half_vector) {
-        if (!vector)
-          as_.Vinsgr2vrD(d, A::zero, 1);
-        else {
+    if (const auto& output = plan_.locations[n.output]) {
+      if (!vector) {
+        WriteLowVector(*output, d, n.width);
+      } else if (half_vector && params_.enable_fp_result_insert) {
+        WriteLowVector(*output, d, 64);
+      } else {
+        if (half_vector) {
           as_.VbsllV(d, d, 8);
           as_.VbsrlV(d, d, 8);
         }
+        WriteVector(*output, d);
       }
-      WriteVector(*plan_.locations[n.output], d);
     }
     if (plan_.locations[n.fpsr_out]) {
       if (bitwise || lazy_fpsr_) {
@@ -3175,7 +3202,11 @@ class Emitter {
     as_.Bind(done);
     fp_call_sites_.push_back({&n, &block, slow, done});
     known_fpcr_ = n.fpcr_in;
-    hardware_flags_ = kInvalid;
+    // Native FP code and the exact leaves (generated bodies, shared helpers and
+    // the C++ they call) never execute LBT instructions, so the eflags of an
+    // earlier flag-setting node survive. FCMP results are distinct SSA values
+    // and never match hardware_flags_.
+    if (!params_.enable_lbt_across_fp) hardware_flags_ = kInvalid;
   }
   void FloatSlow(const Node& n, const Block& block) {
     const int base = FpBase();

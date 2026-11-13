@@ -83,6 +83,15 @@ struct LiteTranslateParams {
   // FCSR after every operation (which serializes the FP pipeline). Invariant:
   // host Flags never contain bits absent from guest FPSR at region entry.
   bool enable_lazy_fpsr = false;
+  // With enable_native_fp: clear the upper bits of scalar results with a zero
+  // idiom plus VEXTRINS instead of an FPR->GPR->vector round trip, and compute
+  // full vector results straight into their register. On 3A6000 a dependent
+  // fadd.s chain drops from 10 to 4 cycles per link (fadd.d 5 -> 4).
+  bool enable_fp_result_insert = false;
+  // Keep the LBT flag owner across FP nodes. Neither native FP code nor the
+  // exact-path leaves touch LBT eflags, so a B.cond after FP work can still
+  // read the hardware flags of an earlier SUBS/ADDS/CMP.
+  bool enable_lbt_across_fp = false;
   // Per-artifact planning state, not serialized. Null uses bounded JIT history;
   // symbolic translation without an explicit context conservatively stays local.
   FpHelperSharingContext* fp_helper_sharing_context = nullptr;

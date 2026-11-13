@@ -1185,6 +1185,17 @@ class Assembler : public AssemblerBase {
     CHECK_LT(lane, 2u);
     Emit32(0x72ebf000 | (lane << 10) | EncodeRj(rj) | EncodeVd(vd));
   }
+  // vd[to] = vj[from]; the other elements of vd are unchanged.
+  void VextrinsW(SimdRegister vd, SimdRegister vj, uint32_t to, uint32_t from) {
+    CHECK_LT(to, 4u);
+    CHECK_LT(from, 4u);
+    Emit32(0x7384'0000 | ((to << 4 | from) << 10) | EncodeVj(vj) | EncodeVd(vd));
+  }
+  void VextrinsD(SimdRegister vd, SimdRegister vj, uint32_t to, uint32_t from) {
+    CHECK_LT(to, 2u);
+    CHECK_LT(from, 2u);
+    Emit32(0x7380'0000 | ((to << 4 | from) << 10) | EncodeVj(vj) | EncodeVd(vd));
+  }
 
   void VsrlB(SimdRegister vd, SimdRegister vj, SimdRegister vk) {
     Emit32(0x70ea0000 | EncodeVd(vd) | EncodeVj(vj) | EncodeVk(vk));
