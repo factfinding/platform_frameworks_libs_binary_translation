@@ -364,6 +364,29 @@ void UpdateLbtMode() {
   g_return_cache_enabled = returns && !strcmp(returns, "1");
 }
 
+// Every global codegen switch, as optimized (gear-up) translation uses it.
+// The persistent cache keys records by these options, so install-ahead must
+// use exactly the parameters TranslateRegion uses. Build both from here: an
+// option set in only one place silently splits the cache configuration.
+LiteTranslateParams OptimizedCodegenParams() {
+  LiteTranslateParams params;
+  params.enable_reg_mapping = true;
+  params.enable_integer_ir = g_integer_ir_enabled;
+  params.enable_unified_native = g_unified_native_enabled;
+  params.enable_native_fp = g_native_fp_enabled;
+  params.enable_lazy_fpsr = g_lazy_fpsr_enabled;
+  params.enable_memory_ir = g_memory_ir_enabled;
+  params.enable_address_folding = g_address_folding_enabled;
+  params.enable_forward_links = g_forward_links_enabled;
+  params.enable_region_bundles = g_region_bundles_enabled;
+  params.enable_lbt = g_lbt_enabled;
+  params.enable_lbt_flag_spans = g_lbt_flag_spans_enabled;
+  params.enable_branchless_select = g_branchless_select_enabled;
+  params.enable_return_cache = g_return_cache_enabled;
+  params.counter_threshold = g_gear_switch_threshold;
+  return params;
+}
+
 void UpdateTranslationMode() {
   const char* mode = GetTranslationModeConfig();
   if (!mode || strcmp(mode, "interpret-only") == 0) {
@@ -562,24 +585,16 @@ bool TranslateRegion(GuestAddr pc, bool gear_up = false) {
   }
 
   if (g_translation_mode == TranslationMode::kLiteTranslateOrInterpret) {
-    LiteTranslateParams params;
-    params.enable_reg_mapping = gear_up;
-    params.enable_integer_ir = gear_up && g_integer_ir_enabled;
-    params.enable_unified_native = g_unified_native_enabled;
-    params.enable_native_fp = g_native_fp_enabled;
-    params.enable_lazy_fpsr = g_lazy_fpsr_enabled;
-    params.enable_memory_ir = g_memory_ir_enabled;
-    params.enable_address_folding = g_address_folding_enabled;
-    params.enable_forward_links = gear_up && g_forward_links_enabled;
-    params.enable_region_bundles = gear_up && g_region_bundles_enabled;
-    params.enable_lbt = g_lbt_enabled;
-    params.enable_lbt_flag_spans = g_lbt_flag_spans_enabled;
-    params.enable_branchless_select = g_branchless_select_enabled;
-    params.enable_return_cache = g_return_cache_enabled;
+    LiteTranslateParams params = OptimizedCodegenParams();
+    if (!gear_up) {
+      params.enable_reg_mapping = false;
+      params.enable_integer_ir = false;
+      params.enable_forward_links = false;
+      params.enable_region_bundles = false;
+    }
     params.metrics = metrics;
     params.enable_self_profiling = !gear_up;
     params.counter_location = !gear_up ? &entry->invocation_counter : nullptr;
-    params.counter_threshold = g_gear_switch_threshold;
     std::vector<TranslationCache::AdditionalRegion> additional;
     bool optimized;
     auto [success, piece, size] =
@@ -676,21 +691,11 @@ void InitTranslatorArch() {
   // NativeBridge has supplied the app-private directory before this point.
   // Start optional cache preloading before guest code creates its threads.
   if (auto* cache = GetPersistentCodeCache()) {
-    LiteTranslateParams hot;
+    // Same options as gear-up translation; this previously omitted native_fp
+    // and lazy_fpsr, so install-ahead looked up a different configuration.
+    LiteTranslateParams hot = OptimizedCodegenParams();
     hot.allow_dispatch = true;
-    hot.enable_reg_mapping = true;
     hot.enable_guest_memory = true;
-    hot.enable_integer_ir = g_integer_ir_enabled;
-    hot.enable_unified_native = g_unified_native_enabled;
-    hot.enable_memory_ir = g_memory_ir_enabled;
-    hot.enable_address_folding = g_address_folding_enabled;
-    hot.enable_forward_links = g_forward_links_enabled;
-    hot.enable_region_bundles = g_region_bundles_enabled;
-    hot.enable_lbt = g_lbt_enabled;
-    hot.enable_lbt_flag_spans = g_lbt_flag_spans_enabled;
-    hot.enable_branchless_select = g_branchless_select_enabled;
-    hot.enable_return_cache = g_return_cache_enabled;
-    hot.counter_threshold = g_gear_switch_threshold;
     cache->ConfigureRuntime(hot, g_max_region_insns * sizeof(uint32_t));
   }
   if (g_runtime_diagnostics_enabled) {
