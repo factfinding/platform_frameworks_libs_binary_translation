@@ -136,6 +136,10 @@ struct LiteTranslateParams {
   // FABS/FNEG does not own host FCSR (no save/set at entry, no Flag folding
   // or restore at exits).
   bool enable_bitwise_fp_skip_fcsr = false;
+  // Unified regions keep host FCSR in the guest rounding mode across region
+  // transitions instead of saving, setting and restoring it at each entry
+  // and exit. Requires berberis_chained_fp_mode in the trampolines.
+  bool enable_chained_fp_mode = kChainedFpModeDefault;
   // Per-artifact planning state, not serialized. Null uses bounded JIT history;
   // symbolic translation without an explicit context conservatively stays local.
   FpHelperSharingContext* fp_helper_sharing_context = nullptr;

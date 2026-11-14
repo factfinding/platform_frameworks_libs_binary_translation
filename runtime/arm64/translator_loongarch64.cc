@@ -87,6 +87,7 @@ bool g_sink_pure_nodes_enabled = false;
 bool g_eager_fp_environment_enabled = false;
 bool g_region_tails_enabled = false;
 bool g_bitwise_fp_skip_fcsr_enabled = false;
+bool g_chained_fp_mode_enabled = kChainedFpModeDefault;
 bool g_memory_ir_enabled = true;
 bool g_address_folding_enabled = true;
 bool g_forward_links_enabled = true;
@@ -380,6 +381,11 @@ void UpdateIntegerIRMode() {
   static ConfigStr bitwise_config("BERBERIS_BITWISE_FP_SKIP_FCSR", "berberis.bitwise_fp_skip_fcsr");
   const char* bitwise = bitwise_config.get();
   g_bitwise_fp_skip_fcsr_enabled = bitwise && strcmp(bitwise, "1") == 0;
+  static ConfigStr chained_config("BERBERIS_CHAINED_FP_MODE", "berberis.chained_fp_mode");
+  if (const char* chained = chained_config.get())
+    g_chained_fp_mode_enabled = strcmp(chained, "1") == 0;
+  // Generated code and trampolines must agree before any region runs.
+  berberis_chained_fp_mode = g_chained_fp_mode_enabled;
   static ConfigStr config("BERBERIS_INTEGER_IR", "berberis.integer_ir");
   const char* value = config.get();
   g_integer_ir_enabled = value && strcmp(value, "1") == 0;
@@ -437,6 +443,7 @@ LiteTranslateParams OptimizedCodegenParams() {
   params.enable_eager_fp_environment = g_eager_fp_environment_enabled;
   params.enable_region_tails = g_region_tails_enabled;
   params.enable_bitwise_fp_skip_fcsr = g_bitwise_fp_skip_fcsr_enabled;
+  params.enable_chained_fp_mode = g_chained_fp_mode_enabled;
   params.enable_memory_ir = g_memory_ir_enabled;
   params.enable_address_folding = g_address_folding_enabled;
   params.enable_forward_links = g_forward_links_enabled;

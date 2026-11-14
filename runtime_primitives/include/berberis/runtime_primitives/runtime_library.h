@@ -17,6 +17,8 @@
 #ifndef BERBERIS_RUNTIME_PRIMITIVES_RUNTIME_LIBRARY_H_
 #define BERBERIS_RUNTIME_PRIMITIVES_RUNTIME_LIBRARY_H_
 
+#include <cstdint>
+
 #include "berberis/guest_state/guest_addr.h"
 #include "berberis/guest_state/guest_state_opaque.h"
 #include "berberis/runtime_primitives/host_code.h"
@@ -37,6 +39,13 @@ void berberis_entry_HandleLiteCounterThresholdReached();
 // register caches are write-through and are reloaded by the next region.
 void berberis_entry_LiteRuntime();
 void berberis_entry_LiteRuntimeAndExit();
+// berberis.chained_fp_mode: while generated code runs, host FCSR keeps the
+// guest rounding mode, also between regions. berberis_RunGeneratedCode saves
+// the host FCSR in its frame and sets the guest mode; every trampoline that
+// enters C++ restores the host mode and re-establishes the guest mode, from
+// the current guest FPCR, before returning to generated code. Nonzero
+// enables it; it must agree with enable_chained_fp_mode of all running code.
+__attribute__((__visibility__("hidden"))) extern uint8_t berberis_chained_fp_mode;
 #endif
 
 // TODO(b/232598137): use status variable instead?
@@ -51,6 +60,10 @@ static_assert(berberis_entry_NotTranslated != berberis_entry_Translating,
 __attribute__((__visibility__("hidden"))) void berberis_HandleNoExec(ThreadState* state);
 
 }  // extern "C"
+
+// Default of berberis.chained_fp_mode, shared by LiteTranslateParams and the
+// trampoline flag so that code and trampolines always agree by default.
+inline constexpr bool kChainedFpModeDefault = false;
 
 // These constants are initialized by InitHostEntries()
 extern HostCodeAddr kEntryInterpret;

@@ -88,9 +88,11 @@ TEST_F(SystemBoundaryTest, FpControlWritesAffectRoundingAndPreserveHostFcsr) {
       ScopedExecRegion exec(&code);
       state_->cpu.insn_addr = ToGuestAddr(words);
       uint32_t saved, after, sentinel = 0x00100200;
-      asm volatile("movfcsr2gr %0, $fcsr0\nmovgr2fcsr $fcsr0, %1" : "=r"(saved) : "r"(sentinel));
+      // Early clobber: the output must not share the input's register, or the
+      // swap writes back the value it just read (leaving the sentinel behind).
+      asm volatile("movfcsr2gr %0, $fcsr0\nmovgr2fcsr $fcsr0, %1" : "=&r"(saved) : "r"(sentinel));
       berberis_RunGeneratedCode(state_, AsHostCode(exec.GetHostCodeAddr()));
-      asm volatile("movfcsr2gr %0, $fcsr0\nmovgr2fcsr $fcsr0, %1" : "=r"(after) : "r"(saved));
+      asm volatile("movfcsr2gr %0, $fcsr0\nmovgr2fcsr $fcsr0, %1" : "=&r"(after) : "r"(saved));
       // Host rounding mode and trap enables are restored exactly. Sticky flags
       // are shared with guest arithmetic (as ARM shares FPSR with native code
       // on one thread): existing host flags survive, guest ops may add flags.

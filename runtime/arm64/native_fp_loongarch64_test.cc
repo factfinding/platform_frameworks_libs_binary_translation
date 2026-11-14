@@ -205,7 +205,8 @@ size_t CompileWords(const std::vector<uint32_t>& body,
                     bool fpcr_flag = false,
                     bool special_fallback = false,
                     bool eager_fp_environment = false,
-                    bool bitwise_skip_fcsr = false) {
+                    bool bitwise_skip_fcsr = false,
+                    bool chained_fp_mode = false) {
   InitHostEntries();
   words = body;
   for (unsigned i = 0; i < 3; ++i) words.push_back(0xd503201f);
@@ -222,6 +223,7 @@ size_t CompileWords(const std::vector<uint32_t>& body,
   p.enable_fp_special_fallback = special_fallback;
   p.enable_eager_fp_environment = eager_fp_environment;
   p.enable_bitwise_fp_skip_fcsr = bitwise_skip_fcsr;
+  p.enable_chained_fp_mode = chained_fp_mode;
   // Shared-helper sharing depends on process history (first sighting stays
   // local), which would bias the size comparison by compile order.
   p.enable_shared_fp_helpers = false;
@@ -239,6 +241,13 @@ size_t Compile(uint32_t word, bool native_fp, MachineCode& code, std::vector<uin
                bool special_fallback = false) {
   return CompileWords({word}, native_fp, lazy_fpsr, code, words, result_insert, false, fpcr_flag,
                       special_fallback);
+}
+// Like Execute(), but leaves the caller's FCSR (mode and Flags) in place.
+void ExecuteKeepingFcsr(ThreadState& state, HostCodeAddr code, const std::vector<uint32_t>& words) {
+  asm volatile("movgr2fcsr $fcsr2, $zero" ::: "memory");
+  state.cpu.insn_addr = ToGuestAddr(words.data());
+  SetResidence(state, kOutsideGeneratedCode);
+  berberis_RunGeneratedCode(&state, AsHostCode(code));
 }
 void Execute(HostCodeAddr code, const std::vector<uint32_t>& words, ThreadState& state) {
   // ExecuteGuest/GetDispatchAddress reconcile host Flags with guest FPSR before
@@ -528,6 +537,95 @@ TEST(NativeFpTest, BitwiseOnlyRegionsSkipFcsr) {
   printf("BITWISE_FP_SKIP_FCSR bytes skip=%zu keep=%zu\n", skip_bytes, keep_bytes);
 }
 
+// enable_chained_fp_mode: regions keep host FCSR in the guest rounding mode
+// and the trampolines switch between host and guest modes. With a
+// non-default host mode in place, results, FPSR and FPCR must match the exact
+// path under every guest rounding mode (also after MSR FPCR inside the
+// region), and the host mode must be back when generated code returns.
+TEST(NativeFpTest, ChainedFpModeKeepsGuestRoundingAndRestoresHost) {
+  struct TrampolineMode {
+    explicit TrampolineMode(uint8_t on) : saved(berberis_chained_fp_mode) {
+      berberis_chained_fp_mode = on;
+    }
+    ~TrampolineMode() { berberis_chained_fp_mode = saved; }
+    uint8_t saved;
+  };
+  const std::vector<std::vector<uint32_t>> sequences = {
+      {0x1e222820, 0x1e220803, 0x1e251824, 0x1e21c0e6},  // fadd, fmul, fdiv, fsqrt
+      {0x1e222820, 0xd51b4401, 0x1e220803, 0x1e251824},  // fadd, msr fpcr x1, fmul, fdiv
+      {0x6e22dc24, 0x4e23d484, 0x4e24d485},              // fmul/fadd 4s
+  };
+  constexpr uint32_t kModes[] = {0, 0x00400000, 0x00800000, 0x00c00000, 0x01000000};
+  size_t chained_bytes = 0, owned_bytes = 0;
+  for (unsigned index = 0; index < sequences.size(); ++index) {
+    SCOPED_TRACE(testing::Message() << "sequence " << index);
+    MachineCode chained_code, owned_code, exact_code;
+    std::vector<uint32_t> chained_words, owned_words, exact_words;
+    chained_bytes += CompileWords(sequences[index],
+                                  true,
+                                  true,
+                                  chained_code,
+                                  chained_words,
+                                  true,
+                                  true,
+                                  true,
+                                  true,
+                                  true,
+                                  true,
+                                  true);
+    owned_bytes += CompileWords(sequences[index],
+                                true,
+                                true,
+                                owned_code,
+                                owned_words,
+                                true,
+                                true,
+                                true,
+                                true,
+                                true,
+                                true,
+                                false);
+    CompileWords(sequences[index], false, false, exact_code, exact_words);
+    ScopedExecRegion chained(&chained_code), exact(&exact_code);
+    g_rng = 0xC4A1 ^ index;
+    for (unsigned i = 0; i < 20000; ++i) {
+      ThreadState expected{}, actual{};
+      expected.cpu.cached_fpcr = kModes[Next() % std::size(kModes)];
+      for (unsigned reg = 0; reg < 12; ++reg) expected.cpu.v[reg] = Vector(reg != 9 && reg < 10);
+      expected.cpu.x[1] = kModes[Next() % std::size(kModes)];
+      expected.cpu.flags = 0xb;
+      expected.cpu.emulated_fpsr = (i & 1) ? 0x08000010u : 0;
+      actual.cpu = expected.cpu;
+      Execute(exact.GetHostCodeAddr(), exact_words, expected);
+      // Host mode: round toward zero, no enables. It must survive the call.
+      constexpr uint32_t kHost = 0x00000100;
+      uint32_t saved, observed;
+      asm volatile("movfcsr2gr %0, $fcsr0\nmovgr2fcsr $fcsr0, %1"
+                   : "=&r"(saved)
+                   : "r"(kHost)
+                   : "memory");
+      {
+        TrampolineMode on(1);
+        ExecuteKeepingFcsr(actual, chained.GetHostCodeAddr(), chained_words);
+      }
+      asm volatile("movfcsr2gr %0, $fcsr0\nmovgr2fcsr $fcsr0, %1"
+                   : "=&r"(observed)
+                   : "r"(saved)
+                   : "memory");
+      ASSERT_EQ(observed & 0x31fu, kHost) << "host mode lost, sample " << i;
+      for (unsigned reg = 0; reg < 12; ++reg)
+        ASSERT_TRUE(actual.cpu.v[reg] == expected.cpu.v[reg]) << "v" << reg << " sample " << i;
+      ASSERT_EQ(actual.cpu.flags, expected.cpu.flags);
+      ASSERT_EQ(actual.cpu.cached_fpcr, expected.cpu.cached_fpcr);
+      ASSERT_EQ((actual.cpu.emulated_fpsr ^ expected.cpu.emulated_fpsr) & ~0x8u, 0u)
+          << std::hex << "exact=" << expected.cpu.emulated_fpsr
+          << " chained=" << actual.cpu.emulated_fpsr << std::dec << " sample " << i;
+    }
+  }
+  EXPECT_LT(chained_bytes, owned_bytes);
+  printf("CHAINED_FP_MODE bytes chained=%zu owned=%zu\n", chained_bytes, owned_bytes);
+}
+
 // enable_lbt_across_fp: a B.cond after FP work reads the LBT flags of an
 // earlier SUBS. Compare against the same code with the flag owner dropped at
 // every FP node. FZ forces the exact-path leaf call between the two, and the
@@ -584,6 +682,26 @@ TEST(NativeFpTest, LbtFlagsSurviveFpNodes) {
   printf("LBT_ACROSS_FP bytes across=%zu baseline=%zu\n", across_bytes, baseline_bytes);
 }
 
+// Every test must leave the host rounding mode and exception enables
+// (FCSR 0x31f) at the process default. A test that does not (e.g. code that
+// left generated code without the trampolines' host-mode restore) would make
+// later tests compute host FP results, such as interpreter references, in a
+// different mode. Report the first offender by name and reset the mode.
+class HostFcsrModeListener : public ::testing::EmptyTestEventListener {
+  void OnTestEnd(const ::testing::TestInfo& info) override {
+    uint32_t fcsr;
+    asm volatile("movfcsr2gr %0, $fcsr0" : "=r"(fcsr));
+    if ((fcsr & 0x31f) == 0) return;
+    printf("HOST_FCSR_MODE_LEAK after %s.%s: 0x%x\n", info.test_suite_name(), info.name(), fcsr);
+    ADD_FAILURE() << "host FCSR mode left at 0x" << std::hex << fcsr;
+    asm volatile("movgr2fcsr $fcsr0, %0" ::"r"(fcsr & ~0x31fu) : "memory");
+  }
+};
+[[maybe_unused]] const bool kHostFcsrModeListener = [] {
+  ::testing::UnitTest::GetInstance()->listeners().Append(new HostFcsrModeListener);
+  return true;
+}();
+
 TEST(NativeFpTest, DisabledByDefaultAndKeyedSeparately) {
   LiteTranslateParams p;
   EXPECT_FALSE(p.enable_native_fp);
@@ -594,6 +712,8 @@ TEST(NativeFpTest, DisabledByDefaultAndKeyedSeparately) {
   EXPECT_FALSE(p.enable_fp_special_fallback);
   EXPECT_FALSE(p.enable_eager_fp_environment);
   EXPECT_FALSE(p.enable_bitwise_fp_skip_fcsr);
+  EXPECT_FALSE(p.enable_chained_fp_mode);
+  EXPECT_EQ(berberis_chained_fp_mode, 0);
   // Persistent JIT records and AOT artifacts must not mix native/exact code.
   bool keyed = false;
   bool lazy_keyed = false;
@@ -603,6 +723,7 @@ TEST(NativeFpTest, DisabledByDefaultAndKeyedSeparately) {
   bool special_keyed = false;
   bool eager_keyed = false;
   bool bitwise_keyed = false;
+  bool chained_keyed = false;
   for (auto member : kLiteCodegenOptions) {
     keyed |= member == &LiteTranslateParams::enable_native_fp;
     lazy_keyed |= member == &LiteTranslateParams::enable_lazy_fpsr;
@@ -612,6 +733,7 @@ TEST(NativeFpTest, DisabledByDefaultAndKeyedSeparately) {
     special_keyed |= member == &LiteTranslateParams::enable_fp_special_fallback;
     eager_keyed |= member == &LiteTranslateParams::enable_eager_fp_environment;
     bitwise_keyed |= member == &LiteTranslateParams::enable_bitwise_fp_skip_fcsr;
+    chained_keyed |= member == &LiteTranslateParams::enable_chained_fp_mode;
   }
   EXPECT_TRUE(keyed);
   EXPECT_TRUE(lazy_keyed);
@@ -621,6 +743,7 @@ TEST(NativeFpTest, DisabledByDefaultAndKeyedSeparately) {
   EXPECT_TRUE(special_keyed);
   EXPECT_TRUE(eager_keyed);
   EXPECT_TRUE(bitwise_keyed);
+  EXPECT_TRUE(chained_keyed);
 }
 
 }  // namespace

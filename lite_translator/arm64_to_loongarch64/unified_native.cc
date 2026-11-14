@@ -571,6 +571,7 @@ class Emitter {
     unaligned_vector_load_ = (hwcap & HWCAP_LOONGARCH_UAL) != 0;
     hardware_fp_ =
         NeedsHardwareFpEnvironment(r, p.enable_native_fp && p.enable_bitwise_fp_skip_fcsr);
+    chained_fp_mode_ = p.enable_chained_fp_mode;
     // The prologue loads FPCR only for regions that need the FP environment.
     fpcr_flag_ = p.enable_native_fp && p.enable_fpcr_flag && hardware_fp_;
     special_fallback_ = p.enable_native_fp && p.enable_fp_special_fallback;
@@ -587,13 +588,20 @@ class Emitter {
     for (unsigned i = 0; i < region_.blocks.size(); ++i) labels_.push_back(as_.MakeLabel());
     if (frame_) as_.AddiD(A::sp, A::sp, -int(frame_));
     if (hardware_fp_) {
-      as_.Movfcsr2gr(A::t0);
-      as_.StD(A::t0, A::sp, FpBase() + 272);
+      // enable_chained_fp_mode: host FCSR already holds the guest rounding
+      // mode for the FPCR home (trampolines and all regions keep it so).
+      if (!chained_fp_mode_) {
+        as_.Movfcsr2gr(A::t0);
+        as_.StD(A::t0, A::sp, FpBase() + 272);
+      }
       as_.Vst(A::vr4, A::sp, FpBase() + 288);
       if (cache_fp_pair_) as_.Vst(A::vr5, A::sp, FpBase() + 304);
       LoadHome(kFpcrSlot, A::t0);
       if (fpcr_flag_) SetFpcrFlag(A::t0);
-      SetFpEnvironment(true);
+      if (chained_fp_mode_)
+        as_.StW(A::t0, A::sp, FpBase() + 256);
+      else
+        SetFpEnvironment(true);
     }
     costs_.Area(CodeArea::kBody);
     // Only an external entry imports homes. Internal edges pass the block
@@ -2188,6 +2196,10 @@ class Emitter {
   // The region owns host FCSR: saved/set at entry, Flags folded and restored
   // at every exit. See NeedsHardwareFpEnvironment.
   bool hardware_fp_ = false;
+  // enable_chained_fp_mode: no host FCSR save/set at entry or restore at
+  // exits. MSR FPCR still sets the new mode, which then stays as the guest
+  // mode of the updated FPCR home. Lazy Flag folding is unchanged.
+  bool chained_fp_mode_ = false;
   // enable_eager_fp_environment: FCSR always matches the current FPCR value
   // inside the region, so blocks skip the per-block FPCR comparison.
   bool eager_fp_environment_ = false;
@@ -2328,6 +2340,9 @@ class Emitter {
     if (!hardware_fp_) return;
     as_.Vld(A::vr4, A::sp, FpBase() + 288);
     if (cache_fp_pair_) as_.Vld(A::vr5, A::sp, FpBase() + 304);
+    // enable_chained_fp_mode: the guest rounding mode of the current FPCR
+    // stays for the next region; trampolines restore the host mode.
+    if (chained_fp_mode_) return;
     as_.LdD(A::t0, A::sp, FpBase() + 272);
     auto* restored = as_.MakeLabel();
     as_.Movfcsr2gr(A::t1);
