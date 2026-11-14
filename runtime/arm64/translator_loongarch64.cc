@@ -84,6 +84,7 @@ bool g_callee_saved_gprs_enabled = false;
 bool g_loop_frequency_allocation_enabled = false;
 bool g_george_coalescing_enabled = false;
 bool g_sink_pure_nodes_enabled = false;
+bool g_eager_fp_environment_enabled = false;
 bool g_memory_ir_enabled = true;
 bool g_address_folding_enabled = true;
 bool g_forward_links_enabled = true;
@@ -367,6 +368,10 @@ void UpdateIntegerIRMode() {
   static ConfigStr sink_config("BERBERIS_SINK_PURE_NODES", "berberis.sink_pure_nodes");
   const char* sink = sink_config.get();
   g_sink_pure_nodes_enabled = sink && strcmp(sink, "1") == 0;
+  static ConfigStr eager_fp_config("BERBERIS_EAGER_FP_ENVIRONMENT",
+                                   "berberis.eager_fp_environment");
+  const char* eager_fp = eager_fp_config.get();
+  g_eager_fp_environment_enabled = eager_fp && strcmp(eager_fp, "1") == 0;
   static ConfigStr config("BERBERIS_INTEGER_IR", "berberis.integer_ir");
   const char* value = config.get();
   g_integer_ir_enabled = value && strcmp(value, "1") == 0;
@@ -421,6 +426,7 @@ LiteTranslateParams OptimizedCodegenParams() {
   params.enable_loop_frequency_allocation = g_loop_frequency_allocation_enabled;
   params.enable_george_coalescing = g_george_coalescing_enabled;
   params.enable_sink_pure_nodes = g_sink_pure_nodes_enabled;
+  params.enable_eager_fp_environment = g_eager_fp_environment_enabled;
   params.enable_memory_ir = g_memory_ir_enabled;
   params.enable_address_folding = g_address_folding_enabled;
   params.enable_forward_links = g_forward_links_enabled;

@@ -124,6 +124,10 @@ struct LiteTranslateParams {
   // after the last use of an operand that dies before their result is used
   // (post-index writebacks, SUBS counters), so both can share a register.
   bool enable_sink_pure_nodes = false;
+  // Unified backend FP regions: re-establish host FCSR at MSR FPCR instead
+  // of comparing the guest FPCR against the cached value at the first FP
+  // operation of every block.
+  bool enable_eager_fp_environment = false;
   // Per-artifact planning state, not serialized. Null uses bounded JIT history;
   // symbolic translation without an explicit context conservatively stays local.
   FpHelperSharingContext* fp_helper_sharing_context = nullptr;

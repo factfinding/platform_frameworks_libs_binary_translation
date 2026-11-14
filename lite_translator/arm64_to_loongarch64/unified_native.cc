@@ -551,6 +551,7 @@ class Emitter {
     // The prologue loads FPCR only for regions that need the FP environment.
     fpcr_flag_ = p.enable_native_fp && p.enable_fpcr_flag && NeedsHardwareFpEnvironment(r);
     special_fallback_ = p.enable_native_fp && p.enable_fp_special_fallback;
+    eager_fp_environment_ = p.enable_eager_fp_environment && NeedsHardwareFpEnvironment(r);
     // With the special-FPCR fallback a lazy region decides at each exit, from
     // the FPCR it ran with, whether to fold host Flags; that FPCR must stay
     // constant inside the region.
@@ -579,7 +580,10 @@ class Emitter {
       const auto& block = region_.blocks[b];
       as_.Bind(labels_[b]);
       hardware_flags_ = kInvalid;  // No flag-state assumption at a CFG join.
-      known_fpcr_ = kInvalid;
+      // eager_fp_environment: the prologue establishes FCSR for the entry
+      // FPCR and every MSR FPCR re-establishes it at once, while edges pass
+      // the current FPCR value, so FCSR already matches this parameter.
+      known_fpcr_ = eager_fp_environment_ ? block.parameters[kFpcrSlot] : kInvalid;
       cached_fp_pair_ = {kInvalid, kInvalid, 0};
       memory_ordered_ = false;
       for (unsigned i = 0; i < block.nodes.size(); ++i) {
@@ -2158,6 +2162,9 @@ class Emitter {
     if (output && output->kind == LocationKind::kSpill) WriteVector(*output, dst);
   }
   ValueId known_fpcr_ = kInvalid;
+  // enable_eager_fp_environment: FCSR always matches the current FPCR value
+  // inside the region, so blocks skip the per-block FPCR comparison.
+  bool eager_fp_environment_ = false;
   bool lazy_fpsr_ = false;
   // enable_fpcr_flag: kFpcrFlag holds the native-FP check for the current
   // FPCR. Written only by the FP prologue and MSR FPCR; the unified backend
@@ -4016,6 +4023,14 @@ class Emitter {
     if (output) {
       if (n.width == 32) as_.BstrpickD(dst, dst, 31, 0);
       if (output->kind == LocationKind::kSpill) as_.StD(dst, A::sp, output->index);
+    }
+    if (n.op == Op::kWriteFpcr && eager_fp_environment_) {
+      // The output is published; t0/t1 are scratch. Establish host FCSR and
+      // the cached FPCR for the new value now, keeping the invariant that
+      // lets every block start with known_fpcr_ = its FPCR parameter.
+      if (dst != A::t0) as_.Move(A::t0, dst);
+      SetFpEnvironment();
+      known_fpcr_ = n.output;
     }
   }
   const Region& region_;

@@ -203,7 +203,8 @@ size_t CompileWords(const std::vector<uint32_t>& body,
                     bool result_insert = false,
                     bool lbt_across_fp = false,
                     bool fpcr_flag = false,
-                    bool special_fallback = false) {
+                    bool special_fallback = false,
+                    bool eager_fp_environment = false) {
   InitHostEntries();
   words = body;
   for (unsigned i = 0; i < 3; ++i) words.push_back(0xd503201f);
@@ -218,6 +219,7 @@ size_t CompileWords(const std::vector<uint32_t>& body,
   p.enable_lbt_across_fp = lbt_across_fp;
   p.enable_fpcr_flag = fpcr_flag;
   p.enable_fp_special_fallback = special_fallback;
+  p.enable_eager_fp_environment = eager_fp_environment;
   // Shared-helper sharing depends on process history (first sighting stays
   // local), which would bias the size comparison by compile order.
   p.enable_shared_fp_helpers = false;
@@ -422,6 +424,71 @@ TEST(NativeFpTest, SpecialFallbackSequencesMatchExactPath) {
   SequencesMatchExactPath(true, true, true);
 }
 
+// enable_eager_fp_environment: FPCR written in one block and used by FP
+// operations in later blocks, at a join reached with and without the write,
+// before a loop and inside a loop (so the loop header's FPCR parameter merges
+// the entry value and the written one). Compared against the exact path and
+// against native code that compares FPCR at every block.
+TEST(NativeFpTest, EagerFpEnvironmentMatchesExactPath) {
+  struct Sequence {
+    std::vector<uint32_t> words;
+    bool loop;  // x2 is the trip count and must be nonzero.
+  };
+  const std::vector<Sequence> sequences = {
+      // msr fpcr,x1; cbz x2,+8; fadd s0,s1,s2; fmul s3,s0,s2; fdiv s4,s1,s5
+      {{0xd51b4401, 0xb4000042, 0x1e222820, 0x1e220803, 0x1e251824}, false},
+      // cbz x2,+8; msr fpcr,x1; fadd s0,s1,s2; fmul s3,s0,s2
+      {{0xb4000042, 0xd51b4401, 0x1e222820, 0x1e220803}, false},
+      // msr fpcr,x1; L: fadd s0,s0,s1; subs x2,x2,#1; b.ne L; fmul s3,s0,s2
+      {{0xd51b4401, 0x1e212800, 0xf1000442, 0x54ffffc1, 0x1e220803}, true},
+      // L: fadd s0,s0,s1; msr fpcr,x1; fmul s3,s0,s2; subs x2,x2,#1; b.ne L
+      {{0x1e212800, 0xd51b4401, 0x1e220803, 0xf1000442, 0x54ffff81}, true},
+  };
+  size_t eager_bytes = 0, compare_bytes = 0;
+  for (unsigned index = 0; index < sequences.size(); ++index) {
+    SCOPED_TRACE(testing::Message() << "sequence " << index);
+    const auto& sequence = sequences[index];
+    MachineCode eager_code, compare_code, exact_code;
+    std::vector<uint32_t> eager_words, compare_words, exact_words;
+    eager_bytes += CompileWords(
+        sequence.words, true, true, eager_code, eager_words, true, true, true, true, true);
+    compare_bytes += CompileWords(
+        sequence.words, true, true, compare_code, compare_words, true, true, true, true, false);
+    CompileWords(sequence.words, false, false, exact_code, exact_words);
+    ScopedExecRegion eager(&eager_code), compare(&compare_code), exact(&exact_code);
+    g_rng = 0xEA6E5 ^ index;
+    // Entry and written FPCR: RN/RP/RM/RZ, plus FZ and DN for the fallback.
+    constexpr uint32_t kModes[] = {0, 0x00400000, 0x00800000, 0x00c00000, 0x01000000, 0x02000000};
+    for (unsigned i = 0; i < 20000; ++i) {
+      ThreadState expected{};
+      expected.cpu.cached_fpcr = kModes[Next() % std::size(kModes)];
+      for (unsigned reg = 0; reg < 12; ++reg) expected.cpu.v[reg] = Vector(reg != 9 && reg < 10);
+      expected.cpu.x[1] = kModes[Next() % std::size(kModes)];
+      expected.cpu.x[2] = sequence.loop ? 1 + Next() % 4 : Next() % 2;
+      expected.cpu.flags = 0xb;
+      expected.cpu.emulated_fpsr = (i & 1) ? 0x08000010u : 0;
+      ThreadState actual{}, other{};
+      actual.cpu = expected.cpu;
+      other.cpu = expected.cpu;
+      Execute(exact.GetHostCodeAddr(), exact_words, expected);
+      Execute(eager.GetHostCodeAddr(), eager_words, actual);
+      Execute(compare.GetHostCodeAddr(), compare_words, other);
+      for (unsigned reg = 0; reg < 12; ++reg) {
+        ASSERT_TRUE(actual.cpu.v[reg] == expected.cpu.v[reg]) << "v" << reg << " sample " << i;
+        ASSERT_TRUE(actual.cpu.v[reg] == other.cpu.v[reg]) << "v" << reg << " sample " << i;
+      }
+      ASSERT_EQ(actual.cpu.x[2], expected.cpu.x[2]);
+      ASSERT_EQ(actual.cpu.flags, expected.cpu.flags);
+      ASSERT_EQ(actual.cpu.cached_fpcr, expected.cpu.cached_fpcr);
+      ASSERT_EQ(actual.cpu.emulated_fpsr, other.cpu.emulated_fpsr) << "sample " << i;
+      ASSERT_EQ((actual.cpu.emulated_fpsr ^ expected.cpu.emulated_fpsr) & ~0x8u, 0u)
+          << std::hex << "exact=" << expected.cpu.emulated_fpsr
+          << " eager=" << actual.cpu.emulated_fpsr << std::dec << " sample " << i;
+    }
+  }
+  printf("EAGER_FP_ENVIRONMENT bytes eager=%zu compare=%zu\n", eager_bytes, compare_bytes);
+}
+
 // enable_lbt_across_fp: a B.cond after FP work reads the LBT flags of an
 // earlier SUBS. Compare against the same code with the flag owner dropped at
 // every FP node. FZ forces the exact-path leaf call between the two, and the
@@ -486,6 +553,7 @@ TEST(NativeFpTest, DisabledByDefaultAndKeyedSeparately) {
   EXPECT_FALSE(p.enable_lbt_across_fp);
   EXPECT_FALSE(p.enable_fpcr_flag);
   EXPECT_FALSE(p.enable_fp_special_fallback);
+  EXPECT_FALSE(p.enable_eager_fp_environment);
   // Persistent JIT records and AOT artifacts must not mix native/exact code.
   bool keyed = false;
   bool lazy_keyed = false;
@@ -493,6 +561,7 @@ TEST(NativeFpTest, DisabledByDefaultAndKeyedSeparately) {
   bool across_keyed = false;
   bool flag_keyed = false;
   bool special_keyed = false;
+  bool eager_keyed = false;
   for (auto member : kLiteCodegenOptions) {
     keyed |= member == &LiteTranslateParams::enable_native_fp;
     lazy_keyed |= member == &LiteTranslateParams::enable_lazy_fpsr;
@@ -500,6 +569,7 @@ TEST(NativeFpTest, DisabledByDefaultAndKeyedSeparately) {
     across_keyed |= member == &LiteTranslateParams::enable_lbt_across_fp;
     flag_keyed |= member == &LiteTranslateParams::enable_fpcr_flag;
     special_keyed |= member == &LiteTranslateParams::enable_fp_special_fallback;
+    eager_keyed |= member == &LiteTranslateParams::enable_eager_fp_environment;
   }
   EXPECT_TRUE(keyed);
   EXPECT_TRUE(lazy_keyed);
@@ -507,6 +577,7 @@ TEST(NativeFpTest, DisabledByDefaultAndKeyedSeparately) {
   EXPECT_TRUE(across_keyed);
   EXPECT_TRUE(flag_keyed);
   EXPECT_TRUE(special_keyed);
+  EXPECT_TRUE(eager_keyed);
 }
 
 }  // namespace
