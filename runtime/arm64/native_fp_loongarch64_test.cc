@@ -202,7 +202,8 @@ size_t CompileWords(const std::vector<uint32_t>& body,
                     std::vector<uint32_t>& words,
                     bool result_insert = false,
                     bool lbt_across_fp = false,
-                    bool fpcr_flag = false) {
+                    bool fpcr_flag = false,
+                    bool special_fallback = false) {
   InitHostEntries();
   words = body;
   for (unsigned i = 0; i < 3; ++i) words.push_back(0xd503201f);
@@ -216,6 +217,7 @@ size_t CompileWords(const std::vector<uint32_t>& body,
   p.enable_fp_result_insert = result_insert;
   p.enable_lbt_across_fp = lbt_across_fp;
   p.enable_fpcr_flag = fpcr_flag;
+  p.enable_fp_special_fallback = special_fallback;
   // Shared-helper sharing depends on process history (first sighting stays
   // local), which would bias the size comparison by compile order.
   p.enable_shared_fp_helpers = false;
@@ -229,8 +231,10 @@ size_t CompileWords(const std::vector<uint32_t>& body,
   return code.install_size();
 }
 size_t Compile(uint32_t word, bool native_fp, MachineCode& code, std::vector<uint32_t>& words,
-               bool lazy_fpsr = false, bool result_insert = false, bool fpcr_flag = false) {
-  return CompileWords({word}, native_fp, lazy_fpsr, code, words, result_insert, false, fpcr_flag);
+               bool lazy_fpsr = false, bool result_insert = false, bool fpcr_flag = false,
+               bool special_fallback = false) {
+  return CompileWords({word}, native_fp, lazy_fpsr, code, words, result_insert, false, fpcr_flag,
+                      special_fallback);
 }
 void Execute(HostCodeAddr code, const std::vector<uint32_t>& words, ThreadState& state) {
   // ExecuteGuest/GetDispatchAddress reconcile host Flags with guest FPSR before
@@ -241,7 +245,10 @@ void Execute(HostCodeAddr code, const std::vector<uint32_t>& words, ThreadState&
   berberis_RunGeneratedCode(&state, AsHostCode(code));
 }
 
-void MatchesExactPath(bool lazy_fpsr, bool result_insert = false, bool fpcr_flag = false) {
+void MatchesExactPath(bool lazy_fpsr,
+                      bool result_insert = false,
+                      bool fpcr_flag = false,
+                      bool special_fallback = false) {
   // RN, RP, RM, RZ use the native path; FZ, DN, AH and FZ|DN must fall back.
   constexpr uint32_t kFpcr[] = {0,         0x00400000, 0x00800000, 0x00c00000,
                                 0x01000000, 0x02000000, 0x00000002, 0x03000000};
@@ -252,7 +259,7 @@ void MatchesExactPath(bool lazy_fpsr, bool result_insert = false, bool fpcr_flag
     MachineCode native_code, exact_code;
     std::vector<uint32_t> native_words, exact_words;
     const size_t native_size = Compile(form.word, true, native_code, native_words, lazy_fpsr,
-                                       result_insert, fpcr_flag);
+                                       result_insert, fpcr_flag, special_fallback);
     const size_t exact_size = Compile(form.word, false, exact_code, exact_words);
     native_bytes += native_size;
     exact_bytes += exact_size;
@@ -320,6 +327,18 @@ TEST(NativeFpTest, LazyResultInsertMatchesExactPathExceptDocumentedUfc) {
 TEST(NativeFpTest, FpcrFlagMatchesExactPathExceptDocumentedUfc) {
   MatchesExactPath(true, true, true);
 }
+// enable_fp_special_fallback: under FZ, DN and FZ|DN the guarded lowering runs
+// (AH still takes the exact leaf). kFpcr's fallback entries require FPSR to be
+// bit-identical, so a lazy region must drop the host Flags of guarded attempts
+// that subnormal or NaN inputs/results send to the exact leaf. Both ways of
+// testing FPCR at exits are covered: the $s6 flag and a reload from home.
+TEST(NativeFpTest, SpecialFallbackMatchesExactPath) { MatchesExactPath(false, true, true, true); }
+TEST(NativeFpTest, LazySpecialFallbackMatchesExactPath) {
+  MatchesExactPath(true, true, true, true);
+}
+TEST(NativeFpTest, LazySpecialFallbackWithoutFlagMatchesExactPath) {
+  MatchesExactPath(true, true, false, true);
+}
 
 // Multi-instruction regions: lazy FPSR must accumulate exceptions across
 // operations, honor MSR FPSR clearing and MSR FPCR mode changes inside the
@@ -327,7 +346,9 @@ TEST(NativeFpTest, FpcrFlagMatchesExactPathExceptDocumentedUfc) {
 // The later sequences keep results in allocated registers and then read the
 // whole register with a 4S/2D operation, so any upper bits left set by the
 // scalar, 64-bit vector, conversion or pairwise result write would show.
-void SequencesMatchExactPath(bool result_insert, bool fpcr_flag = false) {
+void SequencesMatchExactPath(bool result_insert,
+                             bool fpcr_flag = false,
+                             bool special_fallback = false) {
   const std::vector<std::vector<uint32_t>> sequences = {
       {0x1e222820, 0x1e220803, 0x1e251824, 0x1e21c0e6},  // fadd, fmul, fdiv, fsqrt
       {0x1e222820, 0xd51b443f, 0x1e220803},              // fadd, msr fpsr xzr, fmul
@@ -353,12 +374,16 @@ void SequencesMatchExactPath(bool result_insert, bool fpcr_flag = false) {
     MachineCode lazy_code, exact_code;
     std::vector<uint32_t> lazy_words, exact_words;
     CompileWords(sequences[index], true, true, lazy_code, lazy_words, result_insert, false,
-                 fpcr_flag);
+                 fpcr_flag, special_fallback);
     CompileWords(sequences[index], false, false, exact_code, exact_words);
     ScopedExecRegion lazy(&lazy_code), exact(&exact_code);
     g_rng = 0x51ED270B ^ index;
-    for (unsigned i = 0; i < 20000; ++i) {
+    // With the fallback, also enter with FZ, DN, FZ|DN and AH in FPCR.
+    constexpr uint32_t kEntryFpcr[] = {0, 0x01000000, 0x02000000, 0x03000000, 0x00000002};
+    const unsigned entries = special_fallback ? std::size(kEntryFpcr) : 1;
+    for (unsigned i = 0; i < 20000 * entries; ++i) {
       ThreadState expected{}, actual{};
+      expected.cpu.cached_fpcr = kEntryFpcr[i % entries];
       for (unsigned reg = 0; reg < 12; ++reg) expected.cpu.v[reg] = Vector(reg != 9 && reg < 10);
       expected.cpu.v[10] = Vector(false);
       expected.cpu.v[11] = Vector(false);
@@ -391,6 +416,11 @@ TEST(NativeFpTest, LazyFpsrSequencesMatchExactPath) { SequencesMatchExactPath(fa
 TEST(NativeFpTest, ResultInsertSequencesMatchExactPath) { SequencesMatchExactPath(true); }
 // Sequence 3 writes FPCR (sometimes FZ) mid-region: the flag must follow it.
 TEST(NativeFpTest, FpcrFlagSequencesMatchExactPath) { SequencesMatchExactPath(true, true); }
+// Sequences under a special entry FPCR take the guarded lowering; sequence 3
+// also switches FPCR mid-region, which keeps that region out of lazy mode.
+TEST(NativeFpTest, SpecialFallbackSequencesMatchExactPath) {
+  SequencesMatchExactPath(true, true, true);
+}
 
 // enable_lbt_across_fp: a B.cond after FP work reads the LBT flags of an
 // earlier SUBS. Compare against the same code with the flag owner dropped at
@@ -455,24 +485,28 @@ TEST(NativeFpTest, DisabledByDefaultAndKeyedSeparately) {
   EXPECT_FALSE(p.enable_fp_result_insert);
   EXPECT_FALSE(p.enable_lbt_across_fp);
   EXPECT_FALSE(p.enable_fpcr_flag);
+  EXPECT_FALSE(p.enable_fp_special_fallback);
   // Persistent JIT records and AOT artifacts must not mix native/exact code.
   bool keyed = false;
   bool lazy_keyed = false;
   bool insert_keyed = false;
   bool across_keyed = false;
   bool flag_keyed = false;
+  bool special_keyed = false;
   for (auto member : kLiteCodegenOptions) {
     keyed |= member == &LiteTranslateParams::enable_native_fp;
     lazy_keyed |= member == &LiteTranslateParams::enable_lazy_fpsr;
     insert_keyed |= member == &LiteTranslateParams::enable_fp_result_insert;
     across_keyed |= member == &LiteTranslateParams::enable_lbt_across_fp;
     flag_keyed |= member == &LiteTranslateParams::enable_fpcr_flag;
+    special_keyed |= member == &LiteTranslateParams::enable_fp_special_fallback;
   }
   EXPECT_TRUE(keyed);
   EXPECT_TRUE(lazy_keyed);
   EXPECT_TRUE(insert_keyed);
   EXPECT_TRUE(across_keyed);
   EXPECT_TRUE(flag_keyed);
+  EXPECT_TRUE(special_keyed);
 }
 
 }  // namespace

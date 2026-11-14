@@ -98,6 +98,14 @@ struct LiteTranslateParams {
   // each native FP operation tests it with one BNEZ instead of three
   // instructions on the FPCR value.
   bool enable_fpcr_flag = false;
+  // With enable_native_fp: when FPCR has only FZ and/or DN set, a native FP
+  // operation branches to a cold copy of the guarded pre-native lowering
+  // (special operands and results still take the exact leaf) instead of the
+  // exact leaf for every operation. Guest code that enables flush-to-zero
+  // (audio, imaging, physics; Geekbench 7) otherwise runs 5-40x slower than
+  // without native FP. Lazy-FPSR regions drop, rather than fold, host Flags
+  // at exits taken with a special FPCR, and MSR FPCR clears host Flags.
+  bool enable_fp_special_fallback = false;
   // Per-artifact planning state, not serialized. Null uses bounded JIT history;
   // symbolic translation without an explicit context conservatively stays local.
   FpHelperSharingContext* fp_helper_sharing_context = nullptr;

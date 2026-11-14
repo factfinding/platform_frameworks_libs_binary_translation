@@ -215,6 +215,12 @@ bool AllFloatNative(const Region& r) {
   return true;
 }
 // True when guest code reads FPSR as data (MRS FPSR) inside the region. Lazy
+bool WritesFpcr(const Region& r) {
+  for (const auto& b : r.blocks)
+    for (const auto& n : b.nodes)
+      if (n.op == Op::kWriteFpcr) return true;
+  return false;
+}
 // FPSR keeps native exception bits in host Flags until a region exit, so such
 // regions keep exact per-operation FPSR instead.
 bool ObservesFpsr(const Region& r) {
@@ -536,8 +542,12 @@ class Emitter {
     unaligned_vector_load_ = (hwcap & HWCAP_LOONGARCH_UAL) != 0;
     // The prologue loads FPCR only for regions that need the FP environment.
     fpcr_flag_ = p.enable_native_fp && p.enable_fpcr_flag && NeedsHardwareFpEnvironment(r);
+    special_fallback_ = p.enable_native_fp && p.enable_fp_special_fallback;
+    // With the special-FPCR fallback a lazy region decides at each exit, from
+    // the FPCR it ran with, whether to fold host Flags; that FPCR must stay
+    // constant inside the region.
     lazy_fpsr_ = p.enable_native_fp && p.enable_lazy_fpsr && NeedsHardwareFpEnvironment(r) &&
-                 !ObservesFpsr(r) && AllFloatNative(r);
+                 !ObservesFpsr(r) && AllFloatNative(r) && !(special_fallback_ && WritesFpcr(r));
     lbt_arm_ = p.enable_lbt && (hwcap & HWCAP_LOONGARCH_LBT_ARM);
     lbt_x86_ = lbt_arm_ && (hwcap & HWCAP_LOONGARCH_LBT_X86);
   }
@@ -640,6 +650,7 @@ class Emitter {
       Exit(recovery.record.guest_pc, false);
     }
     costs_.Area(CodeArea::kFpCold);
+    for (const auto& site : fp_special_sites_) EmitSpecialFallback(site);
     for (const auto& site : fp_call_sites_) {
       as_.Bind(site.slow);
       FloatSlow(*site.node, *site.block);
@@ -2153,28 +2164,88 @@ class Emitter {
     as_.RotriW(kFpcrFlag, fpcr, 24);
     as_.Andi(kFpcrFlag, kFpcrFlag, 0x703);
   }
-  // Branches to `slow` unless FPCR.{FZ,DN,FIZ,AH,NEP} are all clear. AH also
-  // changes FABS/FNEG of NaNs, so bitwise forms use the same check.
+  // Branches away unless FPCR.{FZ,DN,FIZ,AH,NEP} are all clear: to the node's
+  // cold special-FPCR fallback when one is being emitted, else to `slow`. AH
+  // also changes FABS/FNEG of NaNs, so bitwise forms use the same check.
   void BranchIfSpecialFpcr(const Node& n, A::Label* slow) {
+    A::Label* target = special_fpcr_target_ ? special_fpcr_target_ : slow;
     if (fpcr_flag_) {
-      as_.Bnez(kFpcrFlag, *slow);
+      as_.Bnez(kFpcrFlag, *target);
       return;
     }
     const R control = Input(n.fpcr_in, A::t1);
     as_.RotriW(A::t0, control, 24);
     as_.Andi(A::t0, A::t0, 0x703);
-    as_.Bnez(A::t0, *slow);
+    as_.Bnez(A::t0, *target);
+  }
+  // enable_fp_special_fallback state. FIZ/AH/NEP change results for ordinary
+  // values (and NEP the upper lanes of scalar results), which the guarded
+  // lowering does not model; only FZ and DN, which act on subnormals and
+  // NaNs alone, may use it. Those operands and results already leave the
+  // guarded lowering for the exact leaf.
+  bool special_fallback_ = false;
+  A::Label* special_fpcr_target_ = nullptr;
+  struct FpSpecialSite {
+    const Node* node;
+    A::Label* special;
+    A::Label* slow;
+    A::Label* resume;
+  };
+  std::vector<FpSpecialSite> fp_special_sites_;
+  // Guarded pre-native lowerings; each sends special values to `slow`.
+  bool GuardedFloat(const Node& n, A::Label& done, A::Label* slow) {
+    return ScalarToIntFast(n, done, slow) || ScalarMinMaxFast(n, slow) ||
+           VectorFloatFast(n, slow) || ScalarFloatFast(n, slow);
+  }
+  void EmitSpecialFallback(const FpSpecialSite& site) {
+    const Node& n = *site.node;
+    as_.Bind(site.special);
+    if (fpcr_flag_) {
+      as_.Andi(A::t0, kFpcrFlag, 0x700);
+    } else {
+      const R control = Input(n.fpcr_in, A::t1);
+      as_.RotriW(A::t0, control, 24);
+      as_.Andi(A::t0, A::t0, 0x700);
+    }
+    as_.Bnez(A::t0, *site.slow);
+    // Cold code: assume nothing about the FP environment or cached operand
+    // classes established along the hot path.
+    known_fpcr_ = kInvalid;
+    cached_fp_pair_ = {kInvalid, kInvalid, 0};
+    if (!GuardedFloat(n, *site.resume, site.slow)) as_.B(*site.slow);
+    as_.B(*site.resume);
   }
   // Lazy FPSR: OR host FCSR Flags (I U O Z V, bits 16..20) into the guest FPSR
   // home (IOC DZC OFC UFC IXC). Must follow Materialize on every region exit.
   void FoldHostFpFlags() {
     if (!lazy_fpsr_) return;
+    A::Label* folded = nullptr;
+    if (special_fallback_) {
+      // A special FPCR (constant in lazy regions) sent every FP node down an
+      // eager-FPSR path, the guarded lowering or the exact leaf, so guest
+      // FPSR is already exact. Host Flags may also hold bits of attempts the
+      // guarded lowering abandoned for the exact leaf: drop them, do not fold.
+      auto* fold = as_.MakeLabel();
+      folded = as_.MakeLabel();
+      if (fpcr_flag_) {
+        as_.Beqz(kFpcrFlag, *fold);
+      } else {
+        LoadHome(kFpcrSlot, A::t0);
+        as_.RotriW(A::t0, A::t0, 24);
+        as_.Andi(A::t0, A::t0, 0x703);
+        as_.Beqz(A::t0, *fold);
+      }
+      as_.Movgr2fcsrStatus(A::zero);
+      as_.B(*folded);
+      as_.Bind(fold);
+    }
     as_.Movfcsr2gr(A::t0);
     as_.BitrevW(A::t0, A::t0);
     as_.BstrpickD(A::t0, A::t0, 15, 11);
     as_.LdWU(A::t1, A::s8, Home(kFpsrSlot));
     as_.Or(A::t1, A::t1, A::t0);
     as_.StW(A::t1, A::s8, Home(kFpsrSlot));
+    if (folded) as_.Bind(folded);
   }
   // t0 holds the canonical ARM FPCR; t0/t1 are dedicated scratch registers.
   void SetFpEnvironment(bool entering = false) {
@@ -3197,11 +3268,13 @@ class Emitter {
   void Float(const Node& n, const Block& block) {
     auto* done = as_.MakeLabel();
     auto* slow = as_.MakeLabel();
-    const bool fast = NativeCompare(n, slow) || NativeConvert(n, slow) ||
-                      NativePairwise(n, slow) || NativeFloat(n, slow) ||
-                      ScalarToIntFast(n, *done, slow) ||
-                      ScalarMinMaxFast(n, slow) ||
-                      VectorFloatFast(n, slow) || ScalarFloatFast(n, slow);
+    auto* special = special_fallback_ ? as_.MakeLabel() : nullptr;
+    special_fpcr_target_ = special;
+    const bool native = NativeCompare(n, slow) || NativeConvert(n, slow) ||
+                        NativePairwise(n, slow) || NativeFloat(n, slow);
+    special_fpcr_target_ = nullptr;
+    if (native && special) fp_special_sites_.push_back({&n, special, slow, done});
+    const bool fast = native || GuardedFloat(n, *done, slow);
     if (!fast) as_.B(*slow);
     // Successful arithmetic falls through into the next guest operation.
     // Staging/caller saves and precise helper dispatch live in the cold area.
@@ -3632,6 +3705,11 @@ class Emitter {
       Read(*plan_.locations[n.inputs[0]], dst);
       // Later native FP operations test the flag for this new FPCR value.
       if (n.op == Op::kWriteFpcr && fpcr_flag_) SetFpcrFlag(dst);
+      // Guarded attempts abandoned under a special FPCR can leave host Flags
+      // that guest FPSR lacks. Lazy regions never contain MSR FPCR when the
+      // fallback is on, so no unfolded bits are lost; a later lazy region,
+      // possibly back under an ordinary FPCR, must not fold stale bits.
+      if (n.op == Op::kWriteFpcr && special_fallback_) as_.Movgr2fcsrStatus(A::zero);
       // The written value replaces guest FPSR; unfolded host bits are stale.
       if (n.op == Op::kWriteFpsr && lazy_fpsr_) as_.Movgr2fcsrStatus(A::zero);
     } else if (n.op == Op::kBarrier) {
