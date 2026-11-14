@@ -3,6 +3,7 @@
 #include "berberis/optimizing_translator/live_range_split.h"
 
 #include <algorithm>
+#include <climits>
 #include <numeric>
 namespace berberis::opt {
 std::optional<unsigned> SplitNativeLiveRanges(Region& region, const NativeAllocation& allocation,
@@ -117,5 +118,113 @@ std::optional<unsigned> SplitNativeLiveRanges(Region& region, const NativeAlloca
   }
   region = std::move(candidate);
   return splits;
+}
+std::optional<unsigned> SinkPureNodes(Region& region, std::string* error) {
+  if (Verify(region)) return std::nullopt;
+  Region candidate = region;
+  const unsigned count = candidate.values.size();
+  constexpr int kNever = INT_MAX;
+  // Per block: first and last use position of each value. Node positions are
+  // indices; the block's size stands for its condition, runtime operand and
+  // edge arguments. Snapshot references count as uses at their node.
+  std::vector<int> first_use(count, kNever), last_use(count, -1);
+  std::vector<ValueId> touched;
+  auto sinkable = [](const Node& n) {
+    switch (n.op) {
+      case Op::kAdd:
+      case Op::kSub:
+      case Op::kAnd:
+      case Op::kOr:
+      case Op::kXor:
+      case Op::kShl:
+      case Op::kLsr:
+      case Op::kAsr:
+      case Op::kRor:
+      case Op::kNot:
+      case Op::kSignExtend:
+        return n.snapshot == kInvalid && n.output != kInvalid && n.memory_in == kInvalid &&
+               n.memory_out == kInvalid && n.fpsr_out == kInvalid;
+      default:
+        return false;
+    }
+  };
+  unsigned moved_nodes = 0;
+  for (BlockId bi = 1; bi < candidate.blocks.size(); ++bi) {
+    auto& b = candidate.blocks[bi];
+    const int end = b.nodes.size();
+    for (auto id : touched) {
+      first_use[id] = kNever;
+      last_use[id] = -1;
+    }
+    touched.clear();
+    auto use = [&](ValueId id, int at) {
+      if (id == kInvalid || id >= count) return;
+      if (last_use[id] < 0) touched.push_back(id);
+      first_use[id] = std::min(first_use[id], at);
+      last_use[id] = std::max(last_use[id], at);
+    };
+    for (int i = 0; i < end; ++i) {
+      const auto& n = b.nodes[i];
+      for (auto id : Inputs(n)) use(id, i);
+      use(n.memory_in, i);
+      if (n.snapshot != kInvalid)
+        for (auto id : candidate.snapshots[n.snapshot].values) use(id, i);
+    }
+    use(b.condition, end);
+    use(b.dynamic_target, end);
+    use(b.runtime_operand, end);
+    for (const auto& e : b.successors)
+      for (auto id : e.arguments) use(id, end);
+    auto constant = [&](ValueId id) {
+      const int at = candidate.values[id].definition;
+      return candidate.values[id].block == bi && at >= 0 && b.nodes[at].op == Op::kConstant;
+    };
+    // Decide from the bottom up, so a node never moves after one that moves.
+    std::vector<int> after(end, -1);
+    bool any = false;
+    for (int i = end - 1; i >= 0; --i) {
+      const auto& n = b.nodes[i];
+      if (!sinkable(n) || first_use[n.output] == kNever) continue;
+      int target = -1;
+      bool blocked = false;
+      for (auto id : n.inputs) {
+        if (id == kInvalid || constant(id)) continue;
+        const int last = last_use[id];
+        // An operand dying here would live longer if the node moved.
+        if (last <= i) {
+          blocked = true;
+          break;
+        }
+        if (last < end && last < first_use[n.output]) target = std::max(target, last);
+      }
+      if (blocked || target < 0 || after[target] >= 0) continue;
+      after[i] = target;
+      any = true;
+      ++moved_nodes;
+    }
+    if (!any) continue;
+    std::vector<std::vector<int>> moved_after(end);
+    for (int i = 0; i < end; ++i)
+      if (after[i] >= 0) moved_after[after[i]].push_back(i);
+    std::vector<Node> nodes;
+    nodes.reserve(end);
+    auto append = [&](const Node& n) {
+      for (auto id : {n.output, n.memory_out, n.fpsr_out})
+        if (id != kInvalid) candidate.values[id].definition = nodes.size();
+      nodes.push_back(n);
+    };
+    for (int i = 0; i < end; ++i) {
+      if (after[i] < 0) append(b.nodes[i]);
+      for (auto moved : moved_after[i]) append(b.nodes[moved]);
+    }
+    b.nodes = std::move(nodes);
+  }
+  if (!moved_nodes) return 0;
+  if (auto failure = Verify(candidate)) {
+    if (error) *error = *failure;
+    return std::nullopt;
+  }
+  region = std::move(candidate);
+  return moved_nodes;
 }
 }  // namespace berberis::opt

@@ -113,6 +113,17 @@ struct LiteTranslateParams {
   // Unified backend register allocation: add the callee-saved $s0..$s5 to the
   // 15 allocatable GPRs. Values in them survive helper calls without saves.
   bool enable_callee_saved_gprs = false;
+  // Unified backend register allocation: weigh uses, call spans and edge
+  // copies by a static loop-depth frequency estimate, so the copies on the
+  // hottest (innermost) edges are coalesced first and steer register choice.
+  bool enable_loop_frequency_allocation = false;
+  // Unified backend register allocation: when the Briggs test rejects a
+  // copy merge, accept it if the George test passes.
+  bool enable_george_coalescing = false;
+  // Unified backend: before allocation, move pure integer computations
+  // after the last use of an operand that dies before their result is used
+  // (post-index writebacks, SUBS counters), so both can share a register.
+  bool enable_sink_pure_nodes = false;
   // Per-artifact planning state, not serialized. Null uses bounded JIT history;
   // symbolic translation without an explicit context conservatively stays local.
   FpHelperSharingContext* fp_helper_sharing_context = nullptr;

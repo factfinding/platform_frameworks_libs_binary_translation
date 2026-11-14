@@ -5,15 +5,18 @@
 // that the unified backend's ParallelCopy has to emit, by kind, for different
 // register banks. A memory-to-memory copy is a load plus a store on every
 // traversal of its edge.
+#include <algorithm>
 #include <array>
 #include <cstdio>
 #include <span>
+#include <string>
 #include <vector>
 
 #include "gtest/gtest.h"
 
 #include "berberis/lite_translator/lite_codegen_options.h"
 #include "berberis/lite_translator/lite_translate_region.h"
+#include "berberis/optimizing_translator/live_range_split.h"
 #include "berberis/optimizing_translator/native_allocation.h"
 #include "berberis/optimizing_translator/region_ir.h"
 
@@ -110,6 +113,9 @@ struct EdgeCopies {
   // [entry, forward, back][memory<->memory, register<->memory, register<->register]
   unsigned copies[3][3] = {};
   unsigned spilled = 0, spill_bytes = 0;
+  // Copies weighted by the static edge frequency estimate (8^loop depth of
+  // the colder end); a memory-to-memory copy counts twice (load and store).
+  uint64_t weighted = 0;
 };
 
 bool InMemory(const ValueLocation& loc) {
@@ -117,6 +123,7 @@ bool InMemory(const ValueLocation& loc) {
 }
 
 EdgeCopies CountEdgeCopies(const opt::Region& r, const opt::NativeAllocation& plan) {
+  const auto frequency = opt::EstimateBlockFrequencies(r);
   EdgeCopies out;
   out.spilled = plan.spilled_values;
   out.spill_bytes = plan.spill_bytes;
@@ -134,14 +141,61 @@ EdgeCopies CountEdgeCopies(const opt::Region& r, const opt::NativeAllocation& pl
           continue;
         const bool src = InMemory(from), dst = InMemory(to);
         ++out.copies[kind][src && dst ? 0 : src || dst ? 1 : 2];
+        out.weighted +=
+            uint64_t(std::min(frequency[bi], frequency[e.target])) * (src && dst ? 2 : 1);
       }
     }
   return out;
 }
 
+const char* KindName(LocationKind kind) {
+  switch (kind) {
+    case LocationKind::kGpr:
+      return "r";
+    case LocationKind::kVector:
+      return "v";
+    case LocationKind::kSpill:
+      return "sp";
+    case LocationKind::kHome:
+      return "home";
+    case LocationKind::kConstant:
+      return "const";
+    default:
+      return "?";
+  }
+}
+
+void PrintHotEdges(const char* name, const opt::Region& r, const opt::NativeAllocation& plan) {
+  const auto frequency = opt::EstimateBlockFrequencies(r);
+  unsigned hottest = 0;
+  for (auto f : frequency) hottest = std::max(hottest, f);
+  for (unsigned bi = 1; bi < r.blocks.size(); ++bi)
+    for (const auto& e : r.blocks[bi].successors) {
+      if (e.target == opt::kInvalid) continue;
+      const unsigned f = std::min(frequency[bi], frequency[e.target]);
+      if (f * 8 < hottest) continue;
+      printf("REGEDGE %s %u->%u f=%u:", name, bi, e.target, f);
+      for (unsigned s = 0; s < opt::kStateSlots; ++s) {
+        const auto a = e.arguments[s], z = r.blocks[e.target].parameters[s];
+        if (a == z || !plan.locations[a] || !plan.locations[z]) continue;
+        const auto& from = *plan.locations[a];
+        const auto& to = *plan.locations[z];
+        if (from.kind == to.kind && from.index == to.index &&
+            (from.kind != LocationKind::kConstant || from.constant == to.constant))
+          continue;
+        printf(" s%u:%s%u->%s%u", s, KindName(from.kind), from.index, KindName(to.kind), to.index);
+      }
+      printf("\n");
+    }
+}
+
 void Print(const char* name, const EdgeCopies& c) {
   static const char* kEdge[] = {"entry", "forward", "back"};
-  printf("REGALLOC %-24s spilled=%u spill_bytes=%u", name, c.spilled, c.spill_bytes);
+  printf("REGALLOC %-32s weighted=%llu spilled=%u spill_bytes=%u",
+         name,
+         static_cast<unsigned long long>(c.weighted),
+         c.spilled,
+         c.spill_bytes);
   for (unsigned k = 0; k < 3; ++k)
     printf("  %s mem-mem=%u reg-mem=%u reg-reg=%u", kEdge[k], c.copies[k][0], c.copies[k][1],
            c.copies[k][2]);
@@ -152,46 +206,112 @@ unsigned MemoryCopies(const EdgeCopies& c) {
   return c.copies[1][0] + c.copies[2][0];
 }
 
-// Allocates `words` with 15/21 GPRs, each without and with spill slot
-// coalescing, checks recovery lowering and returns the four edge-copy counts.
-// Configurations: 15/21 GPRs, each without and with spill slot coalescing.
-// The counts weigh every edge equally: sparse has fewer copies with 21 GPRs
-// in every category, yet its hottest back edge gains two moves and the
-// kernel runs ~10% slower (2026-11-14), so read them with edge frequency.
-constexpr unsigned kConfigs = 4;
-std::array<EdgeCopies, kConfigs> Measure(const char* name,
+// Allocation configurations. The plain counts weigh every edge equally:
+// sparse has fewer copies with 21 GPRs in every category, yet its hottest back
+// edge gains two moves and the kernel runs ~10% slower (2026-11-14), so
+// compare the frequency-weighted cost and the hottest edges.
+struct Config {
+  const char* name;
+  bool gprs21 = false, coalesce = false, loop_frequency = false, george = false, sink = false;
+};
+constexpr Config kConfigs[] = {
+    {"gprs15"},
+    {"gprs15 coalesce", false, true},  // Deployed 2026-11-14.
+    {"gprs21 coalesce", true, true},
+    {"gprs15 coalesce loopfreq", false, true, true},
+    {"gprs15 coalesce george", false, true, false, true},
+    {"gprs15 coalesce sink", false, true, false, false, true},
+    {"gprs15 coalesce all", false, true, true, true, true},
+    {"gprs21 coalesce all", true, true, true, true, true},
+};
+constexpr unsigned kConfigCount = std::size(kConfigs);
+constexpr unsigned kProduction = 1, kAll15 = 6, kAll21 = 7;
+
+// Copies on the hottest back edge (highest frequency, ties to the first).
+unsigned HottestBackEdgeCopies(const opt::Region& r, const opt::NativeAllocation& plan) {
+  const auto frequency = opt::EstimateBlockFrequencies(r);
+  unsigned best_frequency = 0, copies = 0;
+  for (unsigned bi = 1; bi < r.blocks.size(); ++bi)
+    for (const auto& e : r.blocks[bi].successors) {
+      if (e.target == opt::kInvalid || e.target > bi) continue;
+      const unsigned f = std::min(frequency[bi], frequency[e.target]);
+      if (f <= best_frequency) continue;
+      best_frequency = f;
+      copies = 0;
+      for (unsigned s = 0; s < opt::kStateSlots; ++s) {
+        const auto a = e.arguments[s], z = r.blocks[e.target].parameters[s];
+        if (a == z || !plan.locations[a] || !plan.locations[z]) continue;
+        const auto& from = *plan.locations[a];
+        const auto& to = *plan.locations[z];
+        if (!(from.kind == to.kind && from.index == to.index &&
+              (from.kind != LocationKind::kConstant || from.constant == to.constant)))
+          ++copies;
+      }
+    }
+  return copies;
+}
+
+struct Result {
+  EdgeCopies copies;
+  unsigned hottest_back_edge = 0;
+};
+
+// Allocates `words` in every configuration, checks recovery lowering and
+// returns the edge-copy counts.
+std::array<Result, kConfigCount> Measure(const char* name,
                                          std::span<const uint32_t> words,
                                          uint64_t pc) {
-  std::array<EdgeCopies, kConfigs> results{};
+  std::array<Result, kConfigCount> results{};
   auto built = opt::BuildArm64Region(words, pc);
   EXPECT_TRUE(built.region) << name;
   if (!built.region) return results;
-  printf("REGALLOC %s blocks=%zu values=%zu\n", name, built.region->blocks.size(),
+  printf("REGALLOC %s blocks=%zu values=%zu frequencies",
+         name,
+         built.region->blocks.size(),
          built.region->values.size());
-  static const char* kConfig[kConfigs] = {"gprs15", "gprs15 coalesce", "gprs21",
-                                          "gprs21 coalesce"};
-  for (unsigned i = 0; i < kConfigs; ++i) {
+  for (auto f : opt::EstimateBlockFrequencies(*built.region)) printf(" %u", f);
+  printf("\n");
+  for (unsigned i = 0; i < kConfigCount; ++i) {
+    const auto& config = kConfigs[i];
+    opt::Region region = *built.region;
+    if (config.sink) {
+      std::string error;
+      auto moved = opt::SinkPureNodes(region, &error);
+      EXPECT_TRUE(moved) << name << " " << error;
+      printf("REGALLOC %s sink moved=%u\n", name, moved ? *moved : 0);
+    }
     const std::span<const unsigned> gprs =
-        i >= 2 ? std::span<const unsigned>(kGprsWithS) : std::span<const unsigned>(kGprs);
-    const opt::NativeAllocationOptions options{.coalesce_spill_slots = (i & 1) != 0};
-    auto plan = opt::AllocateNative(*built.region, gprs, kVectors, options);
-    EXPECT_TRUE(plan) << name;
+        config.gprs21 ? std::span<const unsigned>(kGprsWithS) : std::span<const unsigned>(kGprs);
+    opt::NativeAllocationOptions options{.coalesce_spill_slots = config.coalesce,
+                                         .loop_frequency = config.loop_frequency,
+                                         .george_coalescing = config.george};
+    auto plan = opt::AllocateNative(region, gprs, kVectors, options);
+    EXPECT_TRUE(plan) << name << " " << config.name;
     if (!plan) continue;
     // Every snapshot must still lower to a valid recovery record.
-    for (unsigned snap = 0; snap < built.region->snapshots.size(); ++snap)
-      EXPECT_TRUE(opt::LowerRecovery(
-          *built.region, snap, plan->locations, 1, 0, 4, {32, 32, plan->spill_bytes}))
-          << name << " snapshot " << snap;
-    results[i] = CountEdgeCopies(*built.region, *plan);
+    for (unsigned snap = 0; snap < region.snapshots.size(); ++snap)
+      EXPECT_TRUE(
+          opt::LowerRecovery(region, snap, plan->locations, 1, 0, 4, {32, 32, plan->spill_bytes}))
+          << name << " " << config.name << " snapshot " << snap;
+    results[i].copies = CountEdgeCopies(region, *plan);
+    results[i].hottest_back_edge = HottestBackEdgeCopies(region, *plan);
     char label[64];
-    snprintf(label, sizeof(label), "%s %s", name, kConfig[i]);
-    Print(label, results[i]);
+    snprintf(label, sizeof(label), "%s %s", name, config.name);
+    Print(label, results[i].copies);
+    printf("REGALLOC %s hottest_back_edge_copies=%u\n", label, results[i].hottest_back_edge);
+    if (config.coalesce) {
+      PrintHotEdges(label, region, *plan);
+      // Spill slot coalescing only renames spill slots: it never adds spills
+      // or edge copies.
+      options.coalesce_spill_slots = false;
+      auto uncoalesced = opt::AllocateNative(region, gprs, kVectors, options);
+      EXPECT_TRUE(uncoalesced) << label;
+      if (!uncoalesced) continue;
+      const auto plain = CountEdgeCopies(region, *uncoalesced);
+      EXPECT_EQ(results[i].copies.spilled, plain.spilled) << label;
+      EXPECT_LE(MemoryCopies(results[i].copies), MemoryCopies(plain)) << label;
+    }
   }
-  // Coalescing only renames spill slots: it never adds spills or edge copies.
-  EXPECT_EQ(results[1].spilled, results[0].spilled) << name;
-  EXPECT_EQ(results[3].spilled, results[2].spilled) << name;
-  EXPECT_LE(MemoryCopies(results[1]), MemoryCopies(results[0])) << name;
-  EXPECT_LE(MemoryCopies(results[3]), MemoryCopies(results[2])) << name;
   return results;
 }
 
@@ -199,8 +319,8 @@ TEST(RegisterAllocationQuality, LuFactorEdgeCopies) {
   auto lu = Measure("lu", kLuFactor, 0x6504);
   // The loop nest needs ~28 guest registers: 15 GPRs spill hundreds of block
   // parameters, and coalescing removes almost all memory-to-memory copies.
-  EXPECT_LT(MemoryCopies(lu[1]) * 10, MemoryCopies(lu[0]));
-  EXPECT_LT(lu[2].spilled, lu[0].spilled);
+  EXPECT_LT(MemoryCopies(lu[kProduction].copies) * 10, MemoryCopies(lu[0].copies));
+  EXPECT_LT(lu[2].copies.spilled, lu[0].copies.spilled);
 }
 
 TEST(RegisterAllocationQuality, OtherHotRegionsDoNotRegress) {
@@ -208,20 +328,37 @@ TEST(RegisterAllocationQuality, OtherHotRegionsDoNotRegress) {
   Measure("fft-accumulate", kFftAccumulate, 0x5470);
   Measure("sor", kSor, 0x6710);
   Measure("montecarlo", kMonteCarlo, 0x6ae4);
-  Measure("sparse", kSparse, 0x67e0);
+}
+
+TEST(RegisterAllocationQuality, SparseHotBackEdge) {
+  auto sparse = Measure("sparse", kSparse, 0x67e0);
+  // The inner loop's self edge carries x14/x15 (post-index), x16 (SUBS),
+  // x17 and NZCV. Report the new configurations against the deployed one.
+  printf("REGALLOC sparse hottest back edge: production=%u all15=%u all21=%u\n",
+         sparse[kProduction].hottest_back_edge,
+         sparse[kAll15].hottest_back_edge,
+         sparse[kAll21].hottest_back_edge);
+  EXPECT_LE(sparse[kAll15].hottest_back_edge, sparse[kProduction].hottest_back_edge);
 }
 
 TEST(RegisterAllocationQuality, SwitchesDisabledByDefaultAndKeyedSeparately) {
   LiteTranslateParams p;
   EXPECT_FALSE(p.enable_spill_slot_coalescing);
   EXPECT_FALSE(p.enable_callee_saved_gprs);
-  bool coalescing_keyed = false, callee_saved_keyed = false;
-  for (auto member : kLiteCodegenOptions) {
-    coalescing_keyed |= member == &LiteTranslateParams::enable_spill_slot_coalescing;
-    callee_saved_keyed |= member == &LiteTranslateParams::enable_callee_saved_gprs;
+  EXPECT_FALSE(p.enable_loop_frequency_allocation);
+  EXPECT_FALSE(p.enable_george_coalescing);
+  EXPECT_FALSE(p.enable_sink_pure_nodes);
+  const std::array<bool LiteTranslateParams::*, 5> switches = {
+      &LiteTranslateParams::enable_spill_slot_coalescing,
+      &LiteTranslateParams::enable_callee_saved_gprs,
+      &LiteTranslateParams::enable_loop_frequency_allocation,
+      &LiteTranslateParams::enable_george_coalescing,
+      &LiteTranslateParams::enable_sink_pure_nodes};
+  for (auto member : switches) {
+    bool keyed = false;
+    for (auto option : kLiteCodegenOptions) keyed |= option == member;
+    EXPECT_TRUE(keyed);
   }
-  EXPECT_TRUE(coalescing_keyed);
-  EXPECT_TRUE(callee_saved_keyed);
 }
 
 }  // namespace

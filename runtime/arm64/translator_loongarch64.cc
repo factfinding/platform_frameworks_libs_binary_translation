@@ -81,6 +81,9 @@ bool g_fpcr_flag_enabled = false;
 bool g_fp_special_fallback_enabled = false;
 bool g_spill_slot_coalescing_enabled = false;
 bool g_callee_saved_gprs_enabled = false;
+bool g_loop_frequency_allocation_enabled = false;
+bool g_george_coalescing_enabled = false;
+bool g_sink_pure_nodes_enabled = false;
 bool g_memory_ir_enabled = true;
 bool g_address_folding_enabled = true;
 bool g_forward_links_enabled = true;
@@ -354,6 +357,16 @@ void UpdateIntegerIRMode() {
   static ConfigStr callee_saved_config("BERBERIS_CALLEE_SAVED_GPRS", "berberis.callee_saved_gprs");
   const char* callee_saved = callee_saved_config.get();
   g_callee_saved_gprs_enabled = callee_saved && strcmp(callee_saved, "1") == 0;
+  static ConfigStr loop_frequency_config("BERBERIS_LOOP_FREQUENCY_ALLOCATION",
+                                         "berberis.loop_frequency_allocation");
+  const char* loop_frequency = loop_frequency_config.get();
+  g_loop_frequency_allocation_enabled = loop_frequency && strcmp(loop_frequency, "1") == 0;
+  static ConfigStr george_config("BERBERIS_GEORGE_COALESCING", "berberis.george_coalescing");
+  const char* george = george_config.get();
+  g_george_coalescing_enabled = george && strcmp(george, "1") == 0;
+  static ConfigStr sink_config("BERBERIS_SINK_PURE_NODES", "berberis.sink_pure_nodes");
+  const char* sink = sink_config.get();
+  g_sink_pure_nodes_enabled = sink && strcmp(sink, "1") == 0;
   static ConfigStr config("BERBERIS_INTEGER_IR", "berberis.integer_ir");
   const char* value = config.get();
   g_integer_ir_enabled = value && strcmp(value, "1") == 0;
@@ -405,6 +418,9 @@ LiteTranslateParams OptimizedCodegenParams() {
   params.enable_fp_special_fallback = g_fp_special_fallback_enabled;
   params.enable_spill_slot_coalescing = g_spill_slot_coalescing_enabled;
   params.enable_callee_saved_gprs = g_callee_saved_gprs_enabled;
+  params.enable_loop_frequency_allocation = g_loop_frequency_allocation_enabled;
+  params.enable_george_coalescing = g_george_coalescing_enabled;
+  params.enable_sink_pure_nodes = g_sink_pure_nodes_enabled;
   params.enable_memory_ir = g_memory_ir_enabled;
   params.enable_address_folding = g_address_folding_enabled;
   params.enable_forward_links = g_forward_links_enabled;

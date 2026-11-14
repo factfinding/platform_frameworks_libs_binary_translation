@@ -4251,6 +4251,8 @@ std::tuple<bool, GuestAddr> TryUnifiedNative(GuestAddr start,
   // The optimizer is transactional. A rejected/budget-limited attempt leaves
   // the verified baseline region available for ordinary native generation.
   if (p.enable_region_optimization) opt::OptimizeRegion(*built.region);
+  // Transactional like the optimizer: a rejected attempt keeps the region.
+  if (p.enable_sink_pure_nodes) opt::SinkPureNodes(*built.region);
   if (p.enable_machine_ir && p.enable_machine_scheduling)
     opt::ScheduleLoongArchIntegers(*built.region);
   auto machine =
@@ -4261,7 +4263,9 @@ std::tuple<bool, GuestAddr> TryUnifiedNative(GuestAddr start,
   if (p.enable_callee_saved_gprs)
     for (auto reg : kCalleeSavedRegisters) registers.push_back(reg.GetPhysicalIndex());
   const opt::NativeAllocationOptions allocation_options{
-      .coalesce_spill_slots = p.enable_spill_slot_coalescing};
+      .coalesce_spill_slots = p.enable_spill_slot_coalescing,
+      .loop_frequency = p.enable_loop_frequency_allocation,
+      .george_coalescing = p.enable_george_coalescing};
   if (machine)
     for (const auto& block : machine->blocks)
       for (const auto& instruction : block)

@@ -57,6 +57,9 @@ inline constexpr auto kLiteCodegenOptions = std::to_array<bool LiteTranslatePara
     &LiteTranslateParams::enable_fp_special_fallback,
     &LiteTranslateParams::enable_spill_slot_coalescing,
     &LiteTranslateParams::enable_callee_saved_gprs,
+    &LiteTranslateParams::enable_loop_frequency_allocation,
+    &LiteTranslateParams::enable_george_coalescing,
+    &LiteTranslateParams::enable_sink_pure_nodes,
 });
 static_assert(kLiteCodegenOptions.size() <= 64);
 }  // namespace berberis

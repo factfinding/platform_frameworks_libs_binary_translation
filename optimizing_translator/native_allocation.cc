@@ -7,6 +7,48 @@
 #include <numeric>
 #include <set>
 namespace berberis::opt {
+std::vector<unsigned> EstimateBlockFrequencies(const Region& r) {
+  constexpr unsigned kMaxLoopDepth = 3;
+  const unsigned n = r.blocks.size();
+  std::vector<std::vector<BlockId>> predecessors(n);
+  for (BlockId b = 0; b < n; ++b)
+    for (const auto& e : r.blocks[b].successors)
+      if (e.target != kInvalid && e.target < n) predecessors[e.target].push_back(b);
+  // One natural loop per header: the union over its back edges. Blocks before
+  // the header are never part of it, so an entry that bypasses the header
+  // (irreducible flow) cannot pull the whole region into the loop.
+  std::vector<unsigned> depth(n, 0);
+  std::vector<bool> body(n);
+  std::vector<BlockId> work;
+  for (BlockId h = 0; h < n; ++h) {
+    std::fill(body.begin(), body.end(), false);
+    body[h] = true;
+    work.clear();
+    bool loop = false;
+    for (auto p : predecessors[h])
+      if (p >= h) {
+        loop = true;
+        if (!body[p]) {
+          body[p] = true;
+          work.push_back(p);
+        }
+      }
+    if (!loop) continue;
+    while (!work.empty()) {
+      const auto b = work.back();
+      work.pop_back();
+      for (auto p : predecessors[b])
+        if (p > h && !body[p]) {
+          body[p] = true;
+          work.push_back(p);
+        }
+    }
+    for (BlockId b = h; b < n; ++b) depth[b] += body[b];
+  }
+  std::vector<unsigned> frequency(n);
+  for (BlockId b = 0; b < n; ++b) frequency[b] = 1u << (3 * std::min(depth[b], kMaxLoopDepth));
+  return frequency;
+}
 std::optional<NativeAllocation> AllocateNative(const Region& r,
                                                std::span<const unsigned> regs,
                                                std::span<const unsigned> vector_regs,
@@ -69,11 +111,19 @@ std::optional<NativeAllocation> AllocateNative(const Region& r,
           if (r.values[e.arguments[s]].definition >= 0) ++scores[s];
   std::vector<unsigned> weight(count, 1), clobbers(count);
   std::vector<std::vector<ValueId>> conflict(count), affinity(count);
+  const auto frequency =
+      options.loop_frequency ? EstimateBlockFrequencies(r) : std::vector<unsigned>{};
+  // Dying-operand reuse inside a block, weighted like a forward edge copy of
+  // the same frequency: either way a missed preference costs one move there.
+  std::map<std::pair<ValueId, ValueId>, unsigned> reuse_weights;
   for (unsigned bi = 0; bi < r.blocks.size(); ++bi) {
     const auto& b = r.blocks[bi];
     unsigned loop_weight = 1;
-    for (const auto& edge : b.successors)
-      if (edge.target != kInvalid && edge.target <= bi) loop_weight = 8;
+    if (options.loop_frequency)
+      loop_weight = frequency[bi];
+    else
+      for (const auto& edge : b.successors)
+        if (edge.target != kInvalid && edge.target <= bi) loop_weight = 8;
     auto use = [&](ValueId v, int point, unsigned profit = 1) {
       if (v != kInvalid) {
         out.last_use[v] = std::max(out.last_use[v], point);
@@ -188,6 +238,7 @@ std::optional<NativeAllocation> AllocateNative(const Region& r,
           if (reused) {
             affinity[v].push_back(id);
             affinity[id].push_back(v);
+            if (options.loop_frequency) reuse_weights[std::minmax(v, id)] += 64 * frequency[bi];
           } else {
             conflict[v].push_back(id);
             conflict[id].push_back(v);
@@ -238,14 +289,25 @@ std::optional<NativeAllocation> AllocateNative(const Region& r,
   auto prefer = [&](ValueId a, ValueId z, unsigned score) {
     if (a != z && candidate[a] && candidate[z]) copy_weights[std::minmax(a, z)] += score;
   };
-  for (ValueId v = 0; v < count; ++v)
-    for (auto z : affinity[v])
-      if (v < z) prefer(v, z, 1);
+  if (options.loop_frequency) {
+    for (auto [pair, score] : reuse_weights) prefer(pair.first, pair.second, score);
+  } else {
+    for (ValueId v = 0; v < count; ++v)
+      for (auto z : affinity[v])
+        if (v < z) prefer(v, z, 1);
+  }
   for (unsigned bi = 1; bi < r.blocks.size(); ++bi)
     for (const auto& e : r.blocks[bi].successors)
-      if (e.target != kInvalid)
+      if (e.target != kInvalid) {
+        // An edge runs about as often as the colder of its two blocks: a
+        // loop's own back edge at the loop's frequency, its entry and exit
+        // edges at the enclosing frequency.
+        const unsigned edge_frequency =
+            options.loop_frequency ? std::min(frequency[bi], frequency[e.target]) : 1;
+        const unsigned edge_score = (e.target <= bi ? 128 : 64) * edge_frequency;
         for (unsigned s = 0; s < kStateSlots; ++s)
-          prefer(e.arguments[s], r.blocks[e.target].parameters[s], e.target <= bi ? 128 : 64);
+          prefer(e.arguments[s], r.blocks[e.target].parameters[s], edge_score);
+      }
   std::vector<std::pair<unsigned, std::pair<ValueId, ValueId>>> copies;
   for (auto [pair, score] : copy_weights) copies.push_back({score, pair});
   std::sort(copies.rbegin(), copies.rend());
@@ -264,7 +326,20 @@ std::optional<NativeAllocation> AllocateNative(const Region& r,
     unsigned high = 0;
     for (auto v : neighbors)
       if (graph[v].size() >= k) ++high;
-    if (high >= k) continue;
+    if (high >= k) {
+      // George: merging is also safe when every significant neighbor of one
+      // side already interferes with the other; the merged node is then no
+      // harder to color than that other side. Under high pressure the Briggs
+      // count rejects almost everything, including a loop variable whose old
+      // and new values never overlap while loop invariants fill the block.
+      auto covered = [&](ValueId x, ValueId y) {
+        for (auto t : graph[x])
+          if (graph[t].size() >= k && !std::binary_search(graph[y].begin(), graph[y].end(), t))
+            return false;
+        return true;
+      };
+      if (!options.george_coalescing || !(covered(a, z) || covered(z, a))) continue;
+    }
     representative[z] = a;
     candidate[z] = false;
     weight[a] += weight[z];
@@ -281,11 +356,15 @@ std::optional<NativeAllocation> AllocateNative(const Region& r,
   }
   conflict = std::move(graph);
   for (auto& values : affinity) values.clear();
+  // Parallel to affinity: the copy weight behind each preference.
+  std::vector<std::vector<unsigned>> affinity_weight(count);
   for (auto [pair, score] : copy_weights) {
     auto a = root_of(pair.first), z = root_of(pair.second);
     if (a != z) {
       affinity[a].push_back(z);
       affinity[z].push_back(a);
+      affinity_weight[a].push_back(score);
+      affinity_weight[z].push_back(score);
     }
   }
   // Color the region interference graph. Simplification prioritizes values
@@ -344,9 +423,14 @@ std::optional<NativeAllocation> AllocateNative(const Region& r,
         // Prefer registers preserved by those bodies for values spanning calls;
         // callee-saved $s0..$s8 (r23..r31) survive every call.
         if (vector ? reg >= 17 : reg < 14 || reg >= 23) score += clobbers[id] * 4;
-        for (auto v : affinity[id])
+        // A copy partner already in this register removes that copy. With
+        // loop_frequency the bonus follows the copy's weight (16 for a
+        // forward edge outside loops), so a hot back edge outweighs cold ones.
+        for (unsigned j = 0; j < affinity[id].size(); ++j) {
+          const auto v = affinity[id][j];
           if (out.locations[v] && out.locations[v]->kind == kind && out.locations[v]->index == reg)
-            score += 16;
+            score += options.loop_frequency ? affinity_weight[id][j] / 4 : 16;
+        }
         if (selected == 32 || score > best) {
           selected = reg;
           best = score;

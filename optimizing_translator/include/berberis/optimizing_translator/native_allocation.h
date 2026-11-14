@@ -27,7 +27,22 @@ struct NativeAllocationOptions {
   // CFG edges between them then need no memory-to-memory copy; register
   // coloring is unchanged.
   bool coalesce_spill_slots = false;
+  // Weigh uses, call spans and copies by the estimated execution frequency
+  // of their block or edge (EstimateBlockFrequencies). Copies on the hottest
+  // edges are coalesced first and dominate register preferences; without
+  // this, only a block ending in a back edge counts as hot (x8), and every
+  // back edge or forward edge weighs the same wherever it is in a loop nest.
+  bool loop_frequency = false;
+  // When the conservative Briggs test rejects a copy merge, accept it if the
+  // George test passes: every neighbor of degree >= k of one side already
+  // interferes with the other side.
+  bool george_coalescing = false;
 };
+// Static frequency estimate per block: 8^depth, with depth the number of
+// natural loops (capped at 3) containing the block. A back edge is an edge to
+// the same or an earlier block; its loop is the header plus the blocks at or
+// after the header that reach the latch without passing through the header.
+std::vector<unsigned> EstimateBlockFrequencies(const Region& region);
 // GPRs r23..r31 ($s0..$s8) are callee-saved: values spanning calls prefer
 // them, like the vector registers that the shared FP bodies leave alone.
 std::optional<NativeAllocation> AllocateNative(const Region& region,
