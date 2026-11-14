@@ -79,6 +79,8 @@ bool g_fp_result_insert_enabled = false;
 bool g_lbt_across_fp_enabled = false;
 bool g_fpcr_flag_enabled = false;
 bool g_fp_special_fallback_enabled = false;
+bool g_spill_slot_coalescing_enabled = false;
+bool g_callee_saved_gprs_enabled = false;
 bool g_memory_ir_enabled = true;
 bool g_address_folding_enabled = true;
 bool g_forward_links_enabled = true;
@@ -345,6 +347,13 @@ void UpdateIntegerIRMode() {
   static ConfigStr special_config("BERBERIS_FP_SPECIAL_FALLBACK", "berberis.fp_special_fallback");
   const char* special = special_config.get();
   g_fp_special_fallback_enabled = g_native_fp_enabled && special && strcmp(special, "1") == 0;
+  static ConfigStr coalescing_config("BERBERIS_SPILL_SLOT_COALESCING",
+                                     "berberis.spill_slot_coalescing");
+  const char* coalescing = coalescing_config.get();
+  g_spill_slot_coalescing_enabled = coalescing && strcmp(coalescing, "1") == 0;
+  static ConfigStr callee_saved_config("BERBERIS_CALLEE_SAVED_GPRS", "berberis.callee_saved_gprs");
+  const char* callee_saved = callee_saved_config.get();
+  g_callee_saved_gprs_enabled = callee_saved && strcmp(callee_saved, "1") == 0;
   static ConfigStr config("BERBERIS_INTEGER_IR", "berberis.integer_ir");
   const char* value = config.get();
   g_integer_ir_enabled = value && strcmp(value, "1") == 0;
@@ -394,6 +403,8 @@ LiteTranslateParams OptimizedCodegenParams() {
   params.enable_fp_result_insert = g_fp_result_insert_enabled;
   params.enable_fpcr_flag = g_fpcr_flag_enabled;
   params.enable_fp_special_fallback = g_fp_special_fallback_enabled;
+  params.enable_spill_slot_coalescing = g_spill_slot_coalescing_enabled;
+  params.enable_callee_saved_gprs = g_callee_saved_gprs_enabled;
   params.enable_memory_ir = g_memory_ir_enabled;
   params.enable_address_folding = g_address_folding_enabled;
   params.enable_forward_links = g_forward_links_enabled;

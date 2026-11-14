@@ -106,6 +106,13 @@ struct LiteTranslateParams {
   // without native FP. Lazy-FPSR regions drop, rather than fold, host Flags
   // at exits taken with a special FPCR, and MSR FPCR clears host Flags.
   bool enable_fp_special_fallback = false;
+  // Unified backend register allocation: give copy-connected spilled values
+  // (typically one guest register's block parameters across a loop nest) one
+  // shared stack slot, so CFG edges between them need no load/store pair.
+  bool enable_spill_slot_coalescing = false;
+  // Unified backend register allocation: add the callee-saved $s0..$s5 to the
+  // 15 allocatable GPRs. Values in them survive helper calls without saves.
+  bool enable_callee_saved_gprs = false;
   // Per-artifact planning state, not serialized. Null uses bounded JIT history;
   // symbolic translation without an explicit context conservatively stays local.
   FpHelperSharingContext* fp_helper_sharing_context = nullptr;

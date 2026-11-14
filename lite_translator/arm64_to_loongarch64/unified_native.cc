@@ -48,8 +48,16 @@ constexpr std::array<R, 15> kRegisters = {A::a0,
                                           A::t6,
                                           A::t7,
                                           A::t8};
+// enable_callee_saved_gprs: $s0..$s5 join the bank. The unified backend has no
+// other use for them ($s6 is the FPCR flag, $s7/$s8 the PC and ThreadState);
+// every helper, trampoline and the host-call recovery setjmp preserve them,
+// and Lite regions reload their own $s0..$s6 caches at entry, so values in
+// them never need saving around calls and never outlive the region.
+constexpr std::array<R, 6> kCalleeSavedRegisters = {A::s0, A::s1, A::s2, A::s3, A::s4, A::s5};
 R Physical(unsigned index) {
   for (auto r : kRegisters)
+    if (r.GetPhysicalIndex() == index) return r;
+  for (auto r : kCalleeSavedRegisters)
     if (r.GetPhysicalIndex() == index) return r;
   UNREACHABLE();
 }
@@ -4248,8 +4256,12 @@ std::tuple<bool, GuestAddr> TryUnifiedNative(GuestAddr start,
   auto machine =
       p.enable_machine_ir ? opt::LowerLoongArch(*built.region) : std::optional<opt::MachineIR>{};
   if (machine && opt::VerifyMachineIR(*built.region, *machine)) return {false, start};
-  std::array<unsigned, kRegisters.size()> registers;
-  for (unsigned i = 0; i < registers.size(); ++i) registers[i] = kRegisters[i].GetPhysicalIndex();
+  std::vector<unsigned> registers;
+  for (auto reg : kRegisters) registers.push_back(reg.GetPhysicalIndex());
+  if (p.enable_callee_saved_gprs)
+    for (auto reg : kCalleeSavedRegisters) registers.push_back(reg.GetPhysicalIndex());
+  const opt::NativeAllocationOptions allocation_options{
+      .coalesce_spill_slots = p.enable_spill_slot_coalescing};
   if (machine)
     for (const auto& block : machine->blocks)
       for (const auto& instruction : block)
@@ -4282,12 +4294,14 @@ std::tuple<bool, GuestAddr> TryUnifiedNative(GuestAddr start,
       if (n.op == Op::kStoreExclusive && n.access_bytes == 16 && !(hwcap & (1UL << 15)))
         return {false, start};
 
-  auto allocation = opt::AllocateNative(*built.region, registers, vector_registers);
+  auto allocation =
+      opt::AllocateNative(*built.region, registers, vector_registers, allocation_options);
   if (allocation && p.enable_live_range_splitting) {
     auto split_region = *built.region;
     auto splits = opt::SplitNativeLiveRanges(split_region, *allocation);
     if (splits && *splits) {
-      auto split_allocation = opt::AllocateNative(split_region, registers, vector_registers);
+      auto split_allocation =
+          opt::AllocateNative(split_region, registers, vector_registers, allocation_options);
       if (split_allocation && FrameBytes(split_region, *split_allocation) <= 2032) {
         *built.region = std::move(split_region);
         allocation = std::move(split_allocation);

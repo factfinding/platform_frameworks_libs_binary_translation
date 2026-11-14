@@ -66,6 +66,10 @@ LiteTranslateParams SystemCompileParams() {
   p.enable_fp_special_fallback =
       p.enable_native_fp &&
       enabled("BERBERIS_FP_SPECIAL_FALLBACK", "berberis.fp_special_fallback", false);
+  p.enable_spill_slot_coalescing =
+      enabled("BERBERIS_SPILL_SLOT_COALESCING", "berberis.spill_slot_coalescing", false);
+  p.enable_callee_saved_gprs =
+      enabled("BERBERIS_CALLEE_SAVED_GPRS", "berberis.callee_saved_gprs", false);
   p.enable_memory_ir = enabled("BERBERIS_MEMORY_IR", "berberis.memory_ir", true);
   p.enable_address_folding = enabled("BERBERIS_ADDRESS_FOLDING", "berberis.address_folding", true);
   p.enable_forward_links = enabled("BERBERIS_FORWARD_LINKS", "berberis.forward_links", true);

@@ -160,6 +160,7 @@ cc_test {
         "unified_ir_test.cc",
         "unified_native_test.cc",
         "native_fp_loongarch64_test.cc",
+        "register_allocation_loongarch64_test.cc",
         "unified_lifecycle_test.cc",
         ":berberis_arm64_ucontext_layout_test_srcs",
         "recovery_map_test.cc",

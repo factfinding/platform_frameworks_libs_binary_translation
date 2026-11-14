@@ -9,7 +9,8 @@
 namespace berberis::opt {
 std::optional<NativeAllocation> AllocateNative(const Region& r,
                                                std::span<const unsigned> regs,
-                                               std::span<const unsigned> vector_regs) {
+                                               std::span<const unsigned> vector_regs,
+                                               NativeAllocationOptions options) {
   if (Verify(r) || regs.empty()) return std::nullopt;
   std::set<unsigned> unique;
   for (auto reg : regs)
@@ -340,8 +341,9 @@ std::optional<NativeAllocation> AllocateNative(const Region& r,
       if (!unavailable.count(reg)) {
         unsigned score = 1;
         // The shared precise FP body clobbers t2..t8 and vr9..vr16.
-        // Prefer registers preserved by those bodies for values spanning calls.
-        if (vector ? reg >= 17 : reg < 14) score += clobbers[id] * 4;
+        // Prefer registers preserved by those bodies for values spanning calls;
+        // callee-saved $s0..$s8 (r23..r31) survive every call.
+        if (vector ? reg >= 17 : reg < 14 || reg >= 23) score += clobbers[id] * 4;
         for (auto v : affinity[id])
           if (out.locations[v] && out.locations[v]->kind == kind && out.locations[v]->index == reg)
             score += 16;
@@ -367,6 +369,82 @@ std::optional<NativeAllocation> AllocateNative(const Region& r,
         while (unavailable_spills.count(slot)) slot += bytes;
       out.locations[id] = ValueLocation{LocationKind::kSpill, type, slot, {}};
       ++out.spilled_values;
+      auto& total = vector ? vector_spill_bytes : scalar_spill_bytes;
+      total = std::max(total, slot + bytes);
+    }
+  }
+  if (options.coalesce_spill_slots) {
+    // Spilled roots join one group across a copy affinity (hottest first)
+    // unless a member of one interferes with a member of the other. Values
+    // are block-local, so a chain of spilled block parameters for the same
+    // architectural register usually becomes one group: one slot, and no
+    // load/store pair on the edges between its members. Each group then
+    // gets the lowest slot that no interfering group of its type uses.
+    auto spilled = [&](ValueId v) {
+      return out.locations[v] && out.locations[v]->kind == LocationKind::kSpill;
+    };
+    std::vector<ValueId> group(count);
+    std::iota(group.begin(), group.end(), 0);
+    auto find = [&](ValueId v) {
+      while (group[v] != v) {
+        group[v] = group[group[v]];
+        v = group[v];
+      }
+      return v;
+    };
+    std::vector<std::vector<ValueId>> members(count);
+    std::vector<ValueId> roots;
+    for (auto id : stack)
+      if (spilled(id)) {
+        members[id] = {id};
+        roots.push_back(id);
+      }
+    std::vector<uint32_t> mark(count, 0);
+    uint32_t epoch = 0;
+    for (const auto& [score, pair] : copies) {
+      auto a = root_of(pair.first), z = root_of(pair.second);
+      if (a == z || !spilled(a) || !spilled(z) || r.values[a].type != r.values[z].type) continue;
+      auto ga = find(a), gz = find(z);
+      if (ga == gz) continue;
+      ++epoch;
+      for (auto m : members[gz]) mark[m] = epoch;
+      bool interferes = false;
+      for (auto m : members[ga]) {
+        for (auto v : conflict[m])
+          if (mark[v] == epoch) {
+            interferes = true;
+            break;
+          }
+        if (interferes) break;
+      }
+      if (interferes) continue;
+      if (members[ga].size() < members[gz].size()) std::swap(ga, gz);
+      group[gz] = ga;
+      members[ga].insert(members[ga].end(), members[gz].begin(), members[gz].end());
+      members[gz].clear();
+    }
+    std::vector<ValueId> groups;
+    std::vector<uint64_t> group_weight(count, 0);
+    for (auto id : roots) {
+      group_weight[find(id)] += weight[id];
+      if (find(id) == id) groups.push_back(id);
+    }
+    std::stable_sort(groups.begin(), groups.end(), [&](ValueId x, ValueId y) {
+      return group_weight[x] > group_weight[y];
+    });
+    std::vector<int64_t> slot_of(count, -1);
+    scalar_spill_bytes = vector_spill_bytes = 0;
+    for (auto g : groups) {
+      const bool vector = r.values[g].type == Type::kV128;
+      const unsigned bytes = vector ? 16 : 8;
+      std::set<int64_t> taken;
+      for (auto m : members[g])
+        for (auto v : conflict[m])
+          if (spilled(v)) taken.insert(slot_of[find(v)]);
+      unsigned slot = 0;
+      while (taken.count(slot)) slot += bytes;
+      slot_of[g] = slot;
+      for (auto m : members[g]) out.locations[m]->index = slot;
       auto& total = vector ? vector_spill_bytes : scalar_spill_bytes;
       total = std::max(total, slot + bytes);
     }
