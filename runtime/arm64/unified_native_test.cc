@@ -25,12 +25,14 @@
 #include <cstring>
 #include <ctime>
 #include <thread>
+#include <tuple>
 #include <vector>
 
 #include "berberis/assembler/loongarch64.h"
 #include "berberis/guest_os_primitives/guest_thread.h"
 #include "berberis/guest_state/guest_state.h"
 #include "berberis/interpreter/arm64/interpreter.h"
+#include "berberis/lite_translator/lite_codegen_options.h"
 #include "berberis/lite_translator/lite_translate_region.h"
 #include "berberis/lite_translator/shared_fp_helper.h"
 #include "berberis/optimizing_translator/fp_helper_key.h"
@@ -6427,6 +6429,96 @@ TEST(UnifiedNativeTest, ExtendedRegionBoundaryCostComparison) {
              (unsigned long long)ns);
     }
   cache->InvalidateGuestRange(pc, pc + words.size() * 4);
+}
+
+// enable_region_tails: an early-return path placed after a RET stays in the
+// region instead of exiting to a separate one; anything past the classic end
+// that cannot be translated falls back to that end.
+std::tuple<bool, GuestAddr, unsigned> CompileTails(const std::vector<uint32_t>& words,
+                                                   MachineCode& code,
+                                                   bool tails) {
+  InitHostEntries();
+  LiteTranslateParams p;
+  p.allow_dispatch = false;
+  p.enable_integer_ir = true;
+  p.enable_unified_native = true;
+  p.enable_forward_links = true;
+  p.enable_region_tails = tails;
+  TranslationMetrics m;
+  p.metrics = &m;
+  p.end_pc = ToGuestAddr(words.data() + words.size());
+  auto [ok, end] = TryLiteTranslateRegion(ToGuestAddr(words.data()), &code, p);
+  return {ok, end, m.unified_native_regions};
+}
+
+TEST(UnifiedNativeTest, RegionTailsKeepEarlyReturnPathsInOneRegion) {
+  // ldr w9, [x0]; cbz w9, 1f; add x1, x1, #1; ret; 1: add x1, x1, #2; ret
+  const std::vector<uint32_t> words{
+      0xb9400009, 0x34000069, 0x91000421, 0xd65f03c0, 0x91000821, 0xd65f03c0};
+  constexpr GuestAddr kReturn = 0x123450;
+  for (bool tails : {false, true}) {
+    SCOPED_TRACE(tails ? "tails" : "classic");
+    MachineCode code;
+    auto [ok, end, regions] = CompileTails(words, code, tails);
+    ASSERT_TRUE(ok);
+    EXPECT_EQ(regions, 1u);
+    // The classic region ends at the first RET.
+    EXPECT_EQ(end, tails ? ToGuestAddr(words.data() + words.size()) : ToGuestAddr(&words[4]));
+    ScopedExecRegion exec(&code);
+    for (uint32_t flag : {0u, 7u}) {
+      uint32_t memory = flag;
+      ThreadState state{};
+      state.cpu.x[0] = ToGuestAddr(&memory);
+      state.cpu.x[1] = 40;
+      state.cpu.x[30] = kReturn;
+      ExecuteNative(exec.GetHostCodeAddr(), words, state);
+      EXPECT_EQ(state.cpu.x[9], flag);
+      if (flag) {
+        EXPECT_EQ(state.cpu.x[1], 41u);
+        EXPECT_EQ(state.cpu.insn_addr, kReturn);
+      } else if (tails) {
+        EXPECT_EQ(state.cpu.x[1], 42u);
+        EXPECT_EQ(state.cpu.insn_addr, kReturn);
+      } else {
+        // The early-return path is outside the classic region.
+        EXPECT_EQ(state.cpu.x[1], 40u);
+        EXPECT_EQ(state.cpu.insn_addr, ToGuestAddr(&words[4]));
+      }
+    }
+  }
+}
+
+TEST(UnifiedNativeTest, RegionTailsFallBackToTheClassicEnd) {
+  // ldr w9, [x0]; cbz w9, 1f; ret; udf #0; 1: add x1, x1, #2; ret
+  // The pending target lies beyond an untranslatable word.
+  const std::vector<uint32_t> words{
+      0xb9400009, 0x34000069, 0xd65f03c0, 0x00000000, 0x91000821, 0xd65f03c0};
+  MachineCode code;
+  auto [ok, end, regions] = CompileTails(words, code, true);
+  ASSERT_TRUE(ok);
+  EXPECT_EQ(regions, 1u);
+  EXPECT_EQ(end, ToGuestAddr(&words[3]));
+}
+
+TEST(UnifiedNativeTest, RegionTailsLeaveLoopNestsAlone) {
+  // 1: subs x1, x1, #1; b.ne 1b; cbz x2, 2f; ret; 2: add x1, x1, #2; ret
+  // The tail of a region with a loop stays outside: its exit block would
+  // couple the loop's values in the allocator.
+  const std::vector<uint32_t> words{
+      0xf1000421, 0x54ffffe1, 0xb4000042, 0xd65f03c0, 0x91000821, 0xd65f03c0};
+  MachineCode code;
+  auto [ok, end, regions] = CompileTails(words, code, true);
+  ASSERT_TRUE(ok);
+  EXPECT_EQ(regions, 1u);
+  EXPECT_EQ(end, ToGuestAddr(&words[4]));
+}
+
+TEST(UnifiedNativeTest, RegionTailsDisabledByDefaultAndKeyed) {
+  EXPECT_FALSE(LiteTranslateParams{}.enable_region_tails);
+  bool keyed = false;
+  for (auto member : kLiteCodegenOptions)
+    keyed |= member == &LiteTranslateParams::enable_region_tails;
+  EXPECT_TRUE(keyed);
 }
 }  // namespace
 }  // namespace berberis

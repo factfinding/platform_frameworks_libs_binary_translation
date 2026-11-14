@@ -61,6 +61,8 @@ inline constexpr auto kLiteCodegenOptions = std::to_array<bool LiteTranslatePara
     &LiteTranslateParams::enable_george_coalescing,
     &LiteTranslateParams::enable_sink_pure_nodes,
     &LiteTranslateParams::enable_eager_fp_environment,
+    &LiteTranslateParams::enable_region_tails,
+    &LiteTranslateParams::enable_bitwise_fp_skip_fcsr,
 });
 static_assert(kLiteCodegenOptions.size() <= 64);
 }  // namespace berberis

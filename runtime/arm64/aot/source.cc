@@ -77,6 +77,9 @@ LiteTranslateParams SystemCompileParams() {
   p.enable_sink_pure_nodes = enabled("BERBERIS_SINK_PURE_NODES", "berberis.sink_pure_nodes", false);
   p.enable_eager_fp_environment =
       enabled("BERBERIS_EAGER_FP_ENVIRONMENT", "berberis.eager_fp_environment", false);
+  p.enable_region_tails = enabled("BERBERIS_REGION_TAILS", "berberis.region_tails", false);
+  p.enable_bitwise_fp_skip_fcsr =
+      enabled("BERBERIS_BITWISE_FP_SKIP_FCSR", "berberis.bitwise_fp_skip_fcsr", false);
   p.enable_memory_ir = enabled("BERBERIS_MEMORY_IR", "berberis.memory_ir", true);
   p.enable_address_folding = enabled("BERBERIS_ADDRESS_FOLDING", "berberis.address_folding", true);
   p.enable_forward_links = enabled("BERBERIS_FORWARD_LINKS", "berberis.forward_links", true);

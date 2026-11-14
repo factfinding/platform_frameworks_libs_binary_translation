@@ -128,6 +128,14 @@ struct LiteTranslateParams {
   // of comparing the guest FPCR against the cached value at the first FP
   // operation of every block.
   bool enable_eager_fp_environment = false;
+  // Unified backend region formation: keep collecting past a RET/BR/BLR or
+  // an unconditional branch out while an earlier forward branch targets code
+  // ahead (early-return tails), instead of exiting to a separate region.
+  bool enable_region_tails = false;
+  // Unified backend with native FP: a region whose only FP operations are
+  // FABS/FNEG does not own host FCSR (no save/set at entry, no Flag folding
+  // or restore at exits).
+  bool enable_bitwise_fp_skip_fcsr = false;
   // Per-artifact planning state, not serialized. Null uses bounded JIT history;
   // symbolic translation without an explicit context conservatively stays local.
   FpHelperSharingContext* fp_helper_sharing_context = nullptr;

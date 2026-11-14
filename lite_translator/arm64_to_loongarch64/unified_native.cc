@@ -9,6 +9,7 @@
 #include <array>
 #include <atomic>
 #include <bit>
+#include <optional>
 #include <vector>
 
 #include "berberis/assembler/loongarch64.h"
@@ -114,10 +115,30 @@ bool HasFloatingPoint(const Region& r) {
       if (n.op == Op::kFloat) return true;
   return false;
 }
-bool NeedsHardwareFpEnvironment(const Region& r) {
+// Target of a direct B, B.cond, CBZ/CBNZ or TBZ/TBNZ; nullopt for anything else.
+std::optional<uint64_t> DirectBranchTarget(uint32_t word, uint64_t pc) {
+  auto offset = [](uint32_t field, unsigned bits) {
+    return int64_t(uint64_t(field) << (64 - bits)) >> (64 - bits);
+  };
+  if ((word & 0xfc000000u) == 0x14000000u) return pc + offset(word & 0x3ffffffu, 26) * 4;
+  if ((word & 0xff000010u) == 0x54000000u || (word & 0x7e000000u) == 0x34000000u)
+    return pc + offset((word >> 5) & 0x7ffffu, 19) * 4;
+  if ((word & 0x7e000000u) == 0x36000000u) return pc + offset((word >> 5) & 0x3fffu, 14) * 4;
+  return std::nullopt;
+}
+// With `bitwise_without_fcsr` (native FP and berberis.bitwise_fp_skip_fcsr),
+// FABS/FNEG do not count: their native lowering reads neither rounding mode
+// nor exception enables, raises no Flags and passes FPSR through, and FPCR
+// special modes still branch to the fallback. A region whose FP work is only
+// these then skips the FCSR save/set, Flag folding and restore at its entry
+// and every exit, e.g. a libm fabs() reached through its PLT stub.
+bool NeedsHardwareFpEnvironment(const Region& r, bool bitwise_without_fcsr = false) {
   for (const auto& b : r.blocks)
     for (const auto& n : b.nodes)
-      if (n.op == Op::kFloat && n.fp.operation != FpOperation::kToInt) return true;
+      if (n.op == Op::kFloat && n.fp.operation != FpOperation::kToInt &&
+          !(bitwise_without_fcsr &&
+            (n.fp.operation == FpOperation::kAbs || n.fp.operation == FpOperation::kNeg)))
+        return true;
   return false;
 }
 // Node shapes that NativeFloat/NativeCompare lower without an unconditional
@@ -548,22 +569,24 @@ class Emitter {
       if (seed) fp_classes_ = opt::AnalyzeFpClasses(r);
     }
     unaligned_vector_load_ = (hwcap & HWCAP_LOONGARCH_UAL) != 0;
+    hardware_fp_ =
+        NeedsHardwareFpEnvironment(r, p.enable_native_fp && p.enable_bitwise_fp_skip_fcsr);
     // The prologue loads FPCR only for regions that need the FP environment.
-    fpcr_flag_ = p.enable_native_fp && p.enable_fpcr_flag && NeedsHardwareFpEnvironment(r);
+    fpcr_flag_ = p.enable_native_fp && p.enable_fpcr_flag && hardware_fp_;
     special_fallback_ = p.enable_native_fp && p.enable_fp_special_fallback;
-    eager_fp_environment_ = p.enable_eager_fp_environment && NeedsHardwareFpEnvironment(r);
+    eager_fp_environment_ = p.enable_eager_fp_environment && hardware_fp_;
     // With the special-FPCR fallback a lazy region decides at each exit, from
     // the FPCR it ran with, whether to fold host Flags; that FPCR must stay
     // constant inside the region.
-    lazy_fpsr_ = p.enable_native_fp && p.enable_lazy_fpsr && NeedsHardwareFpEnvironment(r) &&
-                 !ObservesFpsr(r) && AllFloatNative(r) && !(special_fallback_ && WritesFpcr(r));
+    lazy_fpsr_ = p.enable_native_fp && p.enable_lazy_fpsr && hardware_fp_ && !ObservesFpsr(r) &&
+                 AllFloatNative(r) && !(special_fallback_ && WritesFpcr(r));
     lbt_arm_ = p.enable_lbt && (hwcap & HWCAP_LOONGARCH_LBT_ARM);
     lbt_x86_ = lbt_arm_ && (hwcap & HWCAP_LOONGARCH_LBT_X86);
   }
   void Run() {
     for (unsigned i = 0; i < region_.blocks.size(); ++i) labels_.push_back(as_.MakeLabel());
     if (frame_) as_.AddiD(A::sp, A::sp, -int(frame_));
-    if (NeedsHardwareFpEnvironment(region_)) {
+    if (hardware_fp_) {
       as_.Movfcsr2gr(A::t0);
       as_.StD(A::t0, A::sp, FpBase() + 272);
       as_.Vst(A::vr4, A::sp, FpBase() + 288);
@@ -2162,6 +2185,9 @@ class Emitter {
     if (output && output->kind == LocationKind::kSpill) WriteVector(*output, dst);
   }
   ValueId known_fpcr_ = kInvalid;
+  // The region owns host FCSR: saved/set at entry, Flags folded and restored
+  // at every exit. See NeedsHardwareFpEnvironment.
+  bool hardware_fp_ = false;
   // enable_eager_fp_environment: FCSR always matches the current FPCR value
   // inside the region, so blocks skip the per-block FPCR comparison.
   bool eager_fp_environment_ = false;
@@ -2290,7 +2316,7 @@ class Emitter {
     as_.Bind(ready);
   }
   void EnsureFpEnvironment(ValueId fpcr) {
-    if (!NeedsHardwareFpEnvironment(region_) || known_fpcr_ == fpcr) return;
+    if (!hardware_fp_ || known_fpcr_ == fpcr) return;
     auto* unchanged = as_.MakeLabel();
     Read(*plan_.locations[fpcr], A::t0);
     as_.LdWU(A::t1, A::sp, FpBase() + 256);
@@ -2299,7 +2325,7 @@ class Emitter {
     as_.Bind(unchanged);
   }
   void RestoreFpEnvironment() {
-    if (!NeedsHardwareFpEnvironment(region_)) return;
+    if (!hardware_fp_) return;
     as_.Vld(A::vr4, A::sp, FpBase() + 288);
     if (cache_fp_pair_) as_.Vld(A::vr5, A::sp, FpBase() + 304);
     as_.LdD(A::t0, A::sp, FpBase() + 272);
@@ -2361,7 +2387,7 @@ class Emitter {
         return {0, 0};
       }
     }
-    auto key = opt::EncodeFpHelperKey({n.fp, n.width, NeedsHardwareFpEnvironment(region_)});
+    auto key = opt::EncodeFpHelperKey({n.fp, n.width, hardware_fp_});
     if (key && params_.enable_fp_helper_cost_model &&
         !ShouldShareFpHelper(*key, region_.source_begin, calls, params_.fp_helper_sharing_context))
       key.reset();
@@ -2373,8 +2399,13 @@ class Emitter {
   int FpBase() const { return plan_.spill_bytes + 32; }
   void EmitFpBody(const FpBody& body) {
     as_.Bind(body.label);
-    EmitFpLeaf(as_, body.descriptor, body.width, NeedsHardwareFpEnvironment(region_), A::sp,
-               FpBase(), [&](R reg, uint64_t address) {
+    EmitFpLeaf(as_,
+               body.descriptor,
+               body.width,
+               hardware_fp_,
+               A::sp,
+               FpBase(),
+               [&](R reg, uint64_t address) {
                  Reference(reg, address, CodeReferenceKind::kHostAddress, address);
                });
   }
@@ -4224,11 +4255,27 @@ std::tuple<bool, GuestAddr> TryUnifiedNative(GuestAddr start,
     limited.end_pc = std::min<uint64_t>(p.end_pc, start + 64 * 4);
     return TryUnifiedNative(start, code, limited);
   };
+  // enable_region_tails: a RET/BR/BLR or an unconditional branch out of the
+  // window no longer ends collection while an earlier forward branch still
+  // targets code ahead in the window (an early-return path such as
+  // `cbz w9, 1f; ...; ret; 1: ...; ret`). Otherwise that target is a region
+  // exit and every execution of it pays a separate region entry and exit.
+  // `first_stop` keeps the classic end: anything that goes wrong past it
+  // (unreadable or unsupported words, a failed build) falls back to it.
+  // Only loop-free code is extended. There region transitions dominate (a
+  // small leaf function and its early return); in a loop nest the tail is
+  // cold, yet its exit block, where all state is live, couples the loops'
+  // copy-connected values and costs them registers (sparse: +8-20%).
+  uint64_t pending_target = 0;
+  size_t first_stop = 0;
+  bool past_stop = false;
+  bool loop = false;
   for (auto pc = start; pc + 4 <= end; pc += 4) {
     uint32_t word;
     if (p.source) {
       auto read = p.source->ReadInstruction(pc);
       if (!read) {
+        if (past_stop) break;
         if (words.size() >= 64) return smaller();
         return {false, start};
       }
@@ -4240,23 +4287,42 @@ std::tuple<bool, GuestAddr> TryUnifiedNative(GuestAddr start,
     // counted as native coverage. Reconsider partial regions only with a cost
     // model that accounts for the added dispatch/state boundaries.
     if (!opt::SupportsArm64(word, pc)) {
+      if (past_stop) break;
       if (words.size() >= 64) return smaller();
       return {false, start};
     }
     words.push_back(word);
     if (opt::IsArm64RuntimeBoundary(word)) break;
+    if (p.enable_region_tails)
+      if (auto target = DirectBranchTarget(word, pc)) {
+        if (*target <= pc) loop = true;
+        if (*target > pc && *target < end) pending_target = std::max(pending_target, *target);
+      }
+    bool stop = false;
     const uint32_t register_branch = word & 0xfffffc1fu;
     if (register_branch == 0xd61f0000u || register_branch == 0xd63f0000u ||
         register_branch == 0xd65f0000u)
-      break;
+      stop = true;
     if ((word & 0x7c000000u) == 0x14000000u) {
       const uint64_t imm = word & 0x3ffffffu;
       const uint64_t target = pc + ((imm ^ 0x2000000u) - 0x2000000u) * 4;
-      if (target <= pc || target >= end) break;
+      if (target <= pc || target >= end) stop = true;
     }
+    if (!stop) continue;
+    if (!past_stop) first_stop = words.size();
+    if (!p.enable_region_tails || loop || pending_target <= pc) break;
+    past_stop = true;
+  }
+  if (past_stop && pending_target >= start + words.size() * 4) {
+    // The pending target was never reached: keep the classic region.
+    words.resize(first_stop);
   }
   if (words.empty()) return {false, start};
   auto built = opt::BuildArm64Region(words, start, kNativeRegionBudget);
+  if (!built.region && past_stop && words.size() > first_stop) {
+    words.resize(first_stop);
+    built = opt::BuildArm64Region(words, start, kNativeRegionBudget);
+  }
   if (!built.region) {
     if (words.size() > 64) return smaller();
     return {false, start};

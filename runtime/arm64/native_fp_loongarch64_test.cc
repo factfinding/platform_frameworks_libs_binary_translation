@@ -204,7 +204,8 @@ size_t CompileWords(const std::vector<uint32_t>& body,
                     bool lbt_across_fp = false,
                     bool fpcr_flag = false,
                     bool special_fallback = false,
-                    bool eager_fp_environment = false) {
+                    bool eager_fp_environment = false,
+                    bool bitwise_skip_fcsr = false) {
   InitHostEntries();
   words = body;
   for (unsigned i = 0; i < 3; ++i) words.push_back(0xd503201f);
@@ -220,6 +221,7 @@ size_t CompileWords(const std::vector<uint32_t>& body,
   p.enable_fpcr_flag = fpcr_flag;
   p.enable_fp_special_fallback = special_fallback;
   p.enable_eager_fp_environment = eager_fp_environment;
+  p.enable_bitwise_fp_skip_fcsr = bitwise_skip_fcsr;
   // Shared-helper sharing depends on process history (first sighting stays
   // local), which would bias the size comparison by compile order.
   p.enable_shared_fp_helpers = false;
@@ -489,6 +491,43 @@ TEST(NativeFpTest, EagerFpEnvironmentMatchesExactPath) {
   printf("EAGER_FP_ENVIRONMENT bytes eager=%zu compare=%zu\n", eager_bytes, compare_bytes);
 }
 
+// enable_bitwise_fp_skip_fcsr: a region with only FABS/FNEG (scalar and
+// vector) runs without owning host FCSR. Results, FPSR and FPCR must match
+// the exact path under ordinary and special (AH, FZ, DN) FPCR values, and
+// the region must be smaller than the one that saves and restores FCSR.
+TEST(NativeFpTest, BitwiseOnlyRegionsSkipFcsr) {
+  // fabs s0,s1; fneg d2,d3; fabs v4.4s,v5.4s; fneg v6.2d,v7.2d
+  const std::vector<uint32_t> body{0x1e20c020, 0x1e614062, 0x4ea0f8a4, 0x6ee0f8e6};
+  MachineCode skip_code, keep_code, exact_code;
+  std::vector<uint32_t> skip_words, keep_words, exact_words;
+  const size_t skip_bytes =
+      CompileWords(body, true, true, skip_code, skip_words, true, true, true, true, true, true);
+  const size_t keep_bytes =
+      CompileWords(body, true, true, keep_code, keep_words, true, true, true, true, true, false);
+  CompileWords(body, false, false, exact_code, exact_words);
+  EXPECT_LT(skip_bytes, keep_bytes);
+  ScopedExecRegion skip(&skip_code), exact(&exact_code);
+  g_rng = 0xB17;
+  constexpr uint32_t kFpcr[] = {0, 0x00400000, 0x00000002, 0x01000000, 0x02000000, 0x03000002};
+  for (unsigned i = 0; i < 20000; ++i) {
+    ThreadState expected{}, actual{};
+    expected.cpu.cached_fpcr = kFpcr[i % std::size(kFpcr)];
+    for (unsigned reg = 0; reg < 8; ++reg)
+      expected.cpu.v[reg] = Vector(reg < 2 || reg == 4 || reg == 5);
+    expected.cpu.flags = 0xb;
+    expected.cpu.emulated_fpsr = (i & 1) ? 0x08000010u : 0;
+    actual.cpu = expected.cpu;
+    Execute(exact.GetHostCodeAddr(), exact_words, expected);
+    Execute(skip.GetHostCodeAddr(), skip_words, actual);
+    for (unsigned reg = 0; reg < 8; ++reg)
+      ASSERT_TRUE(actual.cpu.v[reg] == expected.cpu.v[reg]) << "v" << reg << " sample " << i;
+    ASSERT_EQ(actual.cpu.emulated_fpsr, expected.cpu.emulated_fpsr) << "sample " << i;
+    ASSERT_EQ(actual.cpu.cached_fpcr, expected.cpu.cached_fpcr);
+    ASSERT_EQ(actual.cpu.flags, expected.cpu.flags);
+  }
+  printf("BITWISE_FP_SKIP_FCSR bytes skip=%zu keep=%zu\n", skip_bytes, keep_bytes);
+}
+
 // enable_lbt_across_fp: a B.cond after FP work reads the LBT flags of an
 // earlier SUBS. Compare against the same code with the flag owner dropped at
 // every FP node. FZ forces the exact-path leaf call between the two, and the
@@ -554,6 +593,7 @@ TEST(NativeFpTest, DisabledByDefaultAndKeyedSeparately) {
   EXPECT_FALSE(p.enable_fpcr_flag);
   EXPECT_FALSE(p.enable_fp_special_fallback);
   EXPECT_FALSE(p.enable_eager_fp_environment);
+  EXPECT_FALSE(p.enable_bitwise_fp_skip_fcsr);
   // Persistent JIT records and AOT artifacts must not mix native/exact code.
   bool keyed = false;
   bool lazy_keyed = false;
@@ -562,6 +602,7 @@ TEST(NativeFpTest, DisabledByDefaultAndKeyedSeparately) {
   bool flag_keyed = false;
   bool special_keyed = false;
   bool eager_keyed = false;
+  bool bitwise_keyed = false;
   for (auto member : kLiteCodegenOptions) {
     keyed |= member == &LiteTranslateParams::enable_native_fp;
     lazy_keyed |= member == &LiteTranslateParams::enable_lazy_fpsr;
@@ -570,6 +611,7 @@ TEST(NativeFpTest, DisabledByDefaultAndKeyedSeparately) {
     flag_keyed |= member == &LiteTranslateParams::enable_fpcr_flag;
     special_keyed |= member == &LiteTranslateParams::enable_fp_special_fallback;
     eager_keyed |= member == &LiteTranslateParams::enable_eager_fp_environment;
+    bitwise_keyed |= member == &LiteTranslateParams::enable_bitwise_fp_skip_fcsr;
   }
   EXPECT_TRUE(keyed);
   EXPECT_TRUE(lazy_keyed);
@@ -578,6 +620,7 @@ TEST(NativeFpTest, DisabledByDefaultAndKeyedSeparately) {
   EXPECT_TRUE(flag_keyed);
   EXPECT_TRUE(special_keyed);
   EXPECT_TRUE(eager_keyed);
+  EXPECT_TRUE(bitwise_keyed);
 }
 
 }  // namespace
