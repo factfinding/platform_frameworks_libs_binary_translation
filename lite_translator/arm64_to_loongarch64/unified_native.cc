@@ -583,6 +583,7 @@ class Emitter {
                  AllFloatNative(r) && !(special_fallback_ && WritesFpcr(r));
     lazy_fpsr_enabled_ = p.enable_native_fp && p.enable_lazy_fpsr;
     deferred_fpsr_ = DeferredFpsrFlags(p);
+    native_fz_ = NativeFz(p);
     // Guest FPSR read as data, or an FPCR change that decides whether later
     // host Flags are guest state, first needs the Flags earlier regions left.
     // Lazy regions do neither (WritesFpcr excludes them with the fallback).
@@ -2220,6 +2221,11 @@ class Emitter {
   // except where guest FPSR is replaced. See SettleHostFpFlags.
   bool deferred_fpsr_ = false;
   bool settle_at_entry_ = false;
+  // NativeFz(): under FZ alone, covered FP operations run natively behind
+  // input guards (see FzGuardInputs) and host Flags stay guest exceptions.
+  bool native_fz_ = false;
+  // Set while re-emitting a native lowering for FZ: no special-FPCR branch.
+  bool fz_mode_ = false;
   // enable_fpcr_flag: kFpcrFlag holds the native-FP check for the current
   // FPCR. Written only by the FP prologue and MSR FPCR; the unified backend
   // never allocates $s6 and every call it makes preserves it (LP64D
@@ -2237,6 +2243,7 @@ class Emitter {
   // cold special-FPCR fallback when one is being emitted, else to `slow`. AH
   // also changes FABS/FNEG of NaNs, so bitwise forms use the same check.
   void BranchIfSpecialFpcr(const Node& n, A::Label* slow) {
+    if (fz_mode_) return;  // FZ alone: EmitSpecialFallback guarded the inputs.
     A::Label* target = special_fpcr_target_ ? special_fpcr_target_ : slow;
     if (fpcr_flag_) {
       as_.Bnez(kFpcrFlag, *target);
@@ -2269,20 +2276,246 @@ class Emitter {
   void EmitSpecialFallback(const FpSpecialSite& site) {
     const Node& n = *site.node;
     as_.Bind(site.special);
-    if (fpcr_flag_) {
-      as_.Andi(A::t0, kFpcrFlag, 0x700);
-    } else {
-      const R control = Input(n.fpcr_in, A::t1);
-      as_.RotriW(A::t0, control, 24);
-      as_.Andi(A::t0, A::t0, 0x700);
-    }
-    as_.Bnez(A::t0, *site.slow);
+    // t0 = the rotated special-FPCR bits under `mask`.
+    auto special_bits = [&](uint32_t mask) {
+      if (fpcr_flag_) {
+        as_.Andi(A::t0, kFpcrFlag, mask);
+      } else {
+        const R control = Input(n.fpcr_in, A::t1);
+        as_.RotriW(A::t0, control, 24);
+        as_.Andi(A::t0, A::t0, mask);
+      }
+    };
     // Cold code: assume nothing about the FP environment or cached operand
     // classes established along the hot path.
     known_fpcr_ = kInvalid;
     cached_fp_pair_ = {kInvalid, kInvalid, 0};
+    if (native_fz_) {
+      // FZ alone: the hot path's own native lowering behind FZ guards, or
+      // the exact leaf. Unlike the guarded lowering, neither leaves host
+      // Flags that are not guest exceptions, which are therefore folded.
+      auto* other = as_.MakeLabel();
+      special_bits(FpFlagsDropMask(true));
+      as_.Bnez(A::t0, *other);
+      if (FzGuardInputs(n, site.slow)) {
+        fz_mode_ = true;
+        const bool native = NativeCompare(n, site.slow) || NativeConvert(n, site.slow) ||
+                            NativePairwise(n, site.slow) || NativeFloat(n, site.slow);
+        fz_mode_ = false;
+        CHECK(native);
+        FzFlushResult(n);
+        as_.B(*site.resume);
+      } else {
+        as_.B(*site.slow);
+      }
+      as_.Bind(other);
+      known_fpcr_ = kInvalid;
+      cached_fp_pair_ = {kInvalid, kInvalid, 0};
+    }
+    special_bits(0x700);
+    as_.Bnez(A::t0, *site.slow);
     if (!GuardedFloat(n, *site.resume, site.slow)) as_.B(*site.slow);
     as_.B(*site.resume);
+  }
+  // enable_native_fz. Under FPCR.FZ (AH=0) ARM flushes subnormal inputs to
+  // zero (IDC) and results that are tiny before rounding to a signed zero
+  // (UFC, no IXC); LoongArch has no such mode. Native code is exact anyway
+  // when no input is subnormal and no result can be tiny, which the guards
+  // below establish before anything executes: inputs of a product or
+  // quotient (single 2^-51..2^51, double 2^-485..2^485) keep it at least
+  // 2^-102 (2^-970), and keep every fused product a multiple of the smallest
+  // subnormal, so a tiny sum or fused result is exact: FzFlushResult flushes
+  // it in place. A failing guard takes the exact path with host FCSR intact.
+  // |x| - 1 of each lane of `value` into `dst`: zero wraps to all ones, so
+  // one unsigned compare against `bound - 1` finds 0 < |x| < bound.
+  void FzMagnitudeMinusOne(V dst, ValueId value, unsigned width) {
+    const auto& loc = *plan_.locations[value];
+    V x = A::vr0;
+    if (loc.kind == LocationKind::kVector)
+      x = VectorPhysical(loc.index);
+    else
+      ReadVector(loc, A::vr0);
+    width == 32 ? as_.VbitclriW(dst, x, 31) : as_.VbitclriD(dst, x, 63);
+    width == 32 ? as_.VsubiWu(dst, dst, 1) : as_.VsubiDu(dst, dst, 1);
+  }
+  void FzSplat(V dst, uint64_t bits, unsigned width) {
+    as_.LiOptimized(A::t0, bits);
+    width == 32 ? as_.Vreplgr2vrW(dst, A::t0) : as_.Vreplgr2vrD(dst, A::t0);
+  }
+  // Guard kinds; each maps |x| - 1 shifted right to a 5-bit immediate test,
+  // conservatively (a value near a bound may take the exact path):
+  //   kNormal  not subnormal                         (exponent field != 0)
+  //   kFactor  at least 2^-46 (single), 2^-478 (double), or zero
+  //   kNarrow  at least 2^-94 as a double, or zero    (narrowing stays normal)
+  //   kDivisor kNormal, and below 2^49 (single), 2^449 (double), not zero
+  enum class FzGuard { kNormal, kFactor, kNarrow, kDivisor };
+  // `values` share `kind`; ORs their failing lanes into vr3 (`first` sets it).
+  void FzGuardGroup(const std::vector<ValueId>& values, unsigned width, FzGuard kind, bool first) {
+    const bool single = width == 32;
+    for (unsigned i = 0; i < values.size(); ++i) {
+      FzMagnitudeMinusOne(i ? A::vr4 : A::vr1, values[i], width);
+      if (i) single ? as_.VminWu(A::vr1, A::vr1, A::vr4) : as_.VminDu(A::vr1, A::vr1, A::vr4);
+    }
+    const V bad = first ? A::vr3 : A::vr2;
+    if (kind == FzGuard::kNormal || kind == FzGuard::kDivisor) {
+      single ? as_.VsrliW(bad, A::vr1, 23) : as_.VsrliD(bad, A::vr1, 52);
+      single ? as_.VseqiW(bad, bad, 0) : as_.VseqiD(bad, bad, 0);
+    } else {
+      const unsigned shift = single ? 26 : 57;
+      const unsigned bound = kind == FzGuard::kNarrow ? 29 : single ? 10 : 17;
+      single ? as_.VsrliW(bad, A::vr1, shift) : as_.VsrliD(bad, A::vr1, shift);
+      single ? as_.VsltiWu(bad, bad, bound) : as_.VsltiDu(bad, bad, bound);
+    }
+    if (kind == FzGuard::kDivisor) {
+      // Passing lanes satisfy (|x| - 1) >> s <= b; zero wraps and fails.
+      single ? as_.VsrliW(A::vr4, A::vr1, 26) : as_.VsrliD(A::vr4, A::vr1, 58);
+      single ? as_.VsleiWu(A::vr4, A::vr4, 21) : as_.VsleiDu(A::vr4, A::vr4, 22);
+      as_.VnorV(A::vr4, A::vr4, A::vr4);
+      as_.VorV(bad, bad, A::vr4);
+    }
+    if (!first) as_.VorV(A::vr3, A::vr3, A::vr2);
+  }
+  void BranchIfAnyLane(V lanes, unsigned bytes, A::Label& target, bool zero = false) {
+    if (bytes >= 16) {
+      as_.VsetnezV(0, lanes);
+      as_.Movcf2gr(A::t0, 0);
+    } else if (bytes == 8) {
+      as_.Movfr2grD(A::t0, lanes);
+    } else {
+      as_.Movfr2grS(A::t0, lanes);
+    }
+    zero ? as_.Beqz(A::t0, target) : as_.Bnez(A::t0, target);
+  }
+  unsigned FzActiveBytes(const Node& n) {
+    const auto& f = n.fp;
+    if (f.pair || f.reduction) return 16;
+    return std::min(16u, unsigned(f.lanes) * n.width / 8);
+  }
+  // Guards the inputs of a covered operation; false if it is not covered.
+  bool FzGuardInputs(const Node& n, A::Label* slow) {
+    const auto& f = n.fp;
+    if (n.width != 32 && n.width != 64) return false;
+    const unsigned active = FzActiveBytes(n);
+    struct Group {
+      FzGuard kind;
+      unsigned bytes;
+      std::vector<ValueId> values;
+    };
+    std::vector<Group> groups;
+    auto guard = [&](unsigned i, FzGuard kind) {
+      if (n.inputs[i] == kInvalid) return;
+      // An indexed operand is a whole register; one of its lanes is used.
+      const unsigned bytes = i == 1 && f.indexed ? 16 : active;
+      for (auto& g : groups)
+        if (g.kind == kind && g.bytes == bytes) {
+          if (std::find(g.values.begin(), g.values.end(), n.inputs[i]) == g.values.end())
+            g.values.push_back(n.inputs[i]);
+          return;
+        }
+      groups.push_back({kind, bytes, {n.inputs[i]}});
+    };
+    auto emit = [&] {
+      // One branch per distinct number of checked bytes.
+      for (unsigned bytes : {4u, 8u, 16u}) {
+        bool first = true;
+        for (const auto& g : groups)
+          if (g.bytes == bytes) {
+            FzGuardGroup(g.values, n.width, g.kind, first);
+            first = false;
+          }
+        if (!first) BranchIfAnyLane(A::vr3, bytes, *slow);
+      }
+      return true;
+    };
+    switch (f.operation) {
+      case FpOperation::kAbs:
+      case FpOperation::kNeg:
+      case FpOperation::kFromInt:
+        return true;
+      case FpOperation::kAdd:
+      case FpOperation::kSub:
+      case FpOperation::kMax:
+      case FpOperation::kMin:
+      case FpOperation::kMaxNum:
+      case FpOperation::kMinNum:
+      case FpOperation::kSqrt:
+      case FpOperation::kToInt:
+      case FpOperation::kCompareFlags:
+        guard(0, FzGuard::kNormal);
+        guard(1, FzGuard::kNormal);
+        return emit();
+      case FpOperation::kMul:
+        guard(0, FzGuard::kFactor);
+        guard(1, FzGuard::kFactor);
+        return emit();
+      case FpOperation::kFma:
+      case FpOperation::kFms:
+        guard(0, FzGuard::kFactor);
+        guard(1, FzGuard::kFactor);
+        guard(2, FzGuard::kNormal);
+        return emit();
+      case FpOperation::kDiv:
+        guard(0, FzGuard::kFactor);
+        guard(1, FzGuard::kDivisor);
+        return emit();
+      case FpOperation::kConvert:
+        if (n.width == 64 && f.output_width == 32) {
+          guard(0, FzGuard::kNarrow);
+          return emit();
+        }
+        if (n.width == 32 && f.output_width == 64) {
+          guard(0, FzGuard::kNormal);
+          return emit();
+        }
+        return false;
+      default:
+        return false;
+    }
+  }
+  // After a guarded add, subtract or fused multiply-add: a subnormal result
+  // is exact; ARM flushes it to zero with its sign and sets UFC.
+  void FzFlushResult(const Node& n) {
+    const auto op = n.fp.operation;
+    if (op != FpOperation::kAdd && op != FpOperation::kSub && op != FpOperation::kFma &&
+        op != FpOperation::kFms)
+      return;
+    const auto& out = plan_.locations[n.output];
+    if (!out) return;
+    const bool single = n.width == 32;
+    V x = A::vr0;
+    if (out->kind == LocationKind::kVector)
+      x = VectorPhysical(out->index);
+    else
+      ReadVector(*out, A::vr0);
+    single ? as_.VbitclriW(A::vr1, x, 31) : as_.VbitclriD(A::vr1, x, 63);
+    single ? as_.VsubiWu(A::vr1, A::vr1, 1) : as_.VsubiDu(A::vr1, A::vr1, 1);
+    // Exponent field 0 after the decrement: subnormal or exactly the
+    // smallest normal; the out-of-line part keeps only subnormal lanes.
+    single ? as_.VsrliW(A::vr3, A::vr1, 23) : as_.VsrliD(A::vr3, A::vr1, 52);
+    single ? as_.VseqiW(A::vr3, A::vr3, 0) : as_.VseqiD(A::vr3, A::vr3, 0);
+    auto* done = as_.MakeLabel();
+    BranchIfAnyLane(A::vr3, FzActiveBytes(n), *done, true);
+    FzSplat(A::vr2, (single ? 0x00800000 : 0x0010000000000000) - 1, n.width);
+    single ? as_.VsltWu(A::vr3, A::vr1, A::vr2) : as_.VsltDu(A::vr3, A::vr1, A::vr2);
+    BranchIfAnyLane(A::vr3, FzActiveBytes(n), *done, true);
+    single ? as_.VsrliW(A::vr1, x, 31) : as_.VsrliD(A::vr1, x, 63);
+    single ? as_.VslliW(A::vr1, A::vr1, 31) : as_.VslliD(A::vr1, A::vr1, 63);
+    as_.VbitselV(A::vr2, x, A::vr1, A::vr3);
+    if (out->kind == LocationKind::kVector)
+      as_.VorV(x, A::vr2, A::vr2);
+    else
+      WriteVector(*out, A::vr2);
+    if (!lazy_fpsr_ && plan_.locations[n.fpsr_out]) {
+      Read(*plan_.locations[n.fpsr_out], A::t0);
+      as_.Ori(A::t0, A::t0, 0x8);  // UFC
+      Write(*plan_.locations[n.fpsr_out], A::t0);
+    } else {
+      as_.Movfcsr2gr(A::t0);
+      as_.LiOptimized(A::t1, uint64_t{1} << 17);  // Host Flag U, folded as UFC.
+      as_.Or(A::t0, A::t0, A::t1);
+      as_.Movgr2fcsr(A::t0);
+    }
+    as_.Bind(done);
   }
   // Lazy FPSR: OR host FCSR Flags (I U O Z V, bits 16..20) into the guest FPSR
   // home (IOC DZC OFC UFC IXC). Must follow Materialize on every region exit.
@@ -2297,12 +2530,18 @@ class Emitter {
       // guarded lowering abandoned for the exact leaf: drop them, do not fold.
       auto* fold = as_.MakeLabel();
       folded = as_.MakeLabel();
+      // With native FZ, FZ alone kept the Flags guest-accurate: fold them.
       if (fpcr_flag_) {
-        as_.Beqz(kFpcrFlag, *fold);
+        if (native_fz_) {
+          as_.Andi(A::t0, kFpcrFlag, FpFlagsDropMask(true));
+          as_.Beqz(A::t0, *fold);
+        } else {
+          as_.Beqz(kFpcrFlag, *fold);
+        }
       } else {
         LoadHome(kFpcrSlot, A::t0);
         as_.RotriW(A::t0, A::t0, 24);
-        as_.Andi(A::t0, A::t0, 0x703);
+        as_.Andi(A::t0, A::t0, FpFlagsDropMask(native_fz_));
         as_.Beqz(A::t0, *fold);
       }
       as_.Movgr2fcsrStatus(A::zero);
@@ -2331,7 +2570,7 @@ class Emitter {
     as_.Beqz(A::t1, *done);
     LoadHome(kFpcrSlot, A::t1);
     as_.RotriW(A::t1, A::t1, 24);
-    as_.Andi(A::t1, A::t1, 0x703);
+    as_.Andi(A::t1, A::t1, FpFlagsDropMask(native_fz_));
     as_.Bnez(A::t1, *clear);
     as_.BitrevW(A::t0, A::t0);
     as_.BstrpickD(A::t0, A::t0, 15, 11);
@@ -3390,6 +3629,16 @@ class Emitter {
     // and never match hardware_flags_.
     if (!params_.enable_lbt_across_fp) hardware_flags_ = kInvalid;
   }
+  // t0 = FPCR special-mode bits of `n`'s FPCR, for an exact-leaf call.
+  void LeafSpecialBits(const Node& n) {
+    if (fpcr_flag_) {
+      as_.Andi(A::t0, kFpcrFlag, 0x703);
+    } else {
+      const R control = Input(n.fpcr_in, A::t1);
+      as_.RotriW(A::t0, control, 24);
+      as_.Andi(A::t0, A::t0, 0x703);
+    }
+  }
   void FloatSlow(const Node& n, const Block& block) {
     const int base = FpBase();
     // Exact leaves report their own exceptions through FPSR SSA; their host
@@ -3399,10 +3648,19 @@ class Emitter {
     // FP mode that happens only after an MSR FPCR in the region, which
     // settled pending Flags at entry and cleared later ones. The FCSR write
     // of a restore serializes the FP pipeline: hot leaves cost up to 25%.
-    if (lazy_fpsr_) {
+    // enable_native_fz folds host Flags under FZ alone, which the leaf must
+    // then not touch either; ordinary FPCRs skip this save and its restore.
+    A::Label* fcsr_saved = nullptr;
+    if (!lazy_fpsr_ && native_fz_) {
+      fcsr_saved = as_.MakeLabel();
+      LeafSpecialBits(n);
+      as_.Beqz(A::t0, *fcsr_saved);
+    }
+    if (lazy_fpsr_ || fcsr_saved) {
       as_.Movfcsr2gr(A::t0);
       as_.StD(A::t0, A::sp, base + 320);
     }
+    if (fcsr_saved) as_.Bind(fcsr_saved);
     // Stage sources before overwriting any allocated register: destination may
     // alias any guest operand and both outputs can be independently dead/spilled.
     for (unsigned i = 0; i < 3; ++i) {
@@ -3459,6 +3717,15 @@ class Emitter {
     if (lazy_fpsr_) {
       as_.LdD(A::t0, A::sp, base + 320);
       as_.Movgr2fcsr(A::t0);
+    } else if (fcsr_saved) {
+      auto* restored = as_.MakeLabel();
+      as_.LdWU(A::t0, A::sp, base + 256);  // The staged FPCR.
+      as_.RotriW(A::t0, A::t0, 24);
+      as_.Andi(A::t0, A::t0, 0x703);
+      as_.Beqz(A::t0, *restored);
+      as_.LdD(A::t0, A::sp, base + 320);
+      as_.Movgr2fcsr(A::t0);
+      as_.Bind(restored);
     }
     if (plan_.locations[n.output]) {
       if (n.fp.general) {

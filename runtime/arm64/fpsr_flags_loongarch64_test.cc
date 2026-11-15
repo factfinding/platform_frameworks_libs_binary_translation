@@ -21,6 +21,7 @@
 #include "berberis/guest_state/guest_state.h"
 #include "berberis/runtime/berberis.h"
 #include "berberis/runtime/execute_guest.h"
+#include "berberis/runtime_primitives/runtime_library.h"
 #include "berberis/runtime_primitives/translation_cache.h"
 
 namespace berberis {
@@ -54,6 +55,10 @@ constexpr unsigned kTargets[] = {2, 5, 7, 9, 11, 15, 17, 19};
 
 TEST(FpsrFlagsTest, SurviveRegionTransitions) {
   InitBerberis();
+  // The dispatcher translates with the process configuration; run it with
+  // the trampolines that configuration chose (test listeners reset them).
+  const uint8_t saved_mode = berberis_chained_fp_mode;
+  berberis_chained_fp_mode = berberis_configured_chained_fp_mode;
   const GuestAddr code = ToGuestAddr(&kCode[0]);
   auto* shadow = GuestMapShadow::GetInstance();
   shadow->SetExecutable(code, sizeof(kCode));
@@ -113,6 +118,7 @@ TEST(FpsrFlagsTest, SurviveRegionTransitions) {
   cache->TestingClearStop(stop);
   state->cpu = saved;
   shadow->ClearExecutable(code, sizeof(kCode));
+  berberis_chained_fp_mode = saved_mode;
 }
 
 }  // namespace

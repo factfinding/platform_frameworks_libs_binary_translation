@@ -153,6 +153,14 @@ struct LiteTranslateParams {
   // (no calls, no x30 writes), removing the call and return transitions.
   // Needs inlined_code and code_readable; without them nothing is inlined.
   bool enable_call_inlining = false;
+  // With the special-FPCR fallback: when FPCR has FZ and no other special
+  // bit, native FP operations still run natively. Inputs that ARM would flush
+  // (subnormals), or that could make a product or quotient tiny, go to the
+  // exact path before anything executes; a subnormal sum or fused result is
+  // exact, so it is flushed in place with UFC. Host Flags then stay guest
+  // exceptions under FZ, so consumers fold rather than drop them. Effective
+  // only as NativeFz(); requires kNativeFzOn in the trampolines.
+  bool enable_native_fz = false;
   // Not serialized. Receives the [begin, end) guest ranges that were inlined;
   // the caller publishes them as code dependencies of the translation, so
   // invalidating them also invalidates it. Set only on the foreground JIT
@@ -224,6 +232,15 @@ struct LiteTranslateParams {
 inline bool DeferredFpsrFlags(const LiteTranslateParams& p) {
   return p.enable_deferred_fpsr_flags && p.enable_chained_fp_mode && p.enable_native_fp &&
          p.enable_lazy_fpsr && p.enable_fp_special_fallback;
+}
+
+inline bool NativeFz(const LiteTranslateParams& p) {
+  return p.enable_native_fz && p.enable_native_fp && p.enable_fp_special_fallback;
+}
+// FPCR special-mode bits, rotated right by 24 (FZ 0, DN 1, FIZ/AH/NEP 8-10),
+// under which host Flags are not guest exceptions and are dropped.
+inline uint32_t FpFlagsDropMask(bool native_fz) {
+  return native_fz ? 0x702 : 0x703;
 }
 
 std::tuple<bool, GuestAddr> TryLiteTranslateRegion(GuestAddr start_pc,

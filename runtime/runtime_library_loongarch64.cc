@@ -48,19 +48,24 @@ __attribute__((used, __visibility__("hidden"))) extern "C" void berberis_RunHost
 // the per-region restore it replaces, a differing mode restores the saved
 // FCSR exactly, Flags and Cause included. With kDeferredFpsrFlagsOn, pending
 // host Flags (I U O Z V, bits 16..20) are first ORed into guest FPSR (IOC DZC
-// OFC UFC IXC), or dropped when FPCR has FZ/DN/FIZ/AH/NEP set, and cleared.
+// OFC UFC IXC), or dropped when FPCR has FZ/DN/FIZ/AH/NEP set (FZ alone
+// keeps them with kNativeFzOn), and cleared.
 #define RESTORE_HOST_FP_MODE                                            \
       "la.local $t2, berberis_chained_fp_mode\n"                       \
       "ld.bu $t2, $t2, 0\n"                                            \
       "beqz $t2, 3f\n"                                                 \
       "movfcsr2gr $t3, $fcsr0\n"                                       \
-      "andi $t2, $t2, 2\n"                                             \
-      "beqz $t2, 2f\n"                                                 \
+      "andi $t4, $t2, 2\n"                                             \
+      "beqz $t4, 2f\n"                                                 \
       "bstrpick.d $t4, $t3, 20, 16\n"                                  \
       "beqz $t4, 2f\n"                                                 \
+      "andi $t4, $t2, 4\n"                                             \
       "ld.wu $t2, $s8, %[Fpcr]\n"                                      \
       "rotri.w $t2, $t2, 24\n"                                         \
       "andi $t2, $t2, 0x703\n"                                         \
+      "beqz $t4, 6f\n"                                                 \
+      "andi $t2, $t2, 0x702\n"                                         \
+      "6:\n"                                                           \
       "bnez $t2, 1f\n"                                                 \
       "bitrev.w $t4, $t3\n"                                            \
       "bstrpick.d $t4, $t4, 15, 11\n"                                  \
@@ -141,6 +146,7 @@ extern "C" {
 
 // Referenced from the trampolines' inline assembly, which LTO cannot see.
 [[gnu::used]] uint8_t berberis_chained_fp_mode = kChainedFpModeDefault;
+uint8_t berberis_configured_chained_fp_mode = kChainedFpModeDefault;
 
 [[gnu::naked]] [[gnu::noinline]] void berberis_RunGeneratedCode(ThreadState* state, HostCode code) {
   // $a0 contains state and $a1 contains the generated-code entry.

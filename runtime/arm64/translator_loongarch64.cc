@@ -91,6 +91,8 @@ bool g_chained_fp_mode_enabled = kChainedFpModeDefault;
 // Effective DeferredFpsrFlags() of every generated region.
 bool g_deferred_fpsr_flags_enabled = false;
 bool g_call_inlining_enabled = false;
+// Effective NativeFz() of every generated region.
+bool g_native_fz_enabled = false;
 bool g_memory_ir_enabled = true;
 bool g_address_folding_enabled = true;
 bool g_forward_links_enabled = true;
@@ -396,11 +398,18 @@ void UpdateIntegerIRMode() {
   static ConfigStr inlining_config("BERBERIS_CALL_INLINING", "berberis.call_inlining");
   const char* inlining = inlining_config.get();
   g_call_inlining_enabled = inlining && strcmp(inlining, "1") == 0;
+  static ConfigStr native_fz_config("BERBERIS_NATIVE_FZ", "berberis.native_fz");
+  const char* native_fz = native_fz_config.get();
+  // Same conditions as NativeFz() of OptimizedCodegenParams().
+  g_native_fz_enabled = g_native_fp_enabled && g_fp_special_fallback_enabled && native_fz &&
+                        strcmp(native_fz, "1") == 0;
   // Generated code and trampolines must agree before any region runs.
-  berberis_chained_fp_mode =
-      g_chained_fp_mode_enabled
-          ? kChainedFpModeOn | (g_deferred_fpsr_flags_enabled ? kDeferredFpsrFlagsOn : 0)
-          : 0;
+  berberis_chained_fp_mode = g_chained_fp_mode_enabled
+                                 ? kChainedFpModeOn |
+                                       (g_deferred_fpsr_flags_enabled ? kDeferredFpsrFlagsOn : 0) |
+                                       (g_native_fz_enabled ? kNativeFzOn : 0)
+                                 : 0;
+  berberis_configured_chained_fp_mode = berberis_chained_fp_mode;
   static ConfigStr config("BERBERIS_INTEGER_IR", "berberis.integer_ir");
   const char* value = config.get();
   g_integer_ir_enabled = value && strcmp(value, "1") == 0;
@@ -461,6 +470,7 @@ LiteTranslateParams OptimizedCodegenParams() {
   params.enable_chained_fp_mode = g_chained_fp_mode_enabled;
   params.enable_deferred_fpsr_flags = g_deferred_fpsr_flags_enabled;
   params.enable_call_inlining = g_call_inlining_enabled;
+  params.enable_native_fz = g_native_fz_enabled;
   params.enable_memory_ir = g_memory_ir_enabled;
   params.enable_address_folding = g_address_folding_enabled;
   params.enable_forward_links = g_forward_links_enabled;

@@ -48,8 +48,12 @@ void berberis_entry_LiteRuntimeAndExit();
 // all running code. kDeferredFpsrFlagsOn additionally makes every trampoline
 // that enters C++ fold pending host Flags into guest FPSR (or drop them under
 // a special FPCR) and clear them, and start generated code with no Flags; it
-// must be set whenever running code uses DeferredFpsrFlags().
+// must be set whenever running code uses DeferredFpsrFlags(). kNativeFzOn
+// must match NativeFz() of all running code.
 __attribute__((__visibility__("hidden"))) extern uint8_t berberis_chained_fp_mode;
+// The value the process configuration gave berberis_chained_fp_mode. Tests
+// that run code built with explicit parameters pin the live flag instead.
+__attribute__((__visibility__("hidden"))) extern uint8_t berberis_configured_chained_fp_mode;
 #endif
 
 // TODO(b/232598137): use status variable instead?
@@ -71,6 +75,8 @@ inline constexpr bool kChainedFpModeDefault = false;
 // berberis_chained_fp_mode bits.
 inline constexpr uint8_t kChainedFpModeOn = 1;
 inline constexpr uint8_t kDeferredFpsrFlagsOn = 2;
+// With kDeferredFpsrFlagsOn: FPCR.FZ alone keeps host Flags (NativeFz()).
+inline constexpr uint8_t kNativeFzOn = 4;
 
 // These constants are initialized by InitHostEntries()
 extern HostCodeAddr kEntryInterpret;

@@ -974,6 +974,7 @@ class LiteTranslator {
     symbolic_references_ = context && context->symbolic_references;
     lazy_fpsr_ = context && context->enable_lazy_fpsr;
     deferred_fpsr_ = context && DeferredFpsrFlags(*context);
+    native_fz_ = context && NativeFz(*context);
     if (enable_lbt) {
       // HWCAP includes kernel support for saving/restoring LBT state. Do not
       // infer support from the CPU model or emit LBT on an unsupported host.
@@ -5725,7 +5726,7 @@ class LiteTranslator {
     as_.Beqz(Assembler::t1, *done);
     as_.LdWU(Assembler::t1, Assembler::s8, offsetof(ThreadState, cpu.cached_fpcr));
     as_.RotriW(Assembler::t1, Assembler::t1, 24);
-    as_.Andi(Assembler::t1, Assembler::t1, 0x703);
+    as_.Andi(Assembler::t1, Assembler::t1, FpFlagsDropMask(native_fz_));
     as_.Bnez(Assembler::t1, *clear);
     as_.BitrevW(Assembler::t0, Assembler::t0);
     as_.BstrpickD(Assembler::t0, Assembler::t0, 15, 11);
@@ -10998,6 +10999,8 @@ class LiteTranslator {
   // DeferredFpsrFlags(): host Flags may hold guest exceptions of earlier
   // regions; MRS/MSR FPSR and MSR FPCR settle them first.
   bool deferred_fpsr_ = false;
+  // NativeFz(): FPCR.FZ alone keeps host Flags as guest exceptions.
+  bool native_fz_ = false;
   bool lbt_arm_ = false;
   bool lbt_x86_ = false;
   bool lbt_flag_spans_ = false;

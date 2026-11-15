@@ -89,6 +89,8 @@ LiteTranslateParams SystemCompileParams() {
   // Keyed like the consumers' profile; AOT code itself never inlines callees
   // (no inlined_code), since an artifact validates only its source window.
   p.enable_call_inlining = enabled("BERBERIS_CALL_INLINING", "berberis.call_inlining", false);
+  p.enable_native_fz = p.enable_native_fp && p.enable_fp_special_fallback &&
+                       enabled("BERBERIS_NATIVE_FZ", "berberis.native_fz", false);
   p.enable_memory_ir = enabled("BERBERIS_MEMORY_IR", "berberis.memory_ir", true);
   p.enable_address_folding = enabled("BERBERIS_ADDRESS_FOLDING", "berberis.address_folding", true);
   p.enable_forward_links = enabled("BERBERIS_FORWARD_LINKS", "berberis.forward_links", true);

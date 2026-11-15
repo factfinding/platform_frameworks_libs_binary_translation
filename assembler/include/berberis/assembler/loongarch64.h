@@ -416,6 +416,41 @@ class Assembler : public AssemblerBase {
   void VseqW(SimdRegister vd, SimdRegister vj, SimdRegister vk) {
     Emit32(0x7001'0000 | EncodeVk(vk) | EncodeVj(vj) | EncodeVd(vd));
   }
+  // vslti.{w,d}u vd, vj, ui5; vseqi.{w,d} vd, vj, si5; vslei.{w,d}u vd, vj, ui5
+  // (encodings checked against the LLVM assembler).
+  void VsltiWu(SimdRegister vd, SimdRegister vj, uint32_t imm) {
+    CHECK_LT(imm, 32u);
+    Emit32(0x7289'0000 | (imm << 10) | EncodeVj(vj) | EncodeVd(vd));
+  }
+  void VsltiDu(SimdRegister vd, SimdRegister vj, uint32_t imm) {
+    CHECK_LT(imm, 32u);
+    Emit32(0x7289'8000 | (imm << 10) | EncodeVj(vj) | EncodeVd(vd));
+  }
+  void VseqiW(SimdRegister vd, SimdRegister vj, int32_t imm) {
+    CHECK(imm >= -16 && imm < 16);
+    Emit32(0x7281'0000 | ((imm & 31) << 10) | EncodeVj(vj) | EncodeVd(vd));
+  }
+  void VseqiD(SimdRegister vd, SimdRegister vj, int32_t imm) {
+    CHECK(imm >= -16 && imm < 16);
+    Emit32(0x7281'8000 | ((imm & 31) << 10) | EncodeVj(vj) | EncodeVd(vd));
+  }
+  void VsleiWu(SimdRegister vd, SimdRegister vj, uint32_t imm) {
+    CHECK_LT(imm, 32u);
+    Emit32(0x7285'0000 | (imm << 10) | EncodeVj(vj) | EncodeVd(vd));
+  }
+  void VsleiDu(SimdRegister vd, SimdRegister vj, uint32_t imm) {
+    CHECK_LT(imm, 32u);
+    Emit32(0x7285'8000 | (imm << 10) | EncodeVj(vj) | EncodeVd(vd));
+  }
+  // vsubi.{w,d}u vd, vj, ui5 (encodings checked against the LLVM assembler).
+  void VsubiWu(SimdRegister vd, SimdRegister vj, uint32_t imm) {
+    CHECK_LT(imm, 32u);
+    Emit32(0x728d'0000 | (imm << 10) | EncodeVj(vj) | EncodeVd(vd));
+  }
+  void VsubiDu(SimdRegister vd, SimdRegister vj, uint32_t imm) {
+    CHECK_LT(imm, 32u);
+    Emit32(0x728d'8000 | (imm << 10) | EncodeVj(vj) | EncodeVd(vd));
+  }
   void VslliW(SimdRegister vd, SimdRegister vj, uint32_t shift) {
     CHECK_LT(shift, 32u);
     Emit32(0x732c'8000 | (shift << 10) | EncodeVj(vj) | EncodeVd(vd));
