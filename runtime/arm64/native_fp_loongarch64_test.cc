@@ -206,7 +206,8 @@ size_t CompileWords(const std::vector<uint32_t>& body,
                     bool special_fallback = false,
                     bool eager_fp_environment = false,
                     bool bitwise_skip_fcsr = false,
-                    bool chained_fp_mode = false) {
+                    bool chained_fp_mode = false,
+                    bool deferred_fpsr_flags = false) {
   InitHostEntries();
   words = body;
   for (unsigned i = 0; i < 3; ++i) words.push_back(0xd503201f);
@@ -224,6 +225,7 @@ size_t CompileWords(const std::vector<uint32_t>& body,
   p.enable_eager_fp_environment = eager_fp_environment;
   p.enable_bitwise_fp_skip_fcsr = bitwise_skip_fcsr;
   p.enable_chained_fp_mode = chained_fp_mode;
+  p.enable_deferred_fpsr_flags = deferred_fpsr_flags;
   // Shared-helper sharing depends on process history (first sighting stays
   // local), which would bias the size comparison by compile order.
   p.enable_shared_fp_helpers = false;
@@ -626,6 +628,124 @@ TEST(NativeFpTest, ChainedFpModeKeepsGuestRoundingAndRestoresHost) {
   printf("CHAINED_FP_MODE bytes chained=%zu owned=%zu\n", chained_bytes, owned_bytes);
 }
 
+struct ScopedTrampolineMode {
+  explicit ScopedTrampolineMode(uint8_t mode) : saved(berberis_chained_fp_mode) {
+    berberis_chained_fp_mode = mode;
+  }
+  ~ScopedTrampolineMode() { berberis_chained_fp_mode = saved; }
+  uint8_t saved;
+};
+size_t CompileDeferred(const std::vector<uint32_t>& body,
+                       MachineCode& code,
+                       std::vector<uint32_t>& words,
+                       bool deferred = true) {
+  return CompileWords(
+      body, true, true, code, words, true, true, true, true, true, true, true, deferred);
+}
+uint32_t HostFlags() {
+  uint32_t fcsr;
+  asm volatile("movfcsr2gr %0, $fcsr0" : "=r"(fcsr));
+  return (fcsr >> 16) & 0x1f;
+}
+
+// enable_deferred_fpsr_flags: lazy regions leave native exceptions in host
+// Flags, and the trampolines fold them into guest FPSR on the way to C++ (or
+// drop them under a special FPCR) and clear them. Regions that read FPSR,
+// write FPSR or change FPCR settle pending Flags themselves. Each run here
+// starts with clean Flags; fpsr_flags_loongarch64_test.cc covers Flags that
+// cross direct region transitions.
+TEST(NativeFpTest, DeferredFpsrFlagsMatchExactPath) {
+  const std::vector<std::vector<uint32_t>> sequences = {
+      {0x1e222820, 0x1e220803, 0x1e251824, 0x1e21c0e6},  // fadd, fmul, fdiv, fsqrt
+      {0x1e222820, 0xd51b443f, 0x1e220803},              // fadd, msr fpsr xzr, fmul
+      {0x1e222820, 0xd53b4420, 0x1e220803},              // fadd, mrs x0 fpsr, fmul
+      {0x1e222820, 0xd51b4401, 0x1e220803, 0x1e251824},  // fadd, msr fpcr x1, fmul, fdiv
+      {0x6e22dc24, 0x4e23d484, 0x4e24d485},              // fmul/fadd 4s
+      {0x1e21c0e7, 0x1e20c0e7, 0x1e2140e8, 0x4e28d4e4},  // fsqrt, fabs, fneg, fadd 4s
+  };
+  constexpr uint32_t kEntryFpcr[] = {0,          0x00400000, 0x00c00000, 0x01000000,
+                                     0x02000000, 0x03000000, 0x00000002};
+  constexpr uint32_t kModes[] = {0, 0x00400000, 0x00800000, 0x00c00000, 0x01000000};
+  size_t deferred_bytes = 0, folding_bytes = 0;
+  uint64_t ufc_only = 0;
+  for (unsigned index = 0; index < sequences.size(); ++index) {
+    SCOPED_TRACE(testing::Message() << "sequence " << index);
+    MachineCode deferred_code, folding_code, exact_code;
+    std::vector<uint32_t> deferred_words, folding_words, exact_words;
+    deferred_bytes += CompileDeferred(sequences[index], deferred_code, deferred_words);
+    folding_bytes += CompileDeferred(sequences[index], folding_code, folding_words, false);
+    CompileWords(sequences[index], false, false, exact_code, exact_words);
+    ScopedExecRegion deferred(&deferred_code), exact(&exact_code);
+    g_rng = 0xDEF0 ^ index;
+    for (unsigned i = 0; i < 20000; ++i) {
+      ThreadState expected{}, actual{};
+      expected.cpu.cached_fpcr = kEntryFpcr[i % std::size(kEntryFpcr)];
+      for (unsigned reg = 0; reg < 12; ++reg) expected.cpu.v[reg] = Vector(reg != 9 && reg < 10);
+      expected.cpu.x[1] = kModes[Next() % std::size(kModes)];
+      expected.cpu.flags = 0xb;
+      expected.cpu.emulated_fpsr = (i & 1) ? 0x08000010u : 0;
+      actual.cpu = expected.cpu;
+      {
+        // Trampolines must match the code they run, whatever the process uses.
+        ScopedTrampolineMode off(0);
+        Execute(exact.GetHostCodeAddr(), exact_words, expected);
+      }
+      {
+        ScopedTrampolineMode on(kChainedFpModeOn | kDeferredFpsrFlagsOn);
+        Execute(deferred.GetHostCodeAddr(), deferred_words, actual);
+      }
+      ASSERT_EQ(HostFlags(), 0u) << "pending Flags left for C++, sample " << i;
+      for (unsigned reg = 0; reg < 12; ++reg)
+        ASSERT_TRUE(actual.cpu.v[reg] == expected.cpu.v[reg]) << "v" << reg << " sample " << i;
+      ASSERT_EQ(actual.cpu.x[0], expected.cpu.x[0]) << "MRS FPSR value, sample " << i;
+      ASSERT_EQ(actual.cpu.flags, expected.cpu.flags);
+      ASSERT_EQ(actual.cpu.cached_fpcr, expected.cpu.cached_fpcr);
+      const uint32_t diff = actual.cpu.emulated_fpsr ^ expected.cpu.emulated_fpsr;
+      ASSERT_EQ(diff & ~0x8u, 0u) << std::hex << "exact=" << expected.cpu.emulated_fpsr
+                                  << " deferred=" << actual.cpu.emulated_fpsr << std::dec
+                                  << " sample " << i;
+      ufc_only += diff != 0;
+    }
+  }
+  // Lazy exits no longer fold; regions that observe FPSR or change FPCR grow
+  // by a settle at entry and non-lazy exact-leaf calls by an FCSR save.
+  ::testing::Test::RecordProperty("ufc_only_differences", ufc_only);
+  printf("DEFERRED_FPSR_FLAGS bytes deferred=%zu folding=%zu ufc_only=%llu\n", deferred_bytes,
+         folding_bytes, (unsigned long long)ufc_only);
+}
+
+// With deferred Flags every host Flag in generated code is a guest exception,
+// so Flags that C++ left behind must not reach guest FPSR: the entry
+// trampoline clears them, also when no FCSR mode change is needed.
+TEST(NativeFpTest, DeferredFpsrFlagsIgnoreFlagsLeftByCpp) {
+  const std::vector<std::vector<uint32_t>> sequences = {
+      {0x1e242883},  // fadd s3, s4, s4: exact, lazy region
+      {0xd53b4420},  // mrs x0, fpsr: settles at entry
+  };
+  ScopedTrampolineMode on(kChainedFpModeOn | kDeferredFpsrFlagsOn);
+  for (unsigned index = 0; index < sequences.size(); ++index) {
+    SCOPED_TRACE(testing::Message() << "sequence " << index);
+    MachineCode code;
+    std::vector<uint32_t> words;
+    CompileDeferred(sequences[index], code, words);
+    ScopedExecRegion region(&code);
+    for (uint32_t fpcr : {0u, 0x00400000u, 0x01000000u}) {
+      ThreadState state{};
+      state.cpu.cached_fpcr = fpcr;
+      state.cpu.v[4] = 0x3f800000;  // 1.0f
+      state.cpu.x[0] = ~0ULL;
+      const uint32_t all = 0x1f << 16;
+      asm volatile("movgr2fcsr $fcsr2, %0" ::"r"(all) : "memory");
+      state.cpu.insn_addr = ToGuestAddr(words.data());
+      SetResidence(state, kOutsideGeneratedCode);
+      berberis_RunGeneratedCode(&state, AsHostCode(region.GetHostCodeAddr()));
+      EXPECT_EQ(state.cpu.emulated_fpsr, 0u) << std::hex << "fpcr=" << fpcr;
+      if (index == 1) EXPECT_EQ(state.cpu.x[0], 0u) << std::hex << "fpcr=" << fpcr;
+      asm volatile("movgr2fcsr $fcsr2, $zero" ::: "memory");
+    }
+  }
+}
+
 // enable_lbt_across_fp: a B.cond after FP work reads the LBT flags of an
 // earlier SUBS. Compare against the same code with the flag owner dropped at
 // every FP node. FZ forces the exact-path leaf call between the two, and the
@@ -713,7 +833,28 @@ TEST(NativeFpTest, DisabledByDefaultAndKeyedSeparately) {
   EXPECT_FALSE(p.enable_eager_fp_environment);
   EXPECT_FALSE(p.enable_bitwise_fp_skip_fcsr);
   EXPECT_FALSE(p.enable_chained_fp_mode);
-  EXPECT_EQ(berberis_chained_fp_mode, 0);
+  EXPECT_FALSE(p.enable_deferred_fpsr_flags);
+  // The trampoline flag itself follows the process configuration (device
+  // properties included) once any test initializes the runtime.
+  EXPECT_FALSE(kChainedFpModeDefault);
+  // Deferred Flags need every condition; any one off disables them.
+  LiteTranslateParams all;
+  all.enable_native_fp = all.enable_lazy_fpsr = all.enable_fp_special_fallback = true;
+  all.enable_chained_fp_mode = all.enable_deferred_fpsr_flags = true;
+  EXPECT_TRUE(DeferredFpsrFlags(all));
+  for (auto member : {&LiteTranslateParams::enable_native_fp,
+                      &LiteTranslateParams::enable_lazy_fpsr,
+                      &LiteTranslateParams::enable_fp_special_fallback,
+                      &LiteTranslateParams::enable_chained_fp_mode,
+                      &LiteTranslateParams::enable_deferred_fpsr_flags}) {
+    LiteTranslateParams q = all;
+    q.*member = false;
+    EXPECT_FALSE(DeferredFpsrFlags(q));
+  }
+  bool deferred_keyed = false;
+  for (auto member : kLiteCodegenOptions)
+    deferred_keyed |= member == &LiteTranslateParams::enable_deferred_fpsr_flags;
+  EXPECT_TRUE(deferred_keyed);
   // Persistent JIT records and AOT artifacts must not mix native/exact code.
   bool keyed = false;
   bool lazy_keyed = false;

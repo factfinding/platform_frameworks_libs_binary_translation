@@ -973,6 +973,7 @@ class LiteTranslator {
         block_start_pc_(start_pc) {
     symbolic_references_ = context && context->symbolic_references;
     lazy_fpsr_ = context && context->enable_lazy_fpsr;
+    deferred_fpsr_ = context && DeferredFpsrFlags(*context);
     if (enable_lbt) {
       // HWCAP includes kernel support for saving/restoring LBT state. Do not
       // infer support from the CPU model or emit LBT on an unsupported host.
@@ -3008,6 +3009,17 @@ class LiteTranslator {
     switch (insn & 0xffffffe0u) {
       case 0xd51b4400u:  // MSR FPCR
       case 0xd51b4420u:  // MSR FPSR
+        // With lazy FPSR, host Flags hold bits that lazy exits fold. An FPSR
+        // write replaces those raised before it (deferred ones too), and ones
+        // already folded must not be folded again. Under a special FPCR they
+        // are not guest state, so an FPCR change clears them as well; deferred
+        // Flags raised under the old FPCR are settled under it first.
+        if (deferred_fpsr_ && !(insn & 32)) {
+          SettleHostFpFlags();
+        } else if (lazy_fpsr_) {
+          CloseFpEnvironment();
+          as_.Movgr2fcsrStatus(Assembler::zero);
+        }
         LoadXOrZero(rt, Assembler::t0);
         as_.StW(Assembler::t0,
                 Assembler::s8,
@@ -5700,6 +5712,30 @@ class LiteTranslator {
     as_.LdWU(Assembler::a5, Assembler::s8, offsetof(ThreadState, cpu.emulated_fpsr));
     as_.Move(Assembler::a6, Assembler::zero);
   }
+  // DeferredFpsrFlags(): fold the host Flags that earlier (unified) regions
+  // left pending into guest FPSR, or drop them under a special FPCR, and clear
+  // them; see the unified backend's SettleHostFpFlags. With the FP environment
+  // closed, host FCSR holds exactly those Flags (closing restores it). t0/t1.
+  void SettleHostFpFlags() {
+    CloseFpEnvironment();
+    auto* done = as_.MakeLabel();
+    auto* clear = as_.MakeLabel();
+    as_.Movfcsr2gr(Assembler::t0);
+    as_.BstrpickD(Assembler::t1, Assembler::t0, 20, 16);
+    as_.Beqz(Assembler::t1, *done);
+    as_.LdWU(Assembler::t1, Assembler::s8, offsetof(ThreadState, cpu.cached_fpcr));
+    as_.RotriW(Assembler::t1, Assembler::t1, 24);
+    as_.Andi(Assembler::t1, Assembler::t1, 0x703);
+    as_.Bnez(Assembler::t1, *clear);
+    as_.BitrevW(Assembler::t0, Assembler::t0);
+    as_.BstrpickD(Assembler::t0, Assembler::t0, 15, 11);
+    as_.LdWU(Assembler::t1, Assembler::s8, offsetof(ThreadState, cpu.emulated_fpsr));
+    as_.Or(Assembler::t1, Assembler::t1, Assembler::t0);
+    as_.StW(Assembler::t1, Assembler::s8, offsetof(ThreadState, cpu.emulated_fpsr));
+    as_.Bind(clear);
+    as_.Movgr2fcsrStatus(Assembler::zero);
+    as_.Bind(done);
+  }
   void EmitCloseFpEnvironment() {
     ScopedEmissionCost cost(costs_, CodeCost::kFpEnvironment);
     as_.StW(Assembler::a5, Assembler::s8, offsetof(ThreadState, cpu.emulated_fpsr));
@@ -6800,6 +6836,7 @@ class LiteTranslator {
         StoreXOrDiscard(rd, Assembler::t0);
         return true;
       case 0xd53b4420u:  // MRS FPSR; guest flags exclude ambient host exceptions.
+        if (deferred_fpsr_) SettleHostFpFlags();
         as_.LdWU(Assembler::t0, Assembler::s8, offsetof(ThreadState, cpu.emulated_fpsr));
         StoreXOrDiscard(rd, Assembler::t0);
         return true;
@@ -10958,6 +10995,9 @@ class LiteTranslator {
   bool symbolic_references_ = false;
   // Lazy FPSR: Lite helpers must not leave spurious host Flags behind.
   bool lazy_fpsr_ = false;
+  // DeferredFpsrFlags(): host Flags may hold guest exceptions of earlier
+  // regions; MRS/MSR FPSR and MSR FPCR settle them first.
+  bool deferred_fpsr_ = false;
   bool lbt_arm_ = false;
   bool lbt_x86_ = false;
   bool lbt_flag_spans_ = false;

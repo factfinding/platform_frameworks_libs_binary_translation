@@ -44,7 +44,11 @@ void berberis_entry_LiteRuntimeAndExit();
 // the host FCSR in its frame and sets the guest mode; every trampoline that
 // enters C++ restores the host mode and re-establishes the guest mode, from
 // the current guest FPCR, before returning to generated code. Nonzero
-// enables it; it must agree with enable_chained_fp_mode of all running code.
+// (kChainedFpModeOn) enables it; it must agree with enable_chained_fp_mode of
+// all running code. kDeferredFpsrFlagsOn additionally makes every trampoline
+// that enters C++ fold pending host Flags into guest FPSR (or drop them under
+// a special FPCR) and clear them, and start generated code with no Flags; it
+// must be set whenever running code uses DeferredFpsrFlags().
 __attribute__((__visibility__("hidden"))) extern uint8_t berberis_chained_fp_mode;
 #endif
 
@@ -64,6 +68,9 @@ __attribute__((__visibility__("hidden"))) void berberis_HandleNoExec(ThreadState
 // Default of berberis.chained_fp_mode, shared by LiteTranslateParams and the
 // trampoline flag so that code and trampolines always agree by default.
 inline constexpr bool kChainedFpModeDefault = false;
+// berberis_chained_fp_mode bits.
+inline constexpr uint8_t kChainedFpModeOn = 1;
+inline constexpr uint8_t kDeferredFpsrFlagsOn = 2;
 
 // These constants are initialized by InitHostEntries()
 extern HostCodeAddr kEntryInterpret;

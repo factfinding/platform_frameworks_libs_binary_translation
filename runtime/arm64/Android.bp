@@ -146,6 +146,7 @@ cc_test {
         "fp_compare_loongarch64_test.cc",
         "guest_breakpoint_loongarch64_test.cc",
         "hot_profile_test.cc",
+        "fpsr_flags_loongarch64_test.cc",
         "persistent_code_cache_test.cc",
         "aot/mapped_aot_test.cc",
         "aot/verity_test.cc",

@@ -581,12 +581,20 @@ class Emitter {
     // constant inside the region.
     lazy_fpsr_ = p.enable_native_fp && p.enable_lazy_fpsr && hardware_fp_ && !ObservesFpsr(r) &&
                  AllFloatNative(r) && !(special_fallback_ && WritesFpcr(r));
+    lazy_fpsr_enabled_ = p.enable_native_fp && p.enable_lazy_fpsr;
+    deferred_fpsr_ = DeferredFpsrFlags(p);
+    // Guest FPSR read as data, or an FPCR change that decides whether later
+    // host Flags are guest state, first needs the Flags earlier regions left.
+    // Lazy regions do neither (WritesFpcr excludes them with the fallback).
+    settle_at_entry_ = deferred_fpsr_ && (ObservesFpsr(r) || WritesFpcr(r));
     lbt_arm_ = p.enable_lbt && (hwcap & HWCAP_LOONGARCH_LBT_ARM);
     lbt_x86_ = lbt_arm_ && (hwcap & HWCAP_LOONGARCH_LBT_X86);
   }
   void Run() {
     for (unsigned i = 0; i < region_.blocks.size(); ++i) labels_.push_back(as_.MakeLabel());
     if (frame_) as_.AddiD(A::sp, A::sp, -int(frame_));
+    // Homes are still in ThreadState: an external entry imports them below.
+    if (settle_at_entry_) SettleHostFpFlags();
     if (hardware_fp_) {
       // enable_chained_fp_mode: host FCSR already holds the guest rounding
       // mode for the FPCR home (trampolines and all regions keep it so).
@@ -2204,6 +2212,14 @@ class Emitter {
   // inside the region, so blocks skip the per-block FPCR comparison.
   bool eager_fp_environment_ = false;
   bool lazy_fpsr_ = false;
+  // Lazy FPSR is on for the process, so some regions fold host Flags.
+  bool lazy_fpsr_enabled_ = false;
+  // DeferredFpsrFlags() (for every region, lazy or not): host Flags hold guest
+  // exceptions not yet in the FPSR home, possibly also bits already there.
+  // Lazy exits do not fold them; nothing in generated code may lose them
+  // except where guest FPSR is replaced. See SettleHostFpFlags.
+  bool deferred_fpsr_ = false;
+  bool settle_at_entry_ = false;
   // enable_fpcr_flag: kFpcrFlag holds the native-FP check for the current
   // FPCR. Written only by the FP prologue and MSR FPCR; the unified backend
   // never allocates $s6 and every call it makes preserves it (LP64D
@@ -2270,8 +2286,9 @@ class Emitter {
   }
   // Lazy FPSR: OR host FCSR Flags (I U O Z V, bits 16..20) into the guest FPSR
   // home (IOC DZC OFC UFC IXC). Must follow Materialize on every region exit.
+  // Deferred Flags stay pending for the next consumer instead.
   void FoldHostFpFlags() {
-    if (!lazy_fpsr_) return;
+    if (!lazy_fpsr_ || deferred_fpsr_) return;
     A::Label* folded = nullptr;
     if (special_fallback_) {
       // A special FPCR (constant in lazy regions) sent every FP node down an
@@ -2300,6 +2317,31 @@ class Emitter {
     as_.StW(A::t1, A::s8, Home(kFpsrSlot));
     if (folded) as_.Bind(folded);
   }
+  // DeferredFpsrFlags(): fold pending host Flags into the FPSR home in
+  // ThreadState and clear them. Under a special FPCR home (FZ/DN/FIZ/AH/NEP)
+  // drop them instead: FP work then keeps FPSR exact itself, and guarded
+  // attempts abandoned for the exact leaf may have left bits. Every change of
+  // FPCR settles first, so Flags never outlive the FPCR they were raised under.
+  // The trampolines and the Lite backend use the same sequence. Uses t0/t1.
+  void SettleHostFpFlags() {
+    auto* done = as_.MakeLabel();
+    auto* clear = as_.MakeLabel();
+    as_.Movfcsr2gr(A::t0);
+    as_.BstrpickD(A::t1, A::t0, 20, 16);
+    as_.Beqz(A::t1, *done);
+    LoadHome(kFpcrSlot, A::t1);
+    as_.RotriW(A::t1, A::t1, 24);
+    as_.Andi(A::t1, A::t1, 0x703);
+    as_.Bnez(A::t1, *clear);
+    as_.BitrevW(A::t0, A::t0);
+    as_.BstrpickD(A::t0, A::t0, 15, 11);
+    LoadHome(kFpsrSlot, A::t1);
+    as_.Or(A::t1, A::t1, A::t0);
+    StoreHome(kFpsrSlot, A::t1);
+    as_.Bind(clear);
+    as_.Movgr2fcsrStatus(A::zero);
+    as_.Bind(done);
+  }
   // t0 holds the canonical ARM FPCR; t0/t1 are dedicated scratch registers.
   void SetFpEnvironment(bool entering = false) {
     as_.StW(A::t0, A::sp, FpBase() + 256);
@@ -2318,7 +2360,7 @@ class Emitter {
     // affect guest causes. Only rounding and exception enables need matching.
     as_.Andi(A::t0, A::t0, 0x31f);
     as_.Beq(A::t0, A::t1, *ready);
-    if (lazy_fpsr_) {
+    if (lazy_fpsr_ || deferred_fpsr_) {
       // Keep unfolded native exception Flags; replace only mode and enables.
       as_.Movfcsr2gr(A::t0);
       as_.BstrinsD(A::t0, A::zero, 9, 0);
@@ -3350,9 +3392,11 @@ class Emitter {
   }
   void FloatSlow(const Node& n, const Block& block) {
     const int base = FpBase();
-    if (lazy_fpsr_) {
+    if (lazy_fpsr_ || deferred_fpsr_) {
       // Exact leaves report their own exceptions through FPSR SSA; their host
       // helper operations must not add Flags that a later exit would fold.
+      // A leaf also rewrites FCSR (mode only) when its rounding differs, which
+      // would discard Flags still pending from earlier regions.
       as_.Movfcsr2gr(A::t0);
       as_.StD(A::t0, A::sp, base + 320);
     }
@@ -3409,7 +3453,7 @@ class Emitter {
       if (scalar_live[i]) as_.LdD(kRegisters[8 + i], A::sp, base + i * 8);
     for (unsigned i = 0; i < 8; ++i)
       if (vector_live[i]) as_.Vld(kVectorRegisters[i], A::sp, base + 64 + i * 16);
-    if (lazy_fpsr_) {
+    if (lazy_fpsr_ || deferred_fpsr_) {
       as_.LdD(A::t0, A::sp, base + 320);
       as_.Movgr2fcsr(A::t0);
     }
@@ -3770,9 +3814,14 @@ class Emitter {
       // that guest FPSR lacks. Lazy regions never contain MSR FPCR when the
       // fallback is on, so no unfolded bits are lost; a later lazy region,
       // possibly back under an ordinary FPCR, must not fold stale bits.
+      // Deferred Flags of earlier regions were settled at this region's
+      // entry; since then only eager (already folded) bits were added.
       if (n.op == Op::kWriteFpcr && special_fallback_) as_.Movgr2fcsrStatus(A::zero);
-      // The written value replaces guest FPSR; unfolded host bits are stale.
-      if (n.op == Op::kWriteFpsr && lazy_fpsr_) as_.Movgr2fcsrStatus(A::zero);
+      // The written value replaces guest FPSR, so host bits are stale: ones a
+      // lazy region raised before it, deferred ones, and, in any region, ones
+      // an earlier lazy exit already folded, which a later lazy exit would
+      // otherwise fold again after, e.g., feclearexcept().
+      if (n.op == Op::kWriteFpsr && lazy_fpsr_enabled_) as_.Movgr2fcsrStatus(A::zero);
     } else if (n.op == Op::kBarrier) {
       if (n.shift == 2)
         as_.Ibar(0);

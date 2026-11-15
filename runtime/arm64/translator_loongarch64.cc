@@ -88,6 +88,8 @@ bool g_eager_fp_environment_enabled = false;
 bool g_region_tails_enabled = false;
 bool g_bitwise_fp_skip_fcsr_enabled = false;
 bool g_chained_fp_mode_enabled = kChainedFpModeDefault;
+// Effective DeferredFpsrFlags() of every generated region.
+bool g_deferred_fpsr_flags_enabled = false;
 bool g_memory_ir_enabled = true;
 bool g_address_folding_enabled = true;
 bool g_forward_links_enabled = true;
@@ -384,8 +386,17 @@ void UpdateIntegerIRMode() {
   static ConfigStr chained_config("BERBERIS_CHAINED_FP_MODE", "berberis.chained_fp_mode");
   if (const char* chained = chained_config.get())
     g_chained_fp_mode_enabled = strcmp(chained, "1") == 0;
+  static ConfigStr deferred_config("BERBERIS_DEFERRED_FPSR_FLAGS", "berberis.deferred_fpsr_flags");
+  const char* deferred = deferred_config.get();
+  // Same conditions as DeferredFpsrFlags() of OptimizedCodegenParams().
+  g_deferred_fpsr_flags_enabled = g_chained_fp_mode_enabled && g_lazy_fpsr_enabled &&
+                                  g_fp_special_fallback_enabled && deferred &&
+                                  strcmp(deferred, "1") == 0;
   // Generated code and trampolines must agree before any region runs.
-  berberis_chained_fp_mode = g_chained_fp_mode_enabled;
+  berberis_chained_fp_mode =
+      g_chained_fp_mode_enabled
+          ? kChainedFpModeOn | (g_deferred_fpsr_flags_enabled ? kDeferredFpsrFlagsOn : 0)
+          : 0;
   static ConfigStr config("BERBERIS_INTEGER_IR", "berberis.integer_ir");
   const char* value = config.get();
   g_integer_ir_enabled = value && strcmp(value, "1") == 0;
@@ -444,6 +455,7 @@ LiteTranslateParams OptimizedCodegenParams() {
   params.enable_region_tails = g_region_tails_enabled;
   params.enable_bitwise_fp_skip_fcsr = g_bitwise_fp_skip_fcsr_enabled;
   params.enable_chained_fp_mode = g_chained_fp_mode_enabled;
+  params.enable_deferred_fpsr_flags = g_deferred_fpsr_flags_enabled;
   params.enable_memory_ir = g_memory_ir_enabled;
   params.enable_address_folding = g_address_folding_enabled;
   params.enable_forward_links = g_forward_links_enabled;

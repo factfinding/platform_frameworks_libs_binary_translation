@@ -82,6 +82,10 @@ LiteTranslateParams SystemCompileParams() {
       enabled("BERBERIS_BITWISE_FP_SKIP_FCSR", "berberis.bitwise_fp_skip_fcsr", false);
   p.enable_chained_fp_mode =
       enabled("BERBERIS_CHAINED_FP_MODE", "berberis.chained_fp_mode", kChainedFpModeDefault);
+  // Same effective value as the consumers' OptimizedCodegenParams().
+  p.enable_deferred_fpsr_flags =
+      p.enable_chained_fp_mode && p.enable_lazy_fpsr && p.enable_fp_special_fallback &&
+      enabled("BERBERIS_DEFERRED_FPSR_FLAGS", "berberis.deferred_fpsr_flags", false);
   p.enable_memory_ir = enabled("BERBERIS_MEMORY_IR", "berberis.memory_ir", true);
   p.enable_address_folding = enabled("BERBERIS_ADDRESS_FOLDING", "berberis.address_folding", true);
   p.enable_forward_links = enabled("BERBERIS_FORWARD_LINKS", "berberis.forward_links", true);

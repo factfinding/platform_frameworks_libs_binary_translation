@@ -140,6 +140,13 @@ struct LiteTranslateParams {
   // transitions instead of saving, setting and restoring it at each entry
   // and exit. Requires berberis_chained_fp_mode in the trampolines.
   bool enable_chained_fp_mode = kChainedFpModeDefault;
+  // Host FCSR Flags carry guest exceptions across region transitions: lazy
+  // regions no longer fold them into guest FPSR at every exit. Pending Flags
+  // are folded, or dropped under a special FPCR (where they are not guest
+  // state), and cleared only where guest FPSR is read or replaced, where FPCR
+  // changes, and when generated code enters C++. Effective only as
+  // DeferredFpsrFlags(); requires kDeferredFpsrFlagsOn in the trampolines.
+  bool enable_deferred_fpsr_flags = false;
   // Per-artifact planning state, not serialized. Null uses bounded JIT history;
   // symbolic translation without an explicit context conservatively stays local.
   FpHelperSharingContext* fp_helper_sharing_context = nullptr;
@@ -197,6 +204,13 @@ struct LiteTranslateParams {
   HostCode counter_threshold_callback =
       AsHostCode(berberis::berberis_entry_HandleLiteCounterThresholdReached);
 };
+
+// Every backend must agree on this: one region's pending Flags reach the
+// next region, whichever backend generated it.
+inline bool DeferredFpsrFlags(const LiteTranslateParams& p) {
+  return p.enable_deferred_fpsr_flags && p.enable_chained_fp_mode && p.enable_native_fp &&
+         p.enable_lazy_fpsr && p.enable_fp_special_fallback;
+}
 
 std::tuple<bool, GuestAddr> TryLiteTranslateRegion(GuestAddr start_pc,
                                                    MachineCode* machine_code,

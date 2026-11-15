@@ -46,13 +46,31 @@ __attribute__((used, __visibility__("hidden"))) extern "C" void berberis_RunHost
 // clang-format off
 // Uses only $t2-$t4: $a1/$a2 (LiteRuntimeAndExit) and $t1 stay intact. Like
 // the per-region restore it replaces, a differing mode restores the saved
-// FCSR exactly, Flags and Cause included.
+// FCSR exactly, Flags and Cause included. With kDeferredFpsrFlagsOn, pending
+// host Flags (I U O Z V, bits 16..20) are first ORed into guest FPSR (IOC DZC
+// OFC UFC IXC), or dropped when FPCR has FZ/DN/FIZ/AH/NEP set, and cleared.
 #define RESTORE_HOST_FP_MODE                                            \
       "la.local $t2, berberis_chained_fp_mode\n"                       \
       "ld.bu $t2, $t2, 0\n"                                            \
       "beqz $t2, 3f\n"                                                 \
-      "ld.d $t2, $sp, 88\n"                                            \
       "movfcsr2gr $t3, $fcsr0\n"                                       \
+      "andi $t2, $t2, 2\n"                                             \
+      "beqz $t2, 2f\n"                                                 \
+      "bstrpick.d $t4, $t3, 20, 16\n"                                  \
+      "beqz $t4, 2f\n"                                                 \
+      "ld.wu $t2, $s8, %[Fpcr]\n"                                      \
+      "rotri.w $t2, $t2, 24\n"                                         \
+      "andi $t2, $t2, 0x703\n"                                         \
+      "bnez $t2, 1f\n"                                                 \
+      "bitrev.w $t4, $t3\n"                                            \
+      "bstrpick.d $t4, $t4, 15, 11\n"                                  \
+      "ld.wu $t2, $s8, %[Fpsr]\n"                                      \
+      "or $t2, $t2, $t4\n"                                             \
+      "st.w $t2, $s8, %[Fpsr]\n"                                       \
+      "1:\n"                                                           \
+      "movgr2fcsr $fcsr2, $zero\n"                                     \
+      "2:\n"                                                           \
+      "ld.d $t2, $sp, 88\n"                                            \
       "xor $t4, $t3, $t2\n"                                            \
       "andi $t4, $t4, 0x31f\n"                                         \
       "beqz $t4, 3f\n"                                                 \
@@ -60,11 +78,13 @@ __attribute__((used, __visibility__("hidden"))) extern "C" void berberis_RunHost
       "3:\n"
 // Saves the current (host) FCSR in slot 88 and sets the guest rounding mode
 // from cached FPCR with no exception enables, as the unified backend does.
+// With kDeferredFpsrFlagsOn, host Flags left by C++ are cleared: generated
+// code treats every Flag as a pending guest exception.
 // Uses only $t2-$t5: $a1 (the entry) and $t1 (a dispatch target) stay intact.
 #define ENTER_GUEST_FP_MODE                                             \
       "la.local $t2, berberis_chained_fp_mode\n"                       \
-      "ld.bu $t2, $t2, 0\n"                                            \
-      "beqz $t2, 4f\n"                                                 \
+      "ld.bu $t5, $t2, 0\n"                                            \
+      "beqz $t5, 4f\n"                                                 \
       "movfcsr2gr $t4, $fcsr0\n"                                       \
       "st.d $t4, $sp, 88\n"                                            \
       "ld.wu $t2, $s8, %[Fpcr]\n"                                      \
@@ -74,8 +94,16 @@ __attribute__((used, __visibility__("hidden"))) extern "C" void berberis_RunHost
       "srl.d $t3, $t3, $t2\n"                                          \
       "andi $t3, $t3, 3\n"                                             \
       "slli.d $t3, $t3, 8\n"                                           \
+      "andi $t2, $t5, 2\n"                                             \
+      "beqz $t2, 5f\n"                                                 \
+      "bstrpick.d $t2, $t4, 20, 16\n"                                  \
+      "5:\n"                                                           \
       "andi $t5, $t4, 0x31f\n"                                         \
-      "beq $t5, $t3, 4f\n"                                             \
+      "xor $t5, $t5, $t3\n"                                            \
+      "or $t5, $t5, $t2\n"                                             \
+      "beqz $t5, 4f\n"                                                 \
+      "slli.d $t2, $t2, 16\n"                                          \
+      "xor $t4, $t4, $t2\n"                                            \
       "bstrins.d $t4, $zero, 9, 0\n"                                   \
       "or $t4, $t4, $t3\n"                                             \
       "movgr2fcsr $fcsr0, $t4\n"                                       \
@@ -102,7 +130,9 @@ __attribute__((used, __visibility__("hidden"))) extern "C" void berberis_RunHost
       EXIT_INSN                                                         \
       ::[InsnAddr] "I"(offsetof(berberis::ThreadState, cpu.insn_addr)), \
       [Residence] "I"(offsetof(berberis::ThreadState, residence)),      \
-      [OutsideGeneratedCode] "I"(berberis::kOutsideGeneratedCode))
+      [OutsideGeneratedCode] "I"(berberis::kOutsideGeneratedCode),      \
+      [Fpcr] "I"(offsetof(berberis::ThreadState, cpu.cached_fpcr)),     \
+      [Fpsr] "I"(offsetof(berberis::ThreadState, cpu.emulated_fpsr)))
 // clang-format on
 
 namespace berberis {
@@ -137,7 +167,8 @@ extern "C" {
       ::[InsnAddr] "I"(offsetof(ThreadState, cpu.insn_addr)),
       [Residence] "I"(offsetof(ThreadState, residence)),
       [InsideGeneratedCode] "I"(kInsideGeneratedCode),
-      [Fpcr] "I"(offsetof(ThreadState, cpu.cached_fpcr)));
+      [Fpcr] "I"(offsetof(ThreadState, cpu.cached_fpcr)),
+      [Fpsr] "I"(offsetof(ThreadState, cpu.emulated_fpsr)));
   // clang-format on
 }
 
@@ -163,7 +194,8 @@ extern "C" {
       [Residence] "I"(offsetof(ThreadState, residence)),
       [OutsideGeneratedCode] "I"(kOutsideGeneratedCode),
       [InsideGeneratedCode] "I"(kInsideGeneratedCode),
-      [Fpcr] "I"(offsetof(ThreadState, cpu.cached_fpcr)));
+      [Fpcr] "I"(offsetof(ThreadState, cpu.cached_fpcr)),
+      [Fpsr] "I"(offsetof(ThreadState, cpu.emulated_fpsr)));
   // clang-format on
 }
 
@@ -201,7 +233,8 @@ extern "C" {
       [Residence] "I"(offsetof(ThreadState, residence)),
       [OutsideGeneratedCode] "I"(kOutsideGeneratedCode),
       [InsideGeneratedCode] "I"(kInsideGeneratedCode),
-      [Fpcr] "I"(offsetof(ThreadState, cpu.cached_fpcr)));
+      [Fpcr] "I"(offsetof(ThreadState, cpu.cached_fpcr)),
+      [Fpsr] "I"(offsetof(ThreadState, cpu.emulated_fpsr)));
   // clang-format on
 }
 
@@ -255,7 +288,8 @@ extern "C" {
       [Residence] "I"(offsetof(ThreadState, residence)),
       [OutsideGeneratedCode] "I"(kOutsideGeneratedCode),
       [InsideGeneratedCode] "I"(kInsideGeneratedCode),
-      [Fpcr] "I"(offsetof(ThreadState, cpu.cached_fpcr)));
+      [Fpcr] "I"(offsetof(ThreadState, cpu.cached_fpcr)),
+      [Fpsr] "I"(offsetof(ThreadState, cpu.emulated_fpsr)));
   // clang-format on
 }
 
