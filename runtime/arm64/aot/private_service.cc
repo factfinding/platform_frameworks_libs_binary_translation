@@ -22,12 +22,16 @@
 #include <deque>
 #include <set>
 #include "background.h"
+#include "berberis/base/logging.h"
 #include "selinux.h"
 #include "verity.h"
 
 namespace berberis::aot {
 using android::base::unique_fd;
 namespace {
+// A failed private version waits 30 s, then 2 min, 8 min, ... up to a day.
+constexpr uint64_t kPrivateRetrySeconds = 30;
+constexpr uint64_t kPrivateRetryCapSeconds = 24 * 3600;
 bool HexKey(const std::string& s) {
   return s.size() == 64 && s.find_first_not_of("0123456789abcdef") == std::string::npos;
 }
@@ -160,10 +164,18 @@ struct PrivateAotRepository::Impl {
   std::map<uid_t, std::string> generations;
   std::deque<Job> queue;
   std::set<std::string> queued;
-  std::map<std::string, std::chrono::steady_clock::time_point> retry;
+  // Failed versions, keyed by job name. Each failure lengthens the wait before
+  // the next attempt and doubles that attempt's CPU budget, so an input that
+  // cannot finish no longer restarts its copy and compile every 30 seconds.
+  struct Failure {
+    unsigned failures = 0;
+    std::chrono::steady_clock::time_point next;
+  };
+  std::map<std::string, Failure> failed;
   Job active{};
   pid_t child = -1;
   bool compiling = false;
+  uint64_t budget = 0;  // CPU seconds granted to the active compiler.
   unique_fd snapshot, digest, output;
   Impl(std::string s, std::string w) : store(std::move(s)), worker(std::move(w)) {}
   std::string Directory(uid_t uid, const std::string& generation) const {
@@ -202,12 +214,27 @@ struct PrivateAotRepository::Impl {
     queued.erase(active.name);
     child = -1;
     compiling = false;
+    budget = 0;
   }
-  void Finish(bool success) {
-    if (!success) {
-      if (retry.size() >= 1024) retry.clear();
-      retry[active.name] = std::chrono::steady_clock::now() + std::chrono::seconds(30);
+  void Finish(bool success, const std::string& reason = "unavailable") {
+    if (success) {
+      failed.erase(active.name);
+    } else {
+      if (failed.size() >= 1024) failed.clear();
+      auto& failure = failed[active.name];
+      failure.failures = std::min(failure.failures + 1, 64u);
+      const uint64_t delay =
+          RetryDelaySeconds(kPrivateRetrySeconds, failure.failures, kPrivateRetryCapSeconds);
+      failure.next = std::chrono::steady_clock::now() + std::chrono::seconds(delay);
       fprintf(stderr, "berberis-aotd: private source deferred uid=%u fallback=jit\n", active.uid);
+      ALOGW(
+          "berberis-aot: private compile for uid %u failed (%s, attempt %u, CPU budget %llu s); "
+          "retry after %llu s",
+          active.uid,
+          reason.c_str(),
+          failure.failures,
+          static_cast<unsigned long long>(budget),
+          static_cast<unsigned long long>(delay));
     }
     Cleanup();
   }
@@ -252,8 +279,13 @@ struct PrivateAotRepository::Impl {
       int status;
       pid_t result = waitpid(child, &status, WNOHANG);
       if (!result || (result < 0 && errno == EINTR)) return;
-      if (result != child || !WIFEXITED(status) || WEXITSTATUS(status) || !Current(active)) {
-        Finish(false);
+      const bool exited = result == child && WIFEXITED(status) && !WEXITSTATUS(status);
+      if (!exited || !Current(active)) {
+        std::string reason = compiling ? "compile " : "snapshot ";
+        reason += result != child ? "wait failed"
+                  : !exited       ? DescribeCompilerStatus(status)
+                                  : "source changed";
+        Finish(false, reason);
         Collect();
         return;
       }
@@ -275,10 +307,14 @@ struct PrivateAotRepository::Impl {
         snapshot.reset(open(snapshot_path.c_str(), O_RDONLY | O_CLOEXEC | O_NOFOLLOW));
         output_path = dir + "/.building-XXXXXX";
         output.reset(mkostemp(output_path.data(), O_CLOEXEC));
-        if (snapshot < 0 || output < 0) {
+        struct stat st{};
+        if (snapshot < 0 || output < 0 || fstat(snapshot, &st)) {
           Finish(false);
           return;
         }
+        auto failure = failed.find(active.name);
+        budget =
+            CompileCpuBudget(st.st_size, failure == failed.end() ? 0 : failure->second.failures);
         child = StartIsolatedAotWorker(worker,
                                        "worker",
                                        {uint64_t(snapshot.get()),
@@ -287,7 +323,8 @@ struct PrivateAotRepository::Impl {
                                         *active.params.target_hwcap,
                                         0,
                                         0,
-                                        active.entry},
+                                        active.entry,
+                                        budget},
                                        2);
         compiling = true;
         if (child < 0) Finish(false);
@@ -371,8 +408,9 @@ int PrivateAotRepository::Lookup(int source, uid_t uid, const SystemRequest& r, 
     auto artifact = p.OpenArtifact(directory, content, verity);
     if (artifact >= 0) return artifact.release();
   }
-  auto retry = p.retry.find(name);
-  if (retry != p.retry.end() && retry->second > std::chrono::steady_clock::now()) return -1;
+  auto failure = p.failed.find(name);
+  if (failure != p.failed.end() && failure->second.next > std::chrono::steady_clock::now())
+    return -1;
   if (p.queued.contains(name) || p.queue.size() >= 64 ||
       std::count_if(
           p.queue.begin(), p.queue.end(), [uid](const auto& j) { return j.uid == uid; }) >= 4)

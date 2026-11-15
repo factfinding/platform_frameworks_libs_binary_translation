@@ -29,10 +29,13 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <ctime>
 #include <deque>
 #include <map>
 #include <set>
 #include <sstream>
+
+#include "berberis/base/logging.h"
 
 namespace berberis::aot {
 namespace {
@@ -41,6 +44,11 @@ constexpr uid_t kSystemUid = 1000;
 constexpr uid_t kWorkerUid = 65534;
 constexpr size_t kMaxManifest = 8 * 1024 * 1024;  // Control metadata, never code capacity.
 constexpr size_t kMaxPendingJobs = 1024;          // Bound broker memory, not artifact size.
+// A failed system job waits 1 h, then 4 h, 16 h, ... up to a week, and each
+// retry gets twice the CPU budget (CompileCpuBudget).
+constexpr uint64_t kSystemRetrySeconds = 3600;
+constexpr uint64_t kSystemRetryCapSeconds = 7 * 24 * 3600;
+constexpr unsigned kMaxRecordedFailures = 64;
 bool Number(std::string_view text, uint64_t* value) {
   auto [end, error] = std::from_chars(text.data(), text.data() + text.size(), *value);
   return error == std::errc() && end == text.data() + text.size();
@@ -90,6 +98,7 @@ struct Source {
 struct Job {
   std::string id, key, path;
   AotBuildOptions options;
+  unsigned failures = 0;  // Recorded failed attempts at this key.
 };
 
 class Broker {
@@ -137,13 +146,23 @@ class Broker {
     GarbageCollect();
     queued_.clear();
     jobs_.clear();
+    retries_.clear();
     auto params = SystemCompileParams();
     for (const auto& [id, source] : sources_)
       for (auto range : source.ranges) Queue(id, source, range, params, 0);
+    // Sources that never failed come first; a retry never delays new work.
+    std::stable_sort(retries_.begin(), retries_.end(), [](const Job& a, const Job& b) {
+      return a.failures < b.failures;
+    });
     fprintf(stderr,
-            "berberis-aotd: reconciled sources=%zu queued=%zu\n",
+            "berberis-aotd: reconciled sources=%zu queued=%zu retries=%zu\n",
             sources_.size(),
-            jobs_.size());
+            jobs_.size(),
+            retries_.size());
+    ALOGI("berberis-aot: reconciled sources=%zu queued=%zu retries=%zu",
+          sources_.size(),
+          jobs_.size(),
+          retries_.size());
     return true;
   }
   void Load() {
@@ -234,9 +253,13 @@ class Broker {
       pid_t result = waitpid(child_, &status, WNOHANG);
       if (!result) return;
       if (result < 0 && errno == EINTR) return;
-      bool ok = result == child_ && WIFEXITED(status) && WEXITSTATUS(status) == 0;
+      const bool compiled = result == child_ && WIFEXITED(status) && WEXITSTATUS(status) == 0;
       auto current = OpenSource(active_.path);
-      ok = ok && sources_.contains(active_.id) && current >= 0 && SourceId(current) == active_.id;
+      // A replaced source is not a compiler failure; its new key starts afresh.
+      const bool unchanged =
+          sources_.contains(active_.id) && current >= 0 && SourceId(current) == active_.id;
+      if (result == child_ && !compiled && unchanged) RecordFailure(DescribeCompilerStatus(status));
+      bool ok = compiled && unchanged;
       if (ok) ok = !fsync(output_);
       output_.reset();  // fs-verity requires every writable fd to be closed.
       unique_fd readonly(open(temporary_.c_str(), O_RDONLY | O_CLOEXEC | O_NOFOLLOW));
@@ -264,6 +287,7 @@ class Broker {
                 active_.key.c_str(),
                 error.c_str());
       } else {
+        if (active_.failures) unlink((store_ + "/" + active_.key + ".fail").c_str());
         fprintf(stderr,
                 "berberis-aotd: published key=%s verity=%s\n",
                 active_.key.c_str(),
@@ -274,13 +298,18 @@ class Broker {
       queued_.erase(active_.key);
       child_ = -1;
     }
-    while (!jobs_.empty()) {
-      active_ = std::move(jobs_.front());
-      jobs_.pop_front();
+    while (!jobs_.empty() || !retries_.empty()) {
+      auto& queue = jobs_.empty() ? retries_ : jobs_;
+      active_ = std::move(queue.front());
+      queue.pop_front();
       queued_.erase(active_.key);
       if (!sources_.contains(active_.id)) continue;
       auto source = OpenSource(active_.path);
       if (source < 0 || SourceId(source) != active_.id) continue;
+      uint64_t bytes = active_.options.source_range.size;  // 0 for a whole ELF.
+      struct stat st{};
+      if (!bytes && !fstat(source, &st)) bytes = st.st_size;
+      budget_ = CompileCpuBudget(bytes, active_.failures);
       temporary_ = store_ + "/.building-XXXXXX";
       output_.reset(mkostemp(temporary_.data(), O_CLOEXEC));
       if (output_ < 0) return;
@@ -290,6 +319,7 @@ class Broker {
       const std::string offset = std::to_string(active_.options.source_range.offset);
       const std::string size = std::to_string(active_.options.source_range.size);
       const std::string entry = std::to_string(active_.options.entry_vaddrs.front());
+      const std::string cpu = std::to_string(budget_);
       child_ = fork();
       if (!child_) {
         // Before the UID drop: the broker owns the idle group.
@@ -314,6 +344,7 @@ class Broker {
               offset.c_str(),
               size.c_str(),
               entry.c_str(),
+              cpu.c_str(),
               nullptr);
         _exit(127);
       }
@@ -353,27 +384,77 @@ class Broker {
     const std::string key = FileKey(fd, params, range);
     bool verity;
     if (OpenArtifact(key, id, &verity) >= 0 || (child_ > 0 && active_.key == key) ||
-        jobs_.size() >= kMaxPendingJobs || !queued_.insert(key).second)
+        jobs_.size() + retries_.size() >= kMaxPendingJobs || queued_.contains(key))
       return;
-    Job job{id, key, source.path, {}};
+    unsigned failures = 0;
+    uint64_t failed_at = 0;
+    if (ReadFailure(key, id, &failures, &failed_at) &&
+        uint64_t(time(nullptr)) <
+            failed_at + RetryDelaySeconds(kSystemRetrySeconds, failures, kSystemRetryCapSeconds))
+      return;
+    queued_.insert(key);
+    Job job{id, key, source.path, {}, failures};
     job.options.source_range = range;
     job.options.params = Normalize(params);
     job.options.entry_vaddrs = {entry};
-    jobs_.push_back(std::move(job));
+    (failures ? retries_ : jobs_).push_back(std::move(job));
+  }
+  // <key>.fail holds "<source id>\n<failures>\n<unix time>\n<reason>\n". The
+  // key covers the source file identity, the compile profile and the runtime
+  // build, so a replaced source or a new library starts without failures.
+  bool ReadFailure(const std::string& key,
+                   const std::string& id,
+                   unsigned* failures,
+                   uint64_t* failed_at) {
+    unique_fd fd(open((store_ + "/" + key + ".fail").c_str(), O_RDONLY | O_CLOEXEC | O_NOFOLLOW));
+    std::string text, line_id, count, when;
+    uint64_t n, t;
+    if (!TrustedFile(fd) || !ReadText(fd, 256, &text)) return false;
+    std::istringstream input(text);
+    if (!std::getline(input, line_id) || line_id != id || !std::getline(input, count) ||
+        !std::getline(input, when) || !Number(count, &n) || !Number(when, &t) || !n ||
+        n > kMaxRecordedFailures)
+      return false;
+    *failures = n;
+    *failed_at = t;
+    return true;
+  }
+  void RecordFailure(const std::string& reason) {
+    const unsigned failures = std::min(active_.failures + 1, kMaxRecordedFailures);
+    const uint64_t delay = RetryDelaySeconds(kSystemRetrySeconds, failures, kSystemRetryCapSeconds);
+    StoreText(store_ + "/" + active_.key + ".fail",
+              active_.id + "\n" + std::to_string(failures) + "\n" +
+                  std::to_string(uint64_t(time(nullptr))) + "\n" + reason + "\n");
+    ALOGW(
+        "berberis-aot: compile of %s failed (%s, attempt %u, CPU budget %llu s); "
+        "retry after %llu s with a larger budget",
+        active_.path.c_str(),
+        reason.c_str(),
+        failures,
+        static_cast<unsigned long long>(budget_),
+        static_cast<unsigned long long>(delay));
   }
   void GarbageCollect() {
     DIR* directory = opendir(store_.c_str());
     if (!directory) return;
     while (auto* entry = readdir(directory)) {
       std::string name = entry->d_name;
+      const bool failure = name.size() == 69 && name.ends_with(".fail");
       if (!((name.size() == 69 && name.ends_with(".meta")) ||
-            (name.size() == 68 && name.ends_with(".aot"))))
+            (name.size() == 68 && name.ends_with(".aot")) || failure))
         continue;
       const std::string key = name.substr(0, 64);
       if (key.find_first_not_of("0123456789abcdef") != std::string::npos) continue;
-      unique_fd fd(open((store_ + "/" + key + ".meta").c_str(), O_RDONLY | O_CLOEXEC | O_NOFOLLOW));
+      // An artifact belongs to the source named by its .meta; a failure record
+      // names its source itself.
+      const std::string owner = store_ + "/" + key + (failure ? ".fail" : ".meta");
+      unique_fd fd(open(owner.c_str(), O_RDONLY | O_CLOEXEC | O_NOFOLLOW));
       std::string text;
-      if (!ReadText(fd, 128, &text) || !sources_.contains(text.substr(0, text.find('\n')))) {
+      if (!ReadText(fd, 256, &text) || !sources_.contains(text.substr(0, text.find('\n')))) {
+        if (failure) {
+          unlink(owner.c_str());
+          continue;
+        }
         unlink((store_ + "/" + key + ".aot").c_str());
         unlink((store_ + "/" + key + ".meta").c_str());
       }
@@ -383,21 +464,26 @@ class Broker {
   std::string store_, worker_, temporary_;
   PrivateAotRepository private_;
   std::map<std::string, Source> sources_;
-  std::deque<Job> jobs_;
+  // New work runs before retries of failed jobs.
+  std::deque<Job> jobs_, retries_;
   std::set<std::string> queued_;
   pid_t child_ = -1;
   Job active_;
+  uint64_t budget_ = 0;  // CPU seconds granted to the active child.
   unique_fd output_;
 };
 
 int Worker(int argc, char** argv) {
-  if (argc != 9 || getuid() != kWorkerUid) return 2;
+  if (argc != 10 || getuid() != kWorkerUid) return 2;
   LogSelinuxStatus("worker", true);
-  uint64_t values[7];
-  for (int i = 0; i < 7; ++i)
+  uint64_t values[8];
+  for (int i = 0; i < 8; ++i)
     if (!Number(argv[i + 2], &values[i])) return 2;
-  if (values[0] > INT_MAX || values[1] > INT_MAX) return 2;
-  rlimit core{0, 0}, cpu{300, 300};
+  if (values[0] > INT_MAX || values[1] > INT_MAX || values[7] < kMinCompileCpuSeconds ||
+      values[7] > kMaxCompileCpuSeconds)
+    return 2;
+  // SIGXCPU at the budget identifies an exhausted budget; SIGKILL is the backstop.
+  rlimit core{0, 0}, cpu{values[7], values[7] + 5};
   if (prctl(PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) || prctl(PR_SET_DUMPABLE, 0) ||
       setrlimit(RLIMIT_CORE, &core) || setrlimit(RLIMIT_CPU, &cpu))
     return 1;

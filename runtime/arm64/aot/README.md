@@ -78,8 +78,9 @@ Kernel denials remain authoritative and fall back to JIT; no security mode chang
 fs-verity uses the same auto/off publication policy as installed-package AOT.
 
 There is one private worker, at most 64 queued descriptors (4 queued per UID), a
-30-second failed-source backoff, a 300-second CPU limit and a 2-GiB per-worker
-writable-data memory limit (preserving Android CFI address reservations). Snapshot creation preserves a 256-MiB free-disk reserve.
+2-GiB per-worker writable-data memory limit (preserving Android CFI address
+reservations) and the CPU budget and retry policy described under "Compile
+budgets and retries". Snapshot creation preserves a 256-MiB free-disk reserve.
 These are job/control resource protections, not a 64-MiB aggregate AOT code limit;
 resource-limited sources continue through JIT. Long-term disk-pressure eviction
 and adaptive merging of newly discovered entry roots remain separate work.
@@ -158,7 +159,7 @@ restricted to `/data/app`, `/system`, `/system_ext`, `/product`, `/vendor` and
 Compilation is serialized in a separate executable, dynamically linked to the
 same runtime DSO as its consumers. The child drops to UID/GID 65534, clears
 permitted/effective/inheritable/ambient capabilities, enables no-new-privileges,
-disables dumpability/core files and applies a 300-second CPU budget. It only
+disables dumpability/core files and applies its CPU budget (see below). It only
 receives source/output fds. SELinux gives it no repository traversal/open or
 execution permission. The broker validates current package identity again after
 compilation, syncs, closes all writable descriptors, optionally enables verity,
@@ -175,6 +176,34 @@ full top-level share against applications (and a multi-threaded app spreads its
 one share across its CPUs). Without a writable cgroup v2 root with the cpu
 controller, children stay in the broker's group with `SCHED_IDLE`. SMT siblings
 are still shared when logical CPUs are free; no scheduling policy prevents that.
+
+### Compile budgets and retries
+
+A compiler's `RLIMIT_CPU` bounds the work wasted on an input that cannot finish;
+it does not protect applications, which the idle scheduling above already does.
+A fixed 300-second budget made every large library (game `libil2cpp.so`,
+Chromium's `libchrome.so`) fail at the same point, and both pipelines then
+restarted it from scratch: the system broker on every 15-minute reconciliation,
+ahead of sources that had never been tried, and the private broker 30 seconds
+later, copying the snapshot again each time.
+
+- **Budget** (`CompileCpuBudget`): at least 300 s, otherwise 6 CPU seconds per
+  MiB of compiled bytes (the APK slice or the whole ELF; a 176.7 MiB
+  `libil2cpp.so` measured 601 s and 518 MiB peak RSS), doubled after each
+  failure of the same job, at most 4 h. The soft limit raises SIGXCPU, which is reported as
+  `cpu-budget`; the hard limit 5 s later is a SIGKILL backstop.
+- **System retries**: a failed job writes `<key>.fail` (`source id`, failure
+  count, time, reason) beside its would-be artifact. Reconciliation skips it for
+  1 h after the first failure, then 4 h, 16 h, ... up to a week, and queues due
+  retries after all new jobs, fewest failures first. The key covers the source
+  identity, compile profile and runtime build, so a replaced source or a new
+  library starts afresh; garbage collection removes records of departed sources,
+  and a successful publication removes the record. A replaced source is not
+  counted as a failure.
+- **Private retries**: in memory per job name; the wait grows from 30 s by a
+  factor of four up to a day, and each retry gets the larger budget.
+- Failures are logged to logcat (`berberis-aot: ... failed (reason, attempt N,
+  CPU budget S s)`), because init discards the broker's stderr.
 
 The system store accepts only its current system-owned codegen/HWCAP profile;
 process-local experimental profiles fall back to JIT or the private adapter. This

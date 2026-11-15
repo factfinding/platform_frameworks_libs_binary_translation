@@ -9,8 +9,11 @@
 #include <sys/stat.h>
 #include <sys/syscall.h>
 #include <sys/vfs.h>
+#include <sys/wait.h>
 #include <unistd.h>
+#include <algorithm>
 #include <cerrno>
+#include <csignal>
 #include <cstdint>
 #include <cstring>
 
@@ -24,6 +27,7 @@ constexpr const char* kCompilerGroup = "berberis_aot";
 // <linux/ioprio.h>
 constexpr int kIoprioWhoProcess = 1;
 constexpr int kIoprioIdle = 3 << 13;
+constexpr uint64_t kCompileCpuSecondsPerMiB = 6;
 // Set by the broker before its first fork; forked children only read it.
 std::string g_compiler_procs;
 
@@ -83,5 +87,30 @@ bool EnterIdleScheduling() {
   syscall(SYS_ioprio_set, kIoprioWhoProcess, 0, kIoprioIdle);
   sched_param param{};
   return !sched_setscheduler(0, SCHED_IDLE, &param);
+}
+
+uint64_t CompileCpuBudget(uint64_t source_bytes, unsigned failures) {
+  constexpr uint64_t kMiB = 1024 * 1024;
+  // Measured on the 3A6000 with the 2026-11-15 production profile, next to two
+  // other compilers: a 176.7 MiB libil2cpp.so took 601 CPU seconds (3.4 s per
+  // MiB, 518 MiB peak RSS). The factor leaves headroom for denser code and SMT
+  // contention; a job that still runs out retries with twice the budget.
+  uint64_t budget =
+      std::max(kMinCompileCpuSeconds, (source_bytes / kMiB + 1) * kCompileCpuSecondsPerMiB);
+  for (unsigned i = 0; i < failures && budget < kMaxCompileCpuSeconds; ++i) budget *= 2;
+  return std::min(budget, kMaxCompileCpuSeconds);
+}
+
+uint64_t RetryDelaySeconds(uint64_t first, unsigned failures, uint64_t cap) {
+  uint64_t delay = std::min(first, cap);
+  for (unsigned i = 1; i < failures && delay < cap; ++i) delay = std::min(delay * 4, cap);
+  return delay;
+}
+
+std::string DescribeCompilerStatus(int status) {
+  if (WIFEXITED(status)) return "exit " + std::to_string(WEXITSTATUS(status));
+  if (WIFSIGNALED(status) && WTERMSIG(status) == SIGXCPU) return "cpu-budget";
+  if (WIFSIGNALED(status)) return "signal " + std::to_string(WTERMSIG(status));
+  return "status " + std::to_string(status);
 }
 }  // namespace berberis::aot

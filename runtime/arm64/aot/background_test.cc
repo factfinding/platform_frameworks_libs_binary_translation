@@ -10,6 +10,7 @@
 #include <sys/wait.h>
 #include <unistd.h>
 #include <cerrno>
+#include <cstdint>
 #include <cstring>
 #include <string>
 #include "gtest/gtest.h"
@@ -84,5 +85,60 @@ TEST(AotBackgroundTest, ChildJoinsTopLevelIdleGroup) {
   EXPECT_EQ(joined, 1);
   EXPECT_TRUE(membership.ends_with("/" + name + "\n")) << membership;
   EXPECT_NE(access(group.c_str(), F_OK), 0) << "test group was not removed";
+}
+
+TEST(AotBackgroundTest, CompileBudgetScalesWithInputAndFailures) {
+  constexpr uint64_t kMiB = 1024 * 1024;
+  EXPECT_EQ(CompileCpuBudget(0, 0), kMinCompileCpuSeconds);
+  EXPECT_EQ(CompileCpuBudget(4 * kMiB, 0), kMinCompileCpuSeconds);
+  // A large game library gets more than the old fixed 300 s.
+  const uint64_t large = CompileCpuBudget(177 * kMiB, 0);
+  EXPECT_GT(large, kMinCompileCpuSeconds);
+  EXPECT_LT(CompileCpuBudget(100 * kMiB, 0), large);
+  EXPECT_EQ(CompileCpuBudget(177 * kMiB, 1), 2 * large);
+  EXPECT_EQ(CompileCpuBudget(177 * kMiB, 2), 4 * large);
+  EXPECT_EQ(CompileCpuBudget(177 * kMiB, 100), kMaxCompileCpuSeconds);
+  EXPECT_EQ(CompileCpuBudget(UINT64_MAX / 2, 0), kMaxCompileCpuSeconds);
+}
+
+TEST(AotBackgroundTest, RetryDelayGrowsToCap) {
+  EXPECT_EQ(RetryDelaySeconds(30, 1, 86400), 30u);
+  EXPECT_EQ(RetryDelaySeconds(30, 2, 86400), 120u);
+  EXPECT_EQ(RetryDelaySeconds(30, 3, 86400), 480u);
+  EXPECT_EQ(RetryDelaySeconds(30, 64, 86400), 86400u);
+  EXPECT_EQ(RetryDelaySeconds(3600, 1, 7 * 86400), 3600u);
+  EXPECT_EQ(RetryDelaySeconds(3600, 4, 7 * 86400), 64 * 3600u);
+  EXPECT_EQ(RetryDelaySeconds(3600, 5, 7 * 86400), 7 * 86400u);
+  EXPECT_EQ(RetryDelaySeconds(100, 1, 50), 50u);
+}
+
+// The worker's RLIMIT_CPU soft limit raises SIGXCPU before the SIGKILL backstop,
+// which the broker reports as an exhausted budget.
+TEST(AotBackgroundTest, CpuBudgetExhaustionIsReported) {
+  const pid_t child = fork();
+  if (!child) {
+    rlimit cpu{1, 6};
+    if (setrlimit(RLIMIT_CPU, &cpu)) _exit(1);
+    for (volatile uint64_t i = 0;; ++i) {
+    }
+  }
+  ASSERT_GT(child, 0);
+  int status = 0;
+  ASSERT_EQ(waitpid(child, &status, 0), child);
+  EXPECT_EQ(DescribeCompilerStatus(status), "cpu-budget");
+
+  const pid_t exited = fork();
+  if (!exited) _exit(3);
+  ASSERT_EQ(waitpid(exited, &status, 0), exited);
+  EXPECT_EQ(DescribeCompilerStatus(status), "exit 3");
+
+  const pid_t killed = fork();
+  if (!killed) {
+    pause();
+    _exit(0);
+  }
+  kill(killed, SIGKILL);
+  ASSERT_EQ(waitpid(killed, &status, 0), killed);
+  EXPECT_EQ(DescribeCompilerStatus(status), "signal 9");
 }
 }  // namespace berberis::aot
