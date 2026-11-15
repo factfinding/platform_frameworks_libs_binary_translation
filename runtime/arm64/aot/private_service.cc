@@ -107,7 +107,8 @@ bool SnapshotPrivateSource(int source, int snapshot, int digest) {
 pid_t StartIsolatedAotWorker(const std::string& worker,
                              const char* mode,
                              const std::vector<uint64_t>& args,
-                             size_t descriptor_count) {
+                             size_t descriptor_count,
+                             int inherited_fd) {
   std::vector<std::string> strings{worker, mode};
   for (auto n : args) strings.push_back(std::to_string(n));
   std::vector<char*> argv;
@@ -132,6 +133,7 @@ pid_t StartIsolatedAotWorker(const std::string& worker,
   if (setrlimit(RLIMIT_DATA, &memory)) _exit(1);
   for (size_t i = 0; i < descriptor_count; ++i)
     if (args[i] > INT_MAX || fcntl(args[i], F_SETFD, 0)) _exit(1);
+  if (inherited_fd >= 0 && fcntl(inherited_fd, F_SETFD, 0)) _exit(1);
   execv(worker.c_str(), argv.data());
   _exit(127);
 }
@@ -176,7 +178,12 @@ struct PrivateAotRepository::Impl {
   pid_t child = -1;
   bool compiling = false;
   uint64_t budget = 0;  // CPU seconds granted to the active compiler.
+  bool paused = false;
+  bool cancelled = false;  // The active child was killed on request.
   unique_fd snapshot, digest, output;
+  // Write end of the compiler's cancellation pipe; the compiler runs under
+  // another UID, so the broker cannot signal it.
+  unique_fd cancel;
   Impl(std::string s, std::string w) : store(std::move(s)), worker(std::move(w)) {}
   std::string Directory(uid_t uid, const std::string& generation) const {
     return store + "/private-" + std::to_string(uid) + "-" + generation;
@@ -203,6 +210,7 @@ struct PrivateAotRepository::Impl {
     return fd;
   }
   void Cleanup() {
+    cancel.reset();
     snapshot.reset();
     digest.reset();
     output.reset();
@@ -279,6 +287,11 @@ struct PrivateAotRepository::Impl {
       int status;
       pid_t result = waitpid(child, &status, WNOHANG);
       if (!result || (result < 0 && errno == EINTR)) return;
+      if (std::exchange(cancelled, false)) {
+        Cleanup();  // Not a failure: no backoff for the next request.
+        Collect();
+        return;
+      }
       const bool exited = result == child && WIFEXITED(status) && !WEXITSTATUS(status);
       if (!exited || !Current(active)) {
         std::string reason = compiling ? "compile " : "snapshot ";
@@ -315,6 +328,13 @@ struct PrivateAotRepository::Impl {
         auto failure = failed.find(active.name);
         budget =
             CompileCpuBudget(st.st_size, failure == failed.end() ? 0 : failure->second.failures);
+        int cancel_pipe[2];
+        if (pipe2(cancel_pipe, O_CLOEXEC)) {
+          Finish(false);
+          return;
+        }
+        unique_fd cancel_reader(cancel_pipe[0]);
+        cancel.reset(cancel_pipe[1]);
         child = StartIsolatedAotWorker(worker,
                                        "worker",
                                        {uint64_t(snapshot.get()),
@@ -324,8 +344,10 @@ struct PrivateAotRepository::Impl {
                                         0,
                                         0,
                                         active.entry,
-                                        budget},
-                                       2);
+                                        budget,
+                                        uint64_t(cancel_reader.get())},
+                                       2,
+                                       cancel_reader.get());
         compiling = true;
         if (child < 0) Finish(false);
         return;
@@ -352,7 +374,7 @@ struct PrivateAotRepository::Impl {
                                                         : "unsupported");
       Finish(ok);
     }
-    while (!queue.empty()) {
+    while (!queue.empty() && !paused) {
       active = std::move(queue.front());
       queue.pop_front();
       if (!Current(active)) {
@@ -392,7 +414,93 @@ void PrivateAotRepository::Reconcile(const std::map<uid_t, std::string>& generat
 void PrivateAotRepository::Tick() {
   impl_->Tick();
 }
-int PrivateAotRepository::Lookup(int source, uid_t uid, const SystemRequest& r, bool* verity) {
+void PrivateAotRepository::SetPaused(bool paused) {
+  auto& p = *impl_;
+  p.paused = paused;
+  if (paused && p.child > 0 && !p.cancelled) {
+    // A compiler stops at once; a snapshot copy finishes and is discarded.
+    p.cancel.reset();
+    p.cancelled = true;
+  }
+}
+uint64_t PrivateAotRepository::ClearApp(uint32_t app_id) {
+  auto& p = *impl_;
+  auto owned = [app_id](uid_t uid) { return uid % 100000 == app_id; };
+  if (p.child > 0 && owned(p.active.uid) && !p.cancelled) {
+    p.cancel.reset();
+    p.cancelled = true;
+  }
+  std::erase_if(p.queue, [&](const auto& job) {
+    if (!owned(job.uid)) return false;
+    p.queued.erase(job.name);
+    return true;
+  });
+  uint64_t bytes = 0;
+  DIR* root = opendir(p.store.c_str());
+  if (!root) return 0;
+  while (auto* e = readdir(root)) {
+    const std::string name(e->d_name);
+    uint64_t uid;
+    const size_t dash = name.find('-', 8);
+    if (!name.starts_with("private-") || dash == std::string::npos) continue;
+    auto [end, error] = std::from_chars(name.data() + 8, name.data() + dash, uid);
+    if (error != std::errc() || end != name.data() + dash || uid > UINT32_MAX || !owned(uid))
+      continue;
+    const std::string path = p.store + "/" + name;
+    std::erase_if(p.failed, [&](const auto& entry) { return entry.first.starts_with(path + "/"); });
+    DIR* d = opendir(path.c_str());
+    if (!d) continue;
+    while (auto* f = readdir(d)) {
+      const std::string file = path + "/" + f->d_name;
+      struct stat st{};
+      if (!lstat(file.c_str(), &st) && S_ISREG(st.st_mode) && !unlink(file.c_str()))
+        bytes += st.st_size;
+    }
+    closedir(d);
+    rmdir(path.c_str());
+  }
+  closedir(root);
+  return bytes;
+}
+std::map<uid_t, PrivateAotRepository::Usage> PrivateAotRepository::Stats() const {
+  std::map<uid_t, Usage> usage;
+  DIR* root = opendir(impl_->store.c_str());
+  if (!root) return usage;
+  while (auto* e = readdir(root)) {
+    const std::string name(e->d_name);
+    uint64_t uid;
+    const size_t dash = name.find('-', 8);
+    if (!name.starts_with("private-") || dash == std::string::npos) continue;
+    auto [end, error] = std::from_chars(name.data() + 8, name.data() + dash, uid);
+    if (error != std::errc() || end != name.data() + dash || uid > UINT32_MAX) continue;
+    const std::string path = impl_->store + "/" + name;
+    DIR* d = opendir(path.c_str());
+    if (!d) continue;
+    while (auto* f = readdir(d)) {
+      const std::string file(f->d_name);
+      struct stat st{};
+      if (file.size() != 68 || !file.ends_with(".aot") || !HexKey(file.substr(0, 64)) ||
+          lstat((path + "/" + file).c_str(), &st) || !S_ISREG(st.st_mode))
+        continue;
+      ++usage[uid].artifacts;
+      usage[uid].bytes += st.st_size;
+    }
+    closedir(d);
+  }
+  closedir(root);
+  return usage;
+}
+bool PrivateAotRepository::ActiveJob(Active* active) const {
+  const auto& p = *impl_;
+  if (p.child <= 0) return false;
+  *active = {p.active.uid, p.compiling, p.child, p.budget};
+  return true;
+}
+int PrivateAotRepository::Lookup(int source,
+                                 uid_t uid,
+                                 const SystemRequest& r,
+                                 bool* verity,
+                                 bool compile) {
   auto& p = *impl_;
   auto generation = p.generations.find(uid);
   if (!PrivateSourceAllowed(source, uid) || generation == p.generations.end() || r.source_offset ||
@@ -408,6 +516,7 @@ int PrivateAotRepository::Lookup(int source, uid_t uid, const SystemRequest& r, 
     auto artifact = p.OpenArtifact(directory, content, verity);
     if (artifact >= 0) return artifact.release();
   }
+  if (!compile) return -1;
   auto failure = p.failed.find(name);
   if (failure != p.failed.end() && failure->second.next > std::chrono::steady_clock::now())
     return -1;

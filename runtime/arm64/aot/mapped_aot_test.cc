@@ -1760,6 +1760,23 @@ TEST_F(MappedAotTest, DynamicSegmentSuppliesRootsWithoutSectionHeaders) {
   }
 }
 
+// The broker cannot signal a worker that runs under another UID; closing the
+// cancellation pipe stops the build within a few units.
+TEST_F(MappedAotTest, ClosedCancellationPipeStopsTheBuild) {
+  int fds[2];
+  ASSERT_EQ(pipe(fds), 0);
+  AotBuildOptions options;
+  options.params = params_;
+  for (uint64_t i = 0; i < 64; ++i) options.entry_vaddrs.push_back(0x11000 + i * 4);
+  options.cancel_fd = fds[0];
+  ASSERT_TRUE(BuildMappedAot(source_, output_, options, &stats_, &error_)) << error_;
+  close(fds[1]);  // The broker cancels.
+  EXPECT_FALSE(BuildMappedAot(source_, output_, options, &stats_, &error_));
+  EXPECT_EQ(error_, "cancelled");
+  EXPECT_FALSE(stats_.no_entry_points);
+  close(fds[0]);
+}
+
 TEST_F(MappedAotTest, NoEntryPointsIsReportedAndAnEntryStillCompiles) {
   auto elf = DynamicRootsElf(false, false);
   ASSERT_TRUE(aot::WriteAt(source_, elf.data(), elf.size(), 0));

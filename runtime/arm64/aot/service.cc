@@ -209,7 +209,8 @@ extern "C" int BerberisAotMain(int argc, char** argv) {
     return 0;
   }
   if (argc >= 2 && (!strcmp(argv[1], "serve-system") || !strcmp(argv[1], "system-sync") ||
-                    !strcmp(argv[1], "private-snapshot") || !strcmp(argv[1], "worker"))) {
+                    !strcmp(argv[1], "private-snapshot") || !strcmp(argv[1], "worker") ||
+                    !strcmp(argv[1], "ctl"))) {
     InitHostEntries();
     return aot::SystemMain(argc, argv);
   }

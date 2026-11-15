@@ -225,6 +225,49 @@ Pending compilation metadata is bounded to 1024 jobs; excess demand uses JIT and
 can be retried by demand or the next reconciliation. This is not an artifact
 capacity limit, and the deduplication set contains only queued/active work.
 
+### Compile policy and control
+
+A library update invalidates the whole system store, and compiling every installed
+ARM64 source again takes hours and tens of GiB. `<store>/policy` (control.h)
+narrows that work and survives library updates:
+
+- `mode all` (the default without a policy file) compiles every source except
+  those of applications set off; `mode selected` compiles only sources of
+  applications set on. `paused yes` starts no system or private compiler.
+- `app PACKAGE on|off` overrides one application; on also means first in the
+  queue. A shared source (shared UIDs, several users) follows its most
+  permissive package. Package names come from `/data/system/packages.list`.
+- Off stops new compiles only; existing artifacts keep serving lookups until
+  they are cleared. Consumer lookups follow the same policy.
+
+`Operation::kControl` accepts one command line through a pipe from root, system
+or shell and replies with a JSON document in a memfd. `berberis_aot ctl` is the
+client:
+
+```
+berberis_aot ctl status                      # per package and global state
+berberis_aot ctl mode all|selected
+berberis_aot ctl pause|resume
+berberis_aot ctl app PACKAGE on|off|default
+berberis_aot ctl clear PACKAGE [aot|jit|all] [stop]
+berberis_aot ctl rebuild PACKAGE             # clear, then compile first
+```
+
+Status lists, per package, its sources, compile jobs, published artifacts and
+bytes, queued, failed and no-entry-point jobs with their reasons, and private
+artifacts; globally the store size, free space, queues and the running system
+and private jobs with CPU time and budget. Run as root, the client also reports
+and clears the per-application JIT caches (`code_cache/berberis-la64`); it
+refuses while the application runs unless `stop` force-stops it first.
+`BERBERIS_AOT_SYSTEM_SOCKET` points the client at a private test broker.
+
+Workers run as nobody and the broker (system, without CAP_KILL) cannot signal
+them. Pause, clear, rebuild and a policy change cancel a running compiler by
+closing the write end of a pipe whose read end the worker polls every 16 units
+(`AotBuildOptions::cancel_fd`); a private snapshot copy finishes and is
+discarded. A cancelled job is not a failure, and the queues are rebuilt when it
+has exited.
+
 `system/sepolicy/private/berberis_aot.te` defines separate broker/worker domains,
 source access, the socket, read-only consumer mappings and fs-verity ioctl
 allowlists. `coredomain.te` adds narrowly scoped `/vendor/app` source-reading

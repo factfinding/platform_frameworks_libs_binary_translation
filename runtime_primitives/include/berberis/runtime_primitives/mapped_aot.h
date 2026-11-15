@@ -23,6 +23,10 @@ struct AotBuildOptions {
   uint32_t region_bytes = 512;
   // A chunk is a PC-relative addressing window, never a total coverage limit.
   uint32_t chunk_bytes = 8 * 1024 * 1024;
+  // Read end of a pipe whose writer cancels the build by closing it (POLLHUP)
+  // or writing to it. The broker cannot signal a worker that runs under
+  // another UID, so cancellation is cooperative; -1 disables it.
+  int cancel_fd = -1;
 };
 struct AotBuildStats {
   uint64_t units = 0, rejected = 0, code_bytes = 0, chunks = 0, file_bytes = 0;

@@ -1,6 +1,7 @@
 // Copyright (C) 2026 The Android Open Source Project
 // SPDX-License-Identifier: Apache-2.0
 #include <elf.h>
+#include <poll.h>
 #include <unistd.h>
 
 #include <algorithm>
@@ -280,7 +281,13 @@ bool BuildMappedAot(int source_fd,
     return true;
   };
   std::set<uint64_t> visited;
+  uint64_t polled = 0;
   while (!elf.pending.empty()) {
+    // A unit takes about a millisecond; checking every 16 bounds the delay.
+    if (options.cancel_fd >= 0 && ++polled % 16 == 0) {
+      pollfd cancel{options.cancel_fd, POLLIN, 0};
+      if (poll(&cancel, 1, 0) > 0) return fail("cancelled");
+    }
     uint64_t pc = *elf.pending.begin();
     elf.pending.erase(elf.pending.begin());
     if (!visited.insert(pc).second) continue;
