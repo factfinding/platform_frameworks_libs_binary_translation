@@ -26,10 +26,20 @@ std::vector<std::string_view> Split(std::string_view line) {
 bool Keyword(std::string_view word) {
   if (word.empty() || word.size() > 32) return false;
   for (char c : word)
-    if (!(c >= 'a' && c <= 'z') && c != '-') return false;
+    if (!(c >= 'a' && c <= 'z') && !(c >= '0' && c <= '9') && c != '-') return false;
   return true;
 }
 }  // namespace
+
+bool ParseWorkers(std::string_view text, unsigned* workers) {
+  unsigned value;
+  auto [end, error] = std::from_chars(text.data(), text.data() + text.size(), value);
+  if (error != std::errc() || end != text.data() + text.size() || value < 1 ||
+      value > kMaxCompileWorkers)
+    return false;
+  *workers = value;
+  return true;
+}
 
 bool ValidPackageName(std::string_view name) {
   if (name.empty() || name.size() > kMaxPackageName) return false;
@@ -57,6 +67,7 @@ std::string FormatAotPolicy(const AotPolicy& policy) {
   text += "\nmode ";
   text += policy.mode == AotMode::kAll ? "all" : "selected";
   text += policy.paused ? "\npaused yes\n" : "\npaused no\n";
+  text += "workers " + std::to_string(policy.workers) + "\n";
   for (const auto& [package, on] : policy.apps)
     text += "app " + package + (on ? " on\n" : " off\n");
   return text;
@@ -83,8 +94,10 @@ bool ParseAotPolicy(const std::string& text, AotPolicy* policy) {
     else if (fields.size() == 2 && fields[0] == "paused" &&
              (fields[1] == "yes" || fields[1] == "no"))
       result.paused = fields[1] == "yes";
-    else if (fields.size() == 3 && fields[0] == "app" && ValidPackageName(fields[1]) &&
-             (fields[2] == "on" || fields[2] == "off")) {
+    else if (fields.size() == 2 && fields[0] == "workers") {
+      if (!ParseWorkers(fields[1], &result.workers)) return false;
+    } else if (fields.size() == 3 && fields[0] == "app" && ValidPackageName(fields[1]) &&
+               (fields[2] == "on" || fields[2] == "off")) {
       if (!result.apps.emplace(std::string(fields[1]), fields[2] == "on").second) return false;
     } else {
       return false;

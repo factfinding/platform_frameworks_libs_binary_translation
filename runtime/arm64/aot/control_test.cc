@@ -28,19 +28,25 @@ TEST(AotControlTest, PolicyRoundTripsAndRejectsUnknownText) {
   AotPolicy policy;
   policy.mode = AotMode::kSelected;
   policy.paused = true;
+  policy.workers = 3;
   policy.apps = {{"com.miHoYo.ys", true}, {"com.example.big", false}};
   const std::string text = FormatAotPolicy(policy);
   EXPECT_EQ(text,
-            "BERBERIS-AOT-POLICY-1\nmode selected\npaused yes\n"
+            "BERBERIS-AOT-POLICY-1\nmode selected\npaused yes\nworkers 3\n"
             "app com.example.big off\napp com.miHoYo.ys on\n");
   AotPolicy parsed;
   ASSERT_TRUE(ParseAotPolicy(text, &parsed));
   EXPECT_EQ(parsed.mode, AotMode::kSelected);
   EXPECT_TRUE(parsed.paused);
+  EXPECT_EQ(parsed.workers, 3u);
   EXPECT_EQ(parsed.apps, policy.apps);
+  // Policies written before the worker count existed keep one compiler.
+  ASSERT_TRUE(ParseAotPolicy("BERBERIS-AOT-POLICY-1\nmode all\npaused no\n", &parsed));
+  EXPECT_EQ(parsed.workers, 1u);
   ASSERT_TRUE(ParseAotPolicy("BERBERIS-AOT-POLICY-1\n", &parsed));
   EXPECT_EQ(parsed.mode, AotMode::kAll);
   EXPECT_FALSE(parsed.paused);
+  EXPECT_EQ(parsed.workers, 1u);
   EXPECT_TRUE(parsed.apps.empty());
   for (const char* bad : {"",
                           "mode all\n",
@@ -49,8 +55,16 @@ TEST(AotControlTest, PolicyRoundTripsAndRejectsUnknownText) {
                           "BERBERIS-AOT-POLICY-1\napp com.a.b maybe\n",
                           "BERBERIS-AOT-POLICY-1\napp com.a.b on\napp com.a.b off\n",
                           "BERBERIS-AOT-POLICY-1\nmode all",
-                          "BERBERIS-AOT-POLICY-1\nquota 5\n"})
+                          "BERBERIS-AOT-POLICY-1\nquota 5\n",
+                          "BERBERIS-AOT-POLICY-1\nworkers 0\n",
+                          "BERBERIS-AOT-POLICY-1\nworkers 5\n",
+                          "BERBERIS-AOT-POLICY-1\nworkers two\n"})
     EXPECT_FALSE(ParseAotPolicy(bad, &parsed)) << bad;
+  unsigned workers = 0;
+  EXPECT_TRUE(ParseWorkers("4", &workers));
+  EXPECT_EQ(workers, 4u);
+  for (const char* bad : {"", "0", "5", "-1", "2x", "18446744073709551617"})
+    EXPECT_FALSE(ParseWorkers(bad, &workers)) << bad;
 }
 
 TEST(AotControlTest, PackagesListMapsAppIds) {
@@ -97,6 +111,8 @@ TEST(AotControlTest, ControlCommands) {
   EXPECT_EQ(command.args, (std::vector<std::string>{"com.example.one", "on"}));
   ASSERT_TRUE(ParseControlCommand("status", &command));
   EXPECT_TRUE(command.args.empty());
+  ASSERT_TRUE(ParseControlCommand("workers 3", &command));
+  EXPECT_EQ(command.args, std::vector<std::string>{"3"});
   for (const char* bad : {"",
                           "\n",
                           "Status",

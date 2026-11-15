@@ -22,9 +22,15 @@ namespace berberis::aot {
 // most permissive of them. Applications set on are compiled first. Existing
 // artifacts keep serving lookups either way; clearing removes them.
 enum class AotMode { kAll, kSelected };
+// Concurrent system compilers. Each compiles one source (an ELF or an APK
+// slice), so an application's libraries can compile side by side. Compilers
+// only use idle CPU, but they still share cores (SMT siblings), caches and
+// memory bandwidth with applications, so the default stays at one.
+inline constexpr unsigned kMaxCompileWorkers = 4;
 struct AotPolicy {
   AotMode mode = AotMode::kAll;
   bool paused = false;
+  unsigned workers = 1;
   std::map<std::string, bool> apps;  // true: on, false: off.
 };
 std::string FormatAotPolicy(const AotPolicy& policy);
@@ -33,6 +39,8 @@ bool ParseAotPolicy(const std::string& text, AotPolicy* policy);
 
 // Android package names: dot-separated Java identifiers.
 bool ValidPackageName(std::string_view name);
+// A decimal worker count in [1, kMaxCompileWorkers].
+bool ParseWorkers(std::string_view text, unsigned* workers);
 
 // /data/system/packages.list: "<package> <app id> ..." -> app id -> packages.
 std::map<uint32_t, std::vector<std::string>> ParsePackagesList(const std::string& text);

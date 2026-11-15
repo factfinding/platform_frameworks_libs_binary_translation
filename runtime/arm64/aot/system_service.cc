@@ -175,10 +175,11 @@ class Broker {
     std::stable_sort(retries_.begin(), retries_.end(), [](const Job& a, const Job& b) {
       return a.failures < b.failures;
     });
-    // A policy change can withdraw the running job; it is not a failure.
-    if (child_ > 0 && !active_.rebuild &&
-        DecideCompile(policy_, PackagesOfId(active_.id)) == AotDecision::kSkip)
-      Cancel();
+    // A policy change can withdraw running jobs; that is not a failure.
+    for (auto& slot : slots_)
+      if (slot.child > 0 && !slot.job.rebuild &&
+          DecideCompile(policy_, PackagesOfId(slot.job.id)) == AotDecision::kSkip)
+        Cancel(slot);
     fprintf(stderr,
             "berberis-aotd: %s sources=%zu priority=%zu queued=%zu retries=%zu\n",
             why,
@@ -296,102 +297,148 @@ class Broker {
   }
   void Tick() {
     private_.Tick();
-    if (child_ > 0) {
+    bool requeue = false;
+    for (auto& slot : slots_) {
+      if (slot.child <= 0) continue;
       int status;
-      pid_t result = waitpid(child_, &status, WNOHANG);
-      if (!result) return;
-      if (result < 0 && errno == EINTR) return;
-      // A job killed by pause, a policy change or clearing is not a failure.
-      const bool cancelled = std::exchange(cancelled_, false);
-      const bool compiled = result == child_ && WIFEXITED(status) && WEXITSTATUS(status) == 0;
-      auto current = OpenSource(active_.path);
-      // A replaced source is not a compiler failure; its new key starts afresh.
-      const bool unchanged =
-          sources_.contains(active_.id) && current >= 0 && SourceId(current) == active_.id;
-      if (result == child_ && !compiled && unchanged && !cancelled)
-        RecordFailure(CompileFailureReason(status, active_.options.entry_vaddrs.front() != 0));
-      if (!cancelled) rebuild_.erase(active_.key);
-      bool ok = compiled && unchanged && !cancelled;
-      if (ok) ok = !fsync(output_);
-      output_.reset();  // fs-verity requires every writable fd to be closed.
-      unique_fd readonly(open(temporary_.c_str(), O_RDONLY | O_CLOEXEC | O_NOFOLLOW));
-      std::string error;
-      VerityResult sealed = VerityResult::kError;
-      if (ok) {
-        sealed = EnableVerity(readonly, GetVerityPolicy(), &error);
-        ok = sealed != VerityResult::kError;
-      }
-      if (ok) ok = !fchmod(readonly, 0400) && !fsync(readonly);
-      // The repository and metadata are owned only by the broker. A consumer
-      // cannot forge a protection marker or replace an artifact, even without verity.
-      if (ok) ok = !rename(temporary_.c_str(), (store_ + "/" + active_.key + ".aot").c_str());
-      if (ok)
-        ok = StoreText(store_ + "/" + active_.key + ".meta",
-                       active_.id + (sealed == VerityResult::kEnabled ? "\n1\n" : "\n0\n"));
-      if (ok) {
-        unique_fd directory(open(store_.c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC));
-        ok = directory >= 0 && !fsync(directory);
-      }
-      if (!ok) {
-        unlink(temporary_.c_str());
-        fprintf(stderr,
-                "berberis-aotd: %s key=%s %s\n",
-                cancelled ? "cancelled" : "compile/publication failed",
-                active_.key.c_str(),
-                error.c_str());
-      } else {
-        // Also after a no-entry-points record, which a lookup job does not count.
-        unlink((store_ + "/" + active_.key + ".fail").c_str());
-        fprintf(stderr,
-                "berberis-aotd: published key=%s verity=%s\n",
-                active_.key.c_str(),
-                sealed == VerityResult::kEnabled    ? "enabled"
-                : sealed == VerityResult::kDisabled ? "off"
-                                                    : "unsupported");
-      }
-      queued_.erase(active_.key);
-      child_ = -1;
-      cancel_.reset();
-      // The requeue that cancelled this job skipped it while it was running;
-      // queue it again if it is still wanted (a rebuild, or a cleared source).
-      if (cancelled) Requeue("cancelled");
+      pid_t result = waitpid(slot.child, &status, WNOHANG);
+      if (!result || (result < 0 && errno == EINTR)) continue;
+      requeue |= Complete(slot, result, status);
     }
-    while (!policy_.paused && (!priority_.empty() || !jobs_.empty() || !retries_.empty())) {
+    // The requeue that cancelled a job skipped it while it was running; queue
+    // it again if it is still wanted (a rebuild, or a cleared source).
+    if (requeue) Requeue("cancelled");
+    for (auto& slot : slots_) {
+      if (policy_.paused || Running() >= policy_.workers) break;
+      if (slot.child <= 0 && !StartNext(slot)) break;
+    }
+  }
+
+ private:
+  // One concurrent system compiler.
+  struct Slot {
+    pid_t child = -1;
+    bool cancelled = false;  // Asked to stop; its result is discarded.
+    Job job;
+    uint64_t budget = 0;  // CPU seconds granted to the child.
+    time_t started = 0;
+    std::string temporary;
+    unique_fd output;
+    unique_fd cancel;  // Write end of the worker's cancellation pipe.
+  };
+  size_t Running() const {
+    return std::count_if(
+        slots_.begin(), slots_.end(), [](const Slot& slot) { return slot.child > 0; });
+  }
+  bool Running(const std::string& key) const {
+    return std::any_of(slots_.begin(), slots_.end(), [&](const Slot& slot) {
+      return slot.child > 0 && slot.job.key == key;
+    });
+  }
+  // The worker runs under another UID, so the broker cannot signal it: closing
+  // the write end of its pipe asks it to stop within a few units.
+  static void Cancel(Slot& slot) {
+    if (slot.child > 0 && !slot.cancelled) {
+      slot.cancel.reset();
+      slot.cancelled = true;
+    }
+  }
+  void CancelAll() {
+    for (auto& slot : slots_) Cancel(slot);
+  }
+  // Publishes or discards a finished child. Returns whether it was cancelled.
+  bool Complete(Slot& slot, pid_t result, int status) {
+    const Job& job = slot.job;
+    // A job stopped by pause, a policy change or clearing is not a failure.
+    const bool cancelled = std::exchange(slot.cancelled, false);
+    const bool compiled = result == slot.child && WIFEXITED(status) && WEXITSTATUS(status) == 0;
+    auto current = OpenSource(job.path);
+    // A replaced source is not a compiler failure; its new key starts afresh.
+    const bool unchanged = sources_.contains(job.id) && current >= 0 && SourceId(current) == job.id;
+    if (result == slot.child && !compiled && unchanged && !cancelled)
+      RecordFailure(slot, CompileFailureReason(status, job.options.entry_vaddrs.front() != 0));
+    if (!cancelled) rebuild_.erase(job.key);
+    bool ok = compiled && unchanged && !cancelled;
+    if (ok) ok = !fsync(slot.output);
+    slot.output.reset();  // fs-verity requires every writable fd to be closed.
+    unique_fd readonly(open(slot.temporary.c_str(), O_RDONLY | O_CLOEXEC | O_NOFOLLOW));
+    std::string error;
+    VerityResult sealed = VerityResult::kError;
+    if (ok) {
+      sealed = EnableVerity(readonly, GetVerityPolicy(), &error);
+      ok = sealed != VerityResult::kError;
+    }
+    if (ok) ok = !fchmod(readonly, 0400) && !fsync(readonly);
+    // The repository and metadata are owned only by the broker. A consumer
+    // cannot forge a protection marker or replace an artifact, even without verity.
+    if (ok) ok = !rename(slot.temporary.c_str(), (store_ + "/" + job.key + ".aot").c_str());
+    if (ok)
+      ok = StoreText(store_ + "/" + job.key + ".meta",
+                     job.id + (sealed == VerityResult::kEnabled ? "\n1\n" : "\n0\n"));
+    if (ok) {
+      unique_fd directory(open(store_.c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC));
+      ok = directory >= 0 && !fsync(directory);
+    }
+    if (!ok) {
+      unlink(slot.temporary.c_str());
+      fprintf(stderr,
+              "berberis-aotd: %s key=%s %s\n",
+              cancelled ? "cancelled" : "compile/publication failed",
+              job.key.c_str(),
+              error.c_str());
+    } else {
+      // Also after a no-entry-points record, which a lookup job does not count.
+      unlink((store_ + "/" + job.key + ".fail").c_str());
+      fprintf(stderr,
+              "berberis-aotd: published key=%s verity=%s\n",
+              job.key.c_str(),
+              sealed == VerityResult::kEnabled    ? "enabled"
+              : sealed == VerityResult::kDisabled ? "off"
+                                                  : "unsupported");
+    }
+    queued_.erase(job.key);
+    slot.child = -1;
+    slot.cancel.reset();
+    return cancelled;
+  }
+  // Starts the next queued job in `slot`. Returns false when the queues are
+  // empty or a resource is exhausted (the next tick tries again).
+  bool StartNext(Slot& slot) {
+    while (!priority_.empty() || !jobs_.empty() || !retries_.empty()) {
       auto& queue = !priority_.empty() ? priority_ : !jobs_.empty() ? jobs_ : retries_;
-      active_ = std::move(queue.front());
+      Job job = std::move(queue.front());
       queue.pop_front();
-      queued_.erase(active_.key);
-      if (!sources_.contains(active_.id)) continue;
-      auto source = OpenSource(active_.path);
-      if (source < 0 || SourceId(source) != active_.id) continue;
-      uint64_t bytes = active_.options.source_range.size;  // 0 for a whole ELF.
+      queued_.erase(job.key);
+      if (!sources_.contains(job.id) || Running(job.key)) continue;
+      auto source = OpenSource(job.path);
+      if (source < 0 || SourceId(source) != job.id) continue;
+      uint64_t bytes = job.options.source_range.size;  // 0 for a whole ELF.
       struct stat st{};
       if (!bytes && !fstat(source, &st)) bytes = st.st_size;
-      budget_ = CompileCpuBudget(bytes, active_.failures);
-      started_ = time(nullptr);
-      temporary_ = store_ + "/.building-XXXXXX";
-      output_.reset(mkostemp(temporary_.data(), O_CLOEXEC));
-      if (output_ < 0) return;
-      const std::string in = std::to_string(source.get()), out = std::to_string(output_.get());
-      const std::string flags = std::to_string(OptionBits(active_.options.params));
-      const std::string hwcap = std::to_string(*active_.options.params.target_hwcap);
-      const std::string offset = std::to_string(active_.options.source_range.offset);
-      const std::string size = std::to_string(active_.options.source_range.size);
-      const std::string entry = std::to_string(active_.options.entry_vaddrs.front());
-      const std::string cpu = std::to_string(budget_);
-      // The worker runs under another UID, so the broker cannot signal it:
-      // closing the write end of this pipe asks it to stop.
+      slot.job = std::move(job);
+      slot.budget = CompileCpuBudget(bytes, slot.job.failures);
+      slot.started = time(nullptr);
+      slot.temporary = store_ + "/.building-XXXXXX";
+      slot.output.reset(mkostemp(slot.temporary.data(), O_CLOEXEC));
       int cancel_pipe[2];
-      if (pipe2(cancel_pipe, O_CLOEXEC)) {
-        output_.reset();
-        unlink(temporary_.c_str());
-        return;
+      if (slot.output < 0 || pipe2(cancel_pipe, O_CLOEXEC)) {
+        if (slot.output >= 0) unlink(slot.temporary.c_str());
+        slot.output.reset();
+        return false;
       }
       unique_fd cancel_reader(cancel_pipe[0]);
-      cancel_.reset(cancel_pipe[1]);
+      slot.cancel.reset(cancel_pipe[1]);
+      const auto& options = slot.job.options;
+      const std::string in = std::to_string(source.get()), out = std::to_string(slot.output.get());
+      const std::string flags = std::to_string(OptionBits(options.params));
+      const std::string hwcap = std::to_string(*options.params.target_hwcap);
+      const std::string offset = std::to_string(options.source_range.offset);
+      const std::string size = std::to_string(options.source_range.size);
+      const std::string entry = std::to_string(options.entry_vaddrs.front());
+      const std::string cpu = std::to_string(slot.budget);
       const std::string cancel = std::to_string(cancel_reader.get());
-      child_ = fork();
-      if (!child_) {
+      slot.child = fork();
+      if (!slot.child) {
         // Before the UID drop: the broker owns the idle group.
         JoinIdleCompilerCgroup();
         const pid_t parent = getppid();
@@ -402,8 +449,9 @@ class Broker {
             syscall(SYS_capset, &cap_header, cap_data))
           _exit(1);
         if (prctl(PR_SET_PDEATHSIG, SIGKILL) || getppid() != parent || parent == 1) _exit(1);
+        // Everything else, including other slots' pipes, is close-on-exec.
         fcntl(source, F_SETFD, 0);
-        fcntl(output_, F_SETFD, 0);
+        fcntl(slot.output, F_SETFD, 0);
         fcntl(cancel_reader, F_SETFD, 0);
         execl(worker_.c_str(),
               worker_.c_str(),
@@ -420,16 +468,16 @@ class Broker {
               nullptr);
         _exit(127);
       }
-      if (child_ < 0) {
-        output_.reset();
-        cancel_.reset();
-        unlink(temporary_.c_str());
+      if (slot.child < 0) {
+        slot.output.reset();
+        slot.cancel.reset();
+        unlink(slot.temporary.c_str());
+        return false;
       }
-      return;
+      return true;
     }
+    return false;
   }
-
- private:
   unique_fd OpenArtifact(const std::string& key, const std::string& id, bool* verity) {
     unique_fd metadata(
         open((store_ + "/" + key + ".meta").c_str(), O_RDONLY | O_CLOEXEC | O_NOFOLLOW));
@@ -460,7 +508,7 @@ class Broker {
     const bool rebuild = rebuild_.contains(key);
     if (decision == AotDecision::kSkip && !rebuild) return;
     bool verity;
-    if (OpenArtifact(key, id, &verity) >= 0 || (child_ > 0 && active_.key == key) ||
+    if (OpenArtifact(key, id, &verity) >= 0 || Running(key) ||
         priority_.size() + jobs_.size() + retries_.size() >= kMaxPendingJobs ||
         queued_.contains(key))
       return;
@@ -490,24 +538,23 @@ class Broker {
     return TrustedFile(fd) && ReadText(fd, 256, &text) && ParseCompileFailure(text, record) &&
            record->source_id == id;
   }
-  void RecordFailure(const std::string& reason) {
-    const CompileFailureRecord record{active_.id,
-                                      std::min(active_.failures + 1, kMaxRecordedFailures),
-                                      uint64_t(time(nullptr)),
-                                      reason};
-    StoreText(store_ + "/" + active_.key + ".fail", FormatCompileFailure(record));
+  void RecordFailure(const Slot& slot, const std::string& reason) {
+    const Job& job = slot.job;
+    const CompileFailureRecord record{
+        job.id, std::min(job.failures + 1, kMaxRecordedFailures), uint64_t(time(nullptr)), reason};
+    StoreText(store_ + "/" + job.key + ".fail", FormatCompileFailure(record));
     if (reason == kNoEntryPointsReason) {
       ALOGI("berberis-aot: %s has no static entry points; only lookups with an entry compile it",
-            active_.path.c_str());
+            job.path.c_str());
       return;
     }
     ALOGW(
         "berberis-aot: compile of %s failed (%s, attempt %u, CPU budget %llu s); "
         "retry after %llu s with a larger budget",
-        active_.path.c_str(),
+        job.path.c_str(),
         reason.c_str(),
         record.failures,
-        static_cast<unsigned long long>(budget_),
+        static_cast<unsigned long long>(slot.budget),
         static_cast<unsigned long long>(
             RetryDelaySeconds(kSystemRetrySeconds, record.failures, kSystemRetryCapSeconds)));
   }
@@ -537,12 +584,6 @@ class Broker {
       }
     }
     closedir(directory);
-  }
-  void Cancel() {
-    if (child_ > 0 && !cancelled_) {
-      cancel_.reset();  // The worker polls this pipe and exits.
-      cancelled_ = true;
-    }
   }
   void LoadPolicy() {
     unique_fd fd(open((store_ + "/policy").c_str(), O_RDONLY | O_CLOEXEC | O_NOFOLLOW));
@@ -630,10 +671,17 @@ class Broker {
       if (!SavePolicy(error)) return false;
       private_.SetPaused(policy_.paused);
       if (policy_.paused)
-        Cancel();
+        CancelAll();
       else
         Requeue("resumed");
       return done(std::string(",\"paused\":") + (policy_.paused ? "true" : "false"));
+    }
+    unsigned workers;
+    if (verb == "workers" && args.size() == 1 && ParseWorkers(args[0], &workers)) {
+      // Fewer workers let running compilers finish; more start at the next tick.
+      policy_.workers = workers;
+      if (!SavePolicy(error)) return false;
+      return done(",\"workers\":" + std::to_string(workers));
     }
     if (verb == "app" && args.size() == 2 && ValidPackageName(args[0]) &&
         (args[1] == "on" || args[1] == "off" || args[1] == "default")) {
@@ -671,7 +719,8 @@ class Broker {
       if (fd < 0 || SourceId(fd) != id) continue;
       for (auto range : source.ranges) {
         const std::string key = FileKey(fd, params, range);
-        if (child_ > 0 && active_.key == key) Cancel();
+        for (auto& slot : slots_)
+          if (slot.child > 0 && slot.job.key == key) Cancel(slot);
         struct stat st{};
         if (!stat((store_ + "/" + key + ".aot").c_str(), &st)) {
           bytes += st.st_size;
@@ -733,7 +782,7 @@ class Broker {
             !stat((store_ + "/" + key + ".aot").c_str(), &st)) {
           ++published;
           bytes += st.st_size;
-        } else if (queued_.contains(key) || (child_ > 0 && active_.key == key)) {
+        } else if (queued_.contains(key) || Running(key)) {
           ++queued;
         }
         CompileFailureRecord record;
@@ -800,21 +849,29 @@ class Broker {
     json += ",\"queue\":{\"priority\":" + std::to_string(priority_.size()) +
             ",\"jobs\":" + std::to_string(jobs_.size()) +
             ",\"retries\":" + std::to_string(retries_.size()) + "}";
-    json += ",\"active\":";
-    if (child_ > 0) {
+    // "active" is the first running job, kept for older clients; "running"
+    // lists every concurrent compiler.
+    std::string running, first_running;
+    for (const auto& slot : slots_) {
+      if (slot.child <= 0) continue;
       std::string packages;
-      for (const auto& name : PackagesOfId(active_.id))
+      for (const auto& name : PackagesOfId(slot.job.id))
         packages += (packages.empty() ? "" : ",") + JsonString(name);
-      json += "{\"path\":" + JsonString(active_.path) +
-              ",\"offset\":" + std::to_string(active_.options.source_range.offset) +
-              ",\"packages\":[" + packages + "]" +
-              ",\"cpu\":" + std::to_string(ProcessCpuSeconds(child_)) +
-              ",\"budget\":" + std::to_string(budget_) +
-              ",\"elapsed\":" + std::to_string(uint64_t(time(nullptr) - started_)) +
-              ",\"rebuild\":" + (active_.rebuild ? "true" : "false") + "}";
-    } else {
-      json += "null";
+      const std::string entry =
+          "{\"path\":" + JsonString(slot.job.path) +
+          ",\"offset\":" + std::to_string(slot.job.options.source_range.offset) +
+          ",\"packages\":[" + packages + "]" +
+          ",\"cpu\":" + std::to_string(ProcessCpuSeconds(slot.child)) +
+          ",\"budget\":" + std::to_string(slot.budget) +
+          ",\"elapsed\":" + std::to_string(uint64_t(time(nullptr) - slot.started)) +
+          ",\"rebuild\":" + (slot.job.rebuild ? "true" : "false") + "}";
+      running += (running.empty() ? "" : ",") + entry;
+      if (first_running.empty()) first_running = entry;
     }
+    json += ",\"workers\":" + std::to_string(policy_.workers);
+    json += ",\"max_workers\":" + std::to_string(kMaxCompileWorkers);
+    json += ",\"running\":[" + running + "]";
+    json += ",\"active\":" + (first_running.empty() ? std::string("null") : first_running);
     PrivateAotRepository::Active job;
     json += ",\"private_active\":";
     if (private_.ActiveJob(&job)) {
@@ -858,7 +915,7 @@ class Broker {
     return json + "]}\n";
   }
 
-  std::string store_, worker_, temporary_;
+  std::string store_, worker_;
   PrivateAotRepository private_;
   std::map<std::string, Source> sources_;
   AotPolicy policy_;
@@ -868,13 +925,8 @@ class Broker {
   std::deque<Job> priority_, jobs_, retries_;
   std::set<std::string> queued_;
   std::map<std::string, std::string> rebuild_;  // Key -> source id.
-  pid_t child_ = -1;
-  bool cancelled_ = false;  // The active child was killed on request.
-  Job active_;
-  uint64_t budget_ = 0;  // CPU seconds granted to the active child.
-  time_t started_ = 0;
-  unique_fd output_;
-  unique_fd cancel_;  // Write end of the active worker's cancellation pipe.
+  // Policy workers decide how many of these run at once.
+  std::vector<Slot> slots_ = std::vector<Slot>(kMaxCompileWorkers);
 };
 
 int Worker(int argc, char** argv) {
@@ -1065,6 +1117,7 @@ int ControlMain(int argc, char** argv) {
             "usage: berberis_aot ctl status\n"
             "       berberis_aot ctl mode all|selected\n"
             "       berberis_aot ctl pause|resume\n"
+            "       berberis_aot ctl workers 1-4\n"
             "       berberis_aot ctl app PACKAGE on|off|default\n"
             "       berberis_aot ctl clear PACKAGE [aot|jit|all] [stop]\n"
             "       berberis_aot ctl rebuild PACKAGE\n"

@@ -239,6 +239,11 @@ narrows that work and survives library updates:
   permissive package. Package names come from `/data/system/packages.list`.
 - Off stops new compiles only; existing artifacts keep serving lookups until
   they are cleared. Consumer lookups follow the same policy.
+- `workers N` (1–4, default 1) runs N system compilers at once. Each compiles
+  one source (an ELF or an APK slice), so an application's libraries compile
+  side by side; one large library still takes its own time. Compilers only use
+  idle CPU but share SMT siblings, caches and memory bandwidth with
+  applications. Lowering the count lets running compilers finish.
 
 `Operation::kControl` accepts one command line through a pipe from root, system
 or shell and replies with a JSON document in a memfd. `berberis_aot ctl` is the
@@ -248,6 +253,7 @@ client:
 berberis_aot ctl status                      # per package and global state
 berberis_aot ctl mode all|selected
 berberis_aot ctl pause|resume
+berberis_aot ctl workers 1-4
 berberis_aot ctl app PACKAGE on|off|default
 berberis_aot ctl clear PACKAGE [aot|jit|all] [stop]
 berberis_aot ctl rebuild PACKAGE             # clear, then compile first
