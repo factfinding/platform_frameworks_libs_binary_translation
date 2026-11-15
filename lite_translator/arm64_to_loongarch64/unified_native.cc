@@ -3392,11 +3392,14 @@ class Emitter {
   }
   void FloatSlow(const Node& n, const Block& block) {
     const int base = FpBase();
-    if (lazy_fpsr_ || deferred_fpsr_) {
-      // Exact leaves report their own exceptions through FPSR SSA; their host
-      // helper operations must not add Flags that a later exit would fold.
-      // A leaf also rewrites FCSR (mode only) when its rounding differs, which
-      // would discard Flags still pending from earlier regions.
+    // Exact leaves report their own exceptions through FPSR SSA; their host
+    // helper operations must not add Flags that a later exit would fold.
+    // Deferred Flags need no save in non-lazy regions: a leaf rewrites FCSR
+    // (mode only) only when its rounding differs from FCSR, and with chained
+    // FP mode that happens only after an MSR FPCR in the region, which
+    // settled pending Flags at entry and cleared later ones. The FCSR write
+    // of a restore serializes the FP pipeline: hot leaves cost up to 25%.
+    if (lazy_fpsr_) {
       as_.Movfcsr2gr(A::t0);
       as_.StD(A::t0, A::sp, base + 320);
     }
@@ -3453,7 +3456,7 @@ class Emitter {
       if (scalar_live[i]) as_.LdD(kRegisters[8 + i], A::sp, base + i * 8);
     for (unsigned i = 0; i < 8; ++i)
       if (vector_live[i]) as_.Vld(kVectorRegisters[i], A::sp, base + 64 + i * 16);
-    if (lazy_fpsr_ || deferred_fpsr_) {
+    if (lazy_fpsr_) {
       as_.LdD(A::t0, A::sp, base + 320);
       as_.Movgr2fcsr(A::t0);
     }
