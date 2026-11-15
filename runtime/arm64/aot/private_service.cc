@@ -21,6 +21,7 @@
 #include <climits>
 #include <deque>
 #include <set>
+#include "background.h"
 #include "selinux.h"
 #include "verity.h"
 
@@ -111,6 +112,8 @@ pid_t StartIsolatedAotWorker(const std::string& worker,
   const pid_t parent = getpid();
   pid_t child = fork();
   if (child) return child;
+  // Before the UID drop: the broker owns the idle group.
+  JoinIdleCompilerCgroup();
   if (setgroups(0, nullptr) || setgid(65534) || setuid(65534)) _exit(1);
   __user_cap_header_struct header{_LINUX_CAPABILITY_VERSION_3, 0};
   __user_cap_data_struct capabilities[2]{};
@@ -140,7 +143,7 @@ int PrivateSnapshotMain(int argc, char** argv) {
   if (prctl(PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) || prctl(PR_SET_DUMPABLE, 0) ||
       setrlimit(RLIMIT_CORE, &core) || setrlimit(RLIMIT_CPU, &cpu))
     return 1;
-  setpriority(PRIO_PROCESS, 0, 10);
+  EnterIdleScheduling();
   LogSelinuxStatus("private-snapshot", true);
   return SnapshotPrivateSource(fd[0], fd[1], fd[2]) ? 0 : 1;
 }

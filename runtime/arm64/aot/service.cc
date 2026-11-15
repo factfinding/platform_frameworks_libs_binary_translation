@@ -1,6 +1,7 @@
 // Copyright (C) 2026 The Android Open Source Project
 // SPDX-License-Identifier: Apache-2.0
 #include <android-base/unique_fd.h>
+#include "background.h"
 #include "format.h"
 #include "selinux.h"
 #include "system_service.h"
@@ -151,6 +152,7 @@ int Serve(const std::string& directory) {
       if (!worker) {
         close(server.Get());
         close(client.Get());
+        EnterIdleScheduling();
         AotBuildOptions options;
         options.params = params;
         options.source_range = {request.source_offset, request.source_size};

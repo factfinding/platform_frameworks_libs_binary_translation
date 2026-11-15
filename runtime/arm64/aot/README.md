@@ -164,6 +164,18 @@ execution permission. The broker validates current package identity again after
 compilation, syncs, closes all writable descriptors, optionally enables verity,
 changes the artifact to 0400, atomically publishes it and syncs the directory.
 Compiler failure, disk exhaustion or a missing service leave execution on JIT.
+
+Compiler and snapshot children only use otherwise idle CPU time. The broker
+creates `berberis_aot` directly below the cgroup v2 root with `cpu.idle=1`, and
+each child joins it before dropping its UID. After exec it switches to
+`SCHED_IDLE`, nice 19 and the idle I/O class. A nice value alone does not help:
+Android places every process in its own `apps/…/pid_N` or `system/…/pid_N` leaf,
+and cgroup v2 normalizes weights at each level, so a niced compiler still holds a
+full top-level share against applications (and a multi-threaded app spreads its
+one share across its CPUs). Without a writable cgroup v2 root with the cpu
+controller, children stay in the broker's group with `SCHED_IDLE`. SMT siblings
+are still shared when logical CPUs are free; no scheduling policy prevents that.
+
 The system store accepts only its current system-owned codegen/HWCAP profile;
 process-local experimental profiles fall back to JIT or the private adapter. This
 prevents consumers from generating arbitrary profile variants in a shared store.

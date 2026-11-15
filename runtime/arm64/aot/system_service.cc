@@ -1,6 +1,7 @@
 // Copyright (C) 2026 The Android Open Source Project
 // SPDX-License-Identifier: Apache-2.0
 #include "system_service.h"
+#include "background.h"
 #include "private_service.h"
 #include "selinux.h"
 #include "verity.h"
@@ -291,6 +292,8 @@ class Broker {
       const std::string entry = std::to_string(active_.options.entry_vaddrs.front());
       child_ = fork();
       if (!child_) {
+        // Before the UID drop: the broker owns the idle group.
+        JoinIdleCompilerCgroup();
         const pid_t parent = getppid();
         if (setgroups(0, nullptr) || setgid(kWorkerUid) || setuid(kWorkerUid)) _exit(1);
         __user_cap_header_struct cap_header{_LINUX_CAPABILITY_VERSION_3, 0};
@@ -398,7 +401,7 @@ int Worker(int argc, char** argv) {
   if (prctl(PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) || prctl(PR_SET_DUMPABLE, 0) ||
       setrlimit(RLIMIT_CORE, &core) || setrlimit(RLIMIT_CPU, &cpu))
     return 1;
-  setpriority(PRIO_PROCESS, 0, 10);
+  EnterIdleScheduling();
   AotBuildOptions options;
   options.params = OptionsFromBits(values[2]);
   options.params.target_hwcap = values[3];
@@ -483,6 +486,7 @@ int SystemMain(int argc, char** argv) {
       return 1;
   }
   if (listen(server, 32)) return 1;
+  UseIdleCompilerCgroup();
   Broker broker(store, argv[4]);
   broker.Load();
   for (;;) {
