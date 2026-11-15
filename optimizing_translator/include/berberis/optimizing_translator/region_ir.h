@@ -670,7 +670,22 @@ struct Region {
   std::vector<Value> values;
   std::vector<Block> blocks;  // Synthetic entry block 0 handles loop backedges to the root.
   std::vector<Snapshot> snapshots;
+  // Guest code of inlined callees, [begin, end), outside the source window.
+  // Their nodes carry the callee's own guest addresses. Not in `source`.
+  std::vector<std::pair<uint64_t, uint64_t>> inlined;
 };
+// A leaf callee inlined at one call site: the BL at `call_pc` enters a copy of
+// `words` at `pc`, and each RET in it continues at call_pc + 4. The callee
+// must not write x30 and may branch only forward within its own words; the
+// caller keeps `pc` out of its window. See BuildArm64Region.
+struct InlineCallee {
+  uint64_t call_pc = 0;
+  uint64_t pc = 0;
+  std::vector<uint32_t> words;
+};
+// The conservative register-30 filter of InlineCallee: no Rd/Rt, Rn or
+// Rt2/Ra field names register 30, except in RET (x30) itself.
+bool MayInlineCalleeWord(uint32_t word);
 enum class BuildFailure { kNone, kInvalidRange, kBudget, kUnsupportedInstruction };
 struct BuildResult {
   std::optional<Region> region;
@@ -685,9 +700,12 @@ struct BuildResult {
 // Unsupported effects reject the region; no opaque operation is assumed pure.
 bool IsArm64RuntimeBoundary(uint32_t word);
 bool SupportsArm64(uint32_t word, uint64_t pc);
+// `callees` are inlined at their call sites; together with `words` they count
+// against `max_instructions`. An ineligible callee fails the whole build.
 BuildResult BuildArm64Region(std::span<const uint32_t> words,
                              uint64_t pc,
-                             unsigned max_instructions = 256);
+                             unsigned max_instructions = 256,
+                             std::span<const InlineCallee> callees = {});
 std::optional<std::string> Verify(const Region& region);
 
 class Memory {

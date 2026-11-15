@@ -1199,38 +1199,105 @@ bool SupportsArm64(uint32_t word, uint64_t pc) {
   return Decode(word, pc).has_value();
 }
 
-BuildResult BuildArm64Region(std::span<const uint32_t> words, uint64_t pc, unsigned budget) {
+bool MayInlineCalleeWord(uint32_t word) {
+  if (word == 0xd65f03c0u) return true;  // RET (x30)
+  // Rd/Rt, Rn (also a writeback base) and Rt2 (pair loads) or Ra.
+  return (word & 31) != 30 && ((word >> 5) & 31) != 30 && ((word >> 10) & 31) != 30;
+}
+
+BuildResult BuildArm64Region(std::span<const uint32_t> words,
+                             uint64_t pc,
+                             unsigned budget,
+                             std::span<const InlineCallee> callees) {
   if (words.empty() || pc % 4 || words.size() > (UINT64_MAX - pc) / 4)
     return {std::nullopt, BuildFailure::kInvalidRange, pc};
-  if (words.size() > budget) return {std::nullopt, BuildFailure::kBudget, pc};
+  size_t total = words.size();
+  for (const auto& callee : callees) total += callee.words.size();
+  if (total > budget) return {std::nullopt, BuildFailure::kBudget, pc};
   const uint64_t end = pc + words.size() * 4;
-  std::vector<Decoded> decoded;
-  std::set<uint64_t> leaders{pc, end};
-  for (unsigned i = 0; i < words.size(); ++i) {
-    const uint64_t at = pc + i * 4;
-    auto d = Decode(words[i], at);
-    if (!d) return {std::nullopt, BuildFailure::kUnsupportedInstruction, at};
-    decoded.push_back(*d);
-    if (IsBranch(d->kind)) {
-      if (d->kind != Kind::kRuntime && d->kind != Kind::kBranchRegister && d->target >= pc &&
-          d->target < end)
-        leaders.insert(d->target);
-      leaders.insert(at + 4);
+  // Segment 0 is the source window; each inlined callee is its own segment
+  // with its own leaders and block ids, so one callee can be inlined at
+  // several call sites and its copies never share blocks.
+  struct Segment {
+    uint64_t pc, end, call_pc;
+    std::span<const uint32_t> words;
+    std::vector<Decoded> decoded;
+    std::set<uint64_t> leaders;
+    std::map<uint64_t, BlockId> ids;
+    BlockId entry = 0;
+  };
+  std::vector<Segment> segments(1 + callees.size());
+  segments[0] = {pc, end, 0, words};
+  std::map<uint64_t, unsigned> sites;  // Call pc -> callee segment.
+  for (unsigned i = 0; i < callees.size(); ++i) {
+    const auto& callee = callees[i];
+    if (callee.words.empty() || callee.pc % 4 ||
+        callee.words.size() > (UINT64_MAX - callee.pc) / 4 || callee.call_pc < pc ||
+        callee.call_pc >= end || callee.call_pc % 4 || !sites.emplace(callee.call_pc, i + 1).second)
+      return {std::nullopt, BuildFailure::kInvalidRange, callee.call_pc};
+    const uint64_t callee_end = callee.pc + callee.words.size() * 4;
+    if (callee.pc < end && callee_end > pc)
+      return {std::nullopt, BuildFailure::kInvalidRange, callee.pc};
+    segments[i + 1] = {callee.pc, callee_end, callee.call_pc, callee.words};
+  }
+  for (auto& segment : segments) {
+    segment.leaders = {segment.pc, segment.end};
+    for (unsigned i = 0; i < segment.words.size(); ++i) {
+      const uint64_t at = segment.pc + i * 4;
+      if (segment.call_pc && !MayInlineCalleeWord(segment.words[i]))
+        return {std::nullopt, BuildFailure::kUnsupportedInstruction, at};
+      auto d = Decode(segment.words[i], at);
+      if (!d) return {std::nullopt, BuildFailure::kUnsupportedInstruction, at};
+      segment.decoded.push_back(*d);
+      if (!IsBranch(d->kind)) continue;
+      const bool direct = d->kind != Kind::kRuntime && d->kind != Kind::kBranchRegister;
+      // An inlined callee is a forward-only leaf: no calls, runtime
+      // operations or register branches other than RET, and every direct
+      // branch stays inside it, so its copy needs no exits of its own.
+      if (segment.call_pc &&
+          (d->kind == Kind::kRuntime || d->link ||
+           (d->kind == Kind::kBranchRegister && (!d->is_return || d->rn != 30)) ||
+           (direct && (d->target <= at || d->target >= segment.end))))
+        return {std::nullopt, BuildFailure::kUnsupportedInstruction, at};
+      if (direct && d->target >= segment.pc && d->target < segment.end)
+        segment.leaders.insert(d->target);
+      segment.leaders.insert(at + 4);
     }
+  }
+  for (const auto& [call_pc, index] : sites) {
+    const auto& d = segments[0].decoded[(call_pc - pc) / 4];
+    if (d.kind != Kind::kBranch || !d.link || d.target != segments[index].pc)
+      return {std::nullopt, BuildFailure::kInvalidRange, call_pc};
   }
   Region r;
   r.source_begin = pc;
   r.source_end = end;
   r.source.assign(words.begin(), words.end());
+  for (unsigned i = 1; i < segments.size(); ++i)
+    r.inlined.push_back({segments[i].pc, segments[i].end});
   r.blocks.emplace_back();
   r.blocks[0].pc = pc;
-  std::map<uint64_t, BlockId> ids;
-  for (uint64_t leader : leaders)
-    if (leader != end) {
-      ids[leader] = r.blocks.size();
-      r.blocks.emplace_back();
-      r.blocks.back().pc = leader;
+  std::vector<unsigned> segment_of{0};
+  auto add_blocks = [&](unsigned index, uint64_t leader) {
+    auto& segment = segments[index];
+    segment.ids[leader] = r.blocks.size();
+    r.blocks.emplace_back();
+    r.blocks.back().pc = leader;
+    segment_of.push_back(index);
+  };
+  // A callee's blocks follow the block of its call, so the call and every
+  // return are forward edges (block order also guides loop detection).
+  for (uint64_t leader : segments[0].leaders) {
+    if (leader == end) continue;
+    add_blocks(0, leader);
+    const uint64_t stop = *segments[0].leaders.upper_bound(leader);
+    if (auto site = sites.find(stop - 4); site != sites.end()) {
+      auto& callee = segments[site->second];
+      callee.entry = r.blocks.size();
+      for (uint64_t callee_leader : callee.leaders)
+        if (callee_leader != callee.end) add_blocks(site->second, callee_leader);
     }
+  }
   auto value = [&](Type type, BlockId block, int definition) {
     ValueId id = r.values.size();
     r.values.push_back({type, block, definition});
@@ -1239,15 +1306,19 @@ BuildResult BuildArm64Region(std::span<const uint32_t> words, uint64_t pc, unsig
   for (BlockId b = 0; b < r.blocks.size(); ++b)
     for (unsigned slot = 0; slot < kSlots; ++slot)
       r.blocks[b].parameters[slot] = value(SlotType(slot), b, -1);
-  auto edge = [&](uint64_t target, const StateValues& state) {
-    auto it = ids.find(target);
-    return Edge{it == ids.end() ? kInvalid : it->second, target, state};
+  auto edge_in = [&](const Segment& segment, uint64_t target, const StateValues& state) {
+    auto it = segment.ids.find(target);
+    return Edge{it == segment.ids.end() ? kInvalid : it->second, target, state};
   };
-  r.blocks[0].successors.push_back(edge(pc, r.blocks[0].parameters));
+  r.blocks[0].successors.push_back(edge_in(segments[0], pc, r.blocks[0].parameters));
   for (BlockId b = 1; b < r.blocks.size(); ++b) {
     auto& block = r.blocks[b];
+    const Segment& segment = segments[segment_of[b]];
+    auto edge = [&](uint64_t target, const StateValues& state) {
+      return edge_in(segment, target, state);
+    };
     StateValues state = block.parameters;
-    const uint64_t stop = *leaders.upper_bound(block.pc);
+    const uint64_t stop = *segment.leaders.upper_bound(block.pc);
     auto definition = [&](ValueId id) -> const Node* {
       if (id == kInvalid || r.values[id].definition < 0) return nullptr;
       const auto& v = r.values[id];
@@ -1318,7 +1389,7 @@ BuildResult BuildArm64Region(std::span<const uint32_t> words, uint64_t pc, unsig
       return reg == 31 && !sp ? constant(0, at) : state[reg];
     };
     for (uint64_t at = block.pc; at < stop; at += 4) {
-      const auto& d = decoded[(at - pc) / 4];
+      const auto& d = segment.decoded[(at - segment.pc) / 4];
       // Pure flag expressions are SSA values too. Keeping their bits explicit
       // lets allocation discard overwritten flags and unrelated bit computations.
       auto raw = [&](Op op, ValueId lhs, ValueId rhs) {
@@ -2001,11 +2072,21 @@ BuildResult BuildArm64Region(std::span<const uint32_t> words, uint64_t pc, unsig
           }
         }
       } else {
+        if (segment.call_pc && d.is_return) {
+          // x30 still holds call_pc + 4: the callee never writes it.
+          block.successors.push_back(edge_in(segments[0], segment.call_pc + 4, state));
+          break;
+        }
         if (d.kind == Kind::kBranchRegister) {
           block.dynamic_target = read(d.rn, false, at);
           block.is_return = d.is_return;
         }
         if (d.link) state[30] = emit(Node{.op = Op::kPcAddress, .pc = at, .immediate = 4});
+        if (auto site = sites.find(at); !segment.call_pc && site != sites.end()) {
+          const auto& callee = segments[site->second];
+          block.successors.push_back(Edge{callee.entry, callee.pc, state});
+          break;
+        }
         if (d.kind == Kind::kConditionalBranch) {
           block.condition = condition(d.condition);
           block.successors.push_back(edge(at + 4, state));
@@ -2069,8 +2150,12 @@ std::optional<std::string> Verify(const Region& r) {
     for (unsigned i = 0; i < block.nodes.size(); ++i) {
       const auto& n = block.nodes[i];
       if (static_cast<unsigned>(n.op) > static_cast<unsigned>(Op::kStore)) return "invalid opcode";
-      if (n.pc < r.source_begin || n.pc >= r.source_end || n.pc % 4)
+      if ((n.pc < r.source_begin || n.pc >= r.source_end) &&
+          std::none_of(r.inlined.begin(), r.inlined.end(), [&](const auto& range) {
+            return n.pc >= range.first && n.pc < range.second;
+          }))
         return "invalid guest location";
+      if (n.pc % 4) return "invalid guest location";
       const bool vector_result = ResultType(n) == Type::kV128;
       const bool vector_memory = n.op == Op::kVectorLoad || n.op == Op::kVectorStore;
       if (vector_memory || n.op == Op::kVectorInsert) {

@@ -20,6 +20,7 @@
 #include <atomic>
 #include <map>
 #include <mutex>  // std::lock_guard, std::mutex
+#include <vector>
 
 #include "berberis/base/bit_util.h"
 #include "berberis/base/checks.h"
@@ -122,8 +123,9 @@ void TranslationCache::SetTranslatedAndUnlock(GuestAddr pc,
                                               GuestCodeEntry* entry,
                                               uint32_t guest_size,
                                               GuestCodeEntry::Kind kind,
-                                              HostCodePiece code) {
-  SetTranslatedRegionsAndUnlock(pc, entry, guest_size, kind, code, {});
+                                              HostCodePiece code,
+                                              std::span<const CodeRange> dependencies) {
+  SetTranslatedRegionsAndUnlock(pc, entry, guest_size, kind, code, {}, dependencies);
 }
 
 bool TranslationCache::NeedsCachedRegion(GuestAddr pc) {
@@ -159,13 +161,13 @@ size_t TranslationCache::PublishCachedRegions(uint64_t epoch,
   return published;
 }
 
-size_t TranslationCache::SetTranslatedRegionsAndUnlock(
-    GuestAddr pc,
-    GuestCodeEntry* entry,
-    uint32_t guest_size,
-    GuestCodeEntry::Kind kind,
-    HostCodePiece code,
-    std::span<const AdditionalRegion> additional) {
+size_t TranslationCache::SetTranslatedRegionsAndUnlock(GuestAddr pc,
+                                                       GuestCodeEntry* entry,
+                                                       uint32_t guest_size,
+                                                       GuestCodeEntry::Kind kind,
+                                                       HostCodePiece code,
+                                                       std::span<const AdditionalRegion> additional,
+                                                       std::span<const CodeRange> dependencies) {
   CHECK(kind != GuestCodeEntry::Kind::kUnderProcessing);
   CHECK(kind != GuestCodeEntry::Kind::kGuestWrapped);
   CHECK(kind != GuestCodeEntry::Kind::kHostWrapped);
@@ -188,6 +190,7 @@ size_t TranslationCache::SetTranslatedRegionsAndUnlock(
   CHECK(entry->kind == GuestCodeEntry::Kind::kUnderProcessing);
 
   size_t published = 1;
+  std::vector<GuestAddr> dependents{pc};
   for (const auto& region : additional) {
     CHECK_NE(region.pc, pc);
     CHECK_GT(region.guest_size, 0u);
@@ -211,6 +214,8 @@ size_t TranslationCache::SetTranslatedRegionsAndUnlock(
     max_guest_size_ = std::max(max_guest_size_, size_t{secondary->guest_size});
     secondary->host_code->store(region.code.code);
     ++published;
+    // Secondary entries run parts of the same code, inlined callees included.
+    dependents.push_back(region.pc);
   }
 
   // ATTENTION: all transitions from kEntryTranslating are protected by mutex!
@@ -227,7 +232,45 @@ size_t TranslationCache::SetTranslatedRegionsAndUnlock(
   if (max_guest_size_ < guest_size) {
     max_guest_size_ = guest_size;
   }
+  // Any invalidation since translation started marked this entry above, so
+  // the dependencies cannot have changed in between.
+  for (GuestAddr dependent : dependents) {
+    ForgetDependenciesUnsafe(dependent);
+    for (const auto& range : dependencies) {
+      CHECK_LT(range.start, range.end);
+      dependencies_[{range.start, dependent}] = range.end;
+      dependents_[{dependent, range.start}] = range.end;
+      max_dependency_size_ = std::max(max_dependency_size_, size_t{range.end - range.start});
+    }
+  }
   return published;
+}
+
+void TranslationCache::ForgetDependenciesUnsafe(GuestAddr dependent) {
+  for (auto it = dependents_.lower_bound({dependent, 0});
+       it != dependents_.end() && it->first.first == dependent;) {
+    dependencies_.erase({it->first.second, dependent});
+    it = dependents_.erase(it);
+  }
+}
+
+bool TranslationCache::InvalidateEntryUnsafe(ForeverMap<GuestAddr, GuestCodeEntry>::iterator it) {
+  GuestCodeEntry* entry = &it->second;
+  HostCodeAddr current = entry->host_code->load();
+  if (current == kEntryInvalidating) {
+    // Translating but invalidated entry is handled in SetTranslatedAndUnlock.
+    return false;
+  }
+  if (current == kEntryWrapping) {
+    // Wrapping entry range is known in advance, so we don't have it in translating_.
+    entry->host_code->store(kEntryInvalidating);
+    // Wrapping but invalidated entry is handled in SetWrappedAndUnlock.
+    return true;
+  }
+  ForgetDependenciesUnsafe(it->first);
+  entry->host_code->store(kEntryNotTranslated);
+  guest_entries_.erase(it);
+  return true;
 }
 
 GuestCodeEntry* TranslationCache::AddAndLockForWrapping(GuestAddr pc) {
@@ -398,20 +441,26 @@ bool TranslationCache::InvalidateGuestRange(GuestAddr start, GuestAddr end) {
       break;
     }
 
-    HostCodeAddr current = entry->host_code->load();
+    invalidated_executable |= InvalidateEntryUnsafe(curr);
+  }
 
-    if (current == kEntryInvalidating) {
-      // Translating but invalidated entry is handled in SetTranslatedAndUnlock.
-    } else if (current == kEntryWrapping) {
-      // Wrapping entry range is known in advance, so we don't have it in translating_.
-      entry->host_code->store(kEntryInvalidating);
-      invalidated_executable = true;
-      // Wrapping but invalidated entry is handled in SetWrappedAndUnlock.
-    } else {
-      entry->host_code->store(kEntryNotTranslated);
-      guest_entries_.erase(curr);
-      invalidated_executable = true;
-    }
+  // Translations that embed code from the range elsewhere (inlined callees).
+  std::vector<GuestAddr> dependents;
+  const GuestAddr low = start > max_dependency_size_ ? start - max_dependency_size_ : 0;
+  for (auto it = dependencies_.lower_bound({low, 0});
+       it != dependencies_.end() && it->first.first < end;
+       ++it)
+    if (it->second > start) dependents.push_back(it->first.second);
+  for (GuestAddr dependent : dependents) {
+    auto it = guest_entries_.find(dependent);
+    // Only a translation registers dependencies; a stop, wrapper or entry
+    // being processed at that pc since then is not built from the range.
+    using Kind = GuestCodeEntry::Kind;
+    if (it != guest_entries_.end() &&
+        (it->second.kind == Kind::kLiteTranslated || it->second.kind == Kind::kLiteOptimized ||
+         it->second.kind == Kind::kHeavyOptimized))
+      invalidated_executable |= InvalidateEntryUnsafe(it);
+    ForgetDependenciesUnsafe(dependent);
   }
   return invalidated_executable;
 }

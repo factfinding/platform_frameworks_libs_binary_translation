@@ -152,13 +152,22 @@ class TranslationCache {
   // If successful returns the locked entry, otherwise returns nullptr.
   [[nodiscard]] GuestCodeEntry* LockForGearUpTranslation(GuestAddr pc);
 
+  // Guest code outside an entry's own [pc, pc + guest_size) that its
+  // translation also embeds, such as an inlined callee.
+  struct CodeRange {
+    GuestAddr start;
+    GuestAddr end;
+  };
+
   // Transitions the entry for the given guest address from Translating to Translated, making it
-  // available to other threads.
+  // available to other threads. Invalidating any of `dependencies` later also
+  // invalidates this translation; they replace those of an earlier one.
   void SetTranslatedAndUnlock(GuestAddr pc,
                               GuestCodeEntry* entry,
                               uint32_t guest_size,
                               GuestCodeEntry::Kind kind,
-                              HostCodePiece code);
+                              HostCodePiece code,
+                              std::span<const CodeRange> dependencies = {});
 
   struct AdditionalRegion {
     GuestAddr pc;
@@ -181,7 +190,8 @@ class TranslationCache {
                                        uint32_t guest_size,
                                        GuestCodeEntry::Kind kind,
                                        HostCodePiece code,
-                                       std::span<const AdditionalRegion> additional);
+                                       std::span<const AdditionalRegion> additional,
+                                       std::span<const CodeRange> dependencies = {});
 
   // ATTENTION: interpreter doesn't handle code that is being wrapped!
   [[nodiscard]] GuestCodeEntry* AddAndLockForWrapping(GuestAddr pc);
@@ -251,6 +261,10 @@ class TranslationCache {
 
   void InvalidateEntriesBeingTranslatedUnsafe();
 
+  // Returns whether the entry was executable (translated or being wrapped).
+  bool InvalidateEntryUnsafe(ForeverMap<GuestAddr, GuestCodeEntry>::iterator it);
+  void ForgetDependenciesUnsafe(GuestAddr dependent);
+
   // ATTENTION: all GuestCodeEntry state transitions must be protected by mutex!
   std::atomic<uint64_t> invalidation_epoch_{0};
   mutable std::mutex mutex_;
@@ -268,6 +282,14 @@ class TranslationCache {
   // Wrapped entries do not update it, so if we only have wrapped the size
   // should be 1 at least. This is practically only important for tests.
   size_t max_guest_size_{1};
+
+  // Code dependencies of translated entries, indexed both ways:
+  // (range start, dependent pc) -> range end, and (dependent pc, range start)
+  // -> range end. Records go away when they trigger or the dependent entry
+  // is translated again.
+  ForeverMap<std::pair<GuestAddr, GuestAddr>, GuestAddr> dependencies_;
+  ForeverMap<std::pair<GuestAddr, GuestAddr>, GuestAddr> dependents_;
+  size_t max_dependency_size_{1};
 };
 
 }  // namespace berberis

@@ -3905,10 +3905,17 @@ class Emitter {
       // Common W-result publication below removes LoongArch sign extension.
     } else if (n.op == Op::kPcAddress) {
       const int64_t delta = static_cast<int64_t>(n.pc - region_.source_begin + n.immediate);
+      const int64_t base = static_cast<int64_t>(n.pc - region_.source_begin);
       if (!n.shift && delta >= -2048 && delta <= 2047) {
         as_.AddiD(dst, A::s7, delta);
       } else {
-        as_.AddiD(dst, A::s7, n.pc - region_.source_begin);
+        // Inlined callee code lies outside the source window.
+        if (base >= -2048 && base <= 2047) {
+          as_.AddiD(dst, A::s7, base);
+        } else {
+          as_.LiOptimized(A::t1, base);
+          as_.AddD(dst, A::s7, A::t1);
+        }
         if (n.shift) {
           as_.SrliD(dst, dst, 12);
           as_.SlliD(dst, dst, 12);
@@ -4303,6 +4310,47 @@ SharedFpHelperStats GetSharedFpHelperStats() {
   return result;
 }
 
+// enable_call_inlining: the callee of the BL `word` at `call` if it is a
+// small forward-only leaf outside [start, end) (see opt::InlineCallee).
+// Collection follows forward branches and stops at a RET that no earlier
+// branch jumps past. JIT only: reads live guest code.
+std::optional<opt::InlineCallee> InlinableCallee(uint32_t word,
+                                                 GuestAddr call,
+                                                 GuestAddr start,
+                                                 GuestAddr end,
+                                                 const LiteTranslateParams& p) {
+  constexpr unsigned kMaxCalleeWords = 32;
+  if (!p.enable_call_inlining || !p.inlined_code || !p.code_readable || p.source ||
+      p.symbolic_references || (word & 0xfc000000u) != 0x94000000u)
+    return std::nullopt;
+  const int64_t offset = int64_t(uint64_t(word & 0x3ffffffu) << 38) >> 36;
+  opt::InlineCallee callee{.call_pc = call, .pc = call + offset};
+  GuestAddr ahead = 0;  // The furthest forward branch target so far.
+  for (GuestAddr pc = callee.pc; callee.words.size() < kMaxCalleeWords; pc += 4) {
+    if (!p.code_readable(pc, 4)) return std::nullopt;
+    const uint32_t w = *ToHostAddr<const uint32_t>(pc);
+    if (!opt::MayInlineCalleeWord(w) || !opt::SupportsArm64(w, pc) ||
+        opt::IsArm64RuntimeBoundary(w))
+      return std::nullopt;
+    callee.words.push_back(w);
+    if (w == 0xd65f03c0u) {  // RET
+      if (ahead > pc) continue;
+      const GuestAddr callee_end = pc + 4;
+      if (callee.pc < end && callee_end > start) return std::nullopt;
+      return callee;
+    }
+    const uint32_t register_branch = w & 0xfffffc1fu;
+    if (register_branch == 0xd61f0000u || register_branch == 0xd63f0000u ||
+        register_branch == 0xd65f0000u || (w & 0xfc000000u) == 0x94000000u)
+      return std::nullopt;  // BR/BLR, RET other than x30, BL.
+    if (auto target = DirectBranchTarget(w, pc)) {
+      if (*target <= pc) return std::nullopt;  // Loops stay out.
+      ahead = std::max(ahead, *target);
+    }
+  }
+  return std::nullopt;
+}
+
 std::tuple<bool, GuestAddr> TryUnifiedNative(GuestAddr start,
                                              MachineCode* code,
                                              const LiteTranslateParams& p) {
@@ -4335,9 +4383,15 @@ std::tuple<bool, GuestAddr> TryUnifiedNative(GuestAddr start,
   // copy-connected values and costs them registers (sparse: +8-20%).
   uint64_t pending_target = 0;
   size_t first_stop = 0;
+  // Inlined calls, and the classic end at the first of them.
+  constexpr size_t kMaxCallees = 4;
+  std::vector<opt::InlineCallee> callees;
+  size_t callee_words = 0, first_call = 0;
   bool past_stop = false;
   bool loop = false;
   for (auto pc = start; pc + 4 <= end; pc += 4) {
+    // Inlined callees share the instruction budget.
+    if (words.size() + callee_words >= kNativeRegionBudget) break;
     uint32_t word;
     if (p.source) {
       auto read = p.source->ReadInstruction(pc);
@@ -4375,6 +4429,16 @@ std::tuple<bool, GuestAddr> TryUnifiedNative(GuestAddr start,
       const uint64_t target = pc + ((imm ^ 0x2000000u) - 0x2000000u) * 4;
       if (target <= pc || target >= end) stop = true;
     }
+    // enable_call_inlining: a BL to an inlinable leaf no longer ends the
+    // region; its copy returns to the next instruction inside it.
+    if (stop && !past_stop && callees.size() < kMaxCallees)
+      if (auto callee = InlinableCallee(word, pc, start, end, p);
+          callee && words.size() + callee_words + callee->words.size() <= kNativeRegionBudget) {
+        if (callees.empty()) first_call = words.size();
+        callee_words += callee->words.size();
+        callees.push_back(std::move(*callee));
+        stop = false;
+      }
     if (!stop) continue;
     if (!past_stop) first_stop = words.size();
     if (!p.enable_region_tails || loop || pending_target <= pc) break;
@@ -4385,7 +4449,16 @@ std::tuple<bool, GuestAddr> TryUnifiedNative(GuestAddr start,
     words.resize(first_stop);
   }
   if (words.empty()) return {false, start};
-  auto built = opt::BuildArm64Region(words, start, kNativeRegionBudget);
+  // Callees past a shrunken end are gone with their calls.
+  std::erase_if(callees, [&](const auto& c) { return c.call_pc >= start + words.size() * 4; });
+  auto built = opt::BuildArm64Region(words, start, kNativeRegionBudget, callees);
+  if (!built.region && !callees.empty()) {
+    // Keep the region that ended at the first call before inlining.
+    words.resize(std::min(words.size(), first_call));
+    callees.clear();
+    past_stop = false;
+    built = opt::BuildArm64Region(words, start, kNativeRegionBudget);
+  }
   if (!built.region && past_stop && words.size() > first_stop) {
     words.resize(first_stop);
     built = opt::BuildArm64Region(words, start, kNativeRegionBudget);
@@ -4463,6 +4536,12 @@ std::tuple<bool, GuestAddr> TryUnifiedNative(GuestAddr start,
   }
   if (!allocation || FrameBytes(*built.region, *allocation) > 2032) {
     allocate.End();
+    if (!callees.empty()) {
+      // The larger inlined region did not fit; the plain one may.
+      auto plain = p;
+      plain.enable_call_inlining = false;
+      return TryUnifiedNative(start, code, plain);
+    }
     if (words.size() > 64) return smaller();
     return {false, start};
   }
@@ -4474,6 +4553,9 @@ std::tuple<bool, GuestAddr> TryUnifiedNative(GuestAddr start,
     p.metrics->unified_native_instructions += words.size();
     p.metrics->unified_native_spills += allocation->spilled_values;
   }
+  // Only a published translation may depend on them.
+  for (const auto& callee : callees)
+    p.inlined_code->push_back({callee.pc, callee.pc + callee.words.size() * 4});
   return {true, start + words.size() * 4};
 }
 }  // namespace berberis

@@ -90,6 +90,7 @@ bool g_bitwise_fp_skip_fcsr_enabled = false;
 bool g_chained_fp_mode_enabled = kChainedFpModeDefault;
 // Effective DeferredFpsrFlags() of every generated region.
 bool g_deferred_fpsr_flags_enabled = false;
+bool g_call_inlining_enabled = false;
 bool g_memory_ir_enabled = true;
 bool g_address_folding_enabled = true;
 bool g_forward_links_enabled = true;
@@ -392,6 +393,9 @@ void UpdateIntegerIRMode() {
   g_deferred_fpsr_flags_enabled = g_chained_fp_mode_enabled && g_lazy_fpsr_enabled &&
                                   g_fp_special_fallback_enabled && deferred &&
                                   strcmp(deferred, "1") == 0;
+  static ConfigStr inlining_config("BERBERIS_CALL_INLINING", "berberis.call_inlining");
+  const char* inlining = inlining_config.get();
+  g_call_inlining_enabled = inlining && strcmp(inlining, "1") == 0;
   // Generated code and trampolines must agree before any region runs.
   berberis_chained_fp_mode =
       g_chained_fp_mode_enabled
@@ -456,6 +460,7 @@ LiteTranslateParams OptimizedCodegenParams() {
   params.enable_bitwise_fp_skip_fcsr = g_bitwise_fp_skip_fcsr_enabled;
   params.enable_chained_fp_mode = g_chained_fp_mode_enabled;
   params.enable_deferred_fpsr_flags = g_deferred_fpsr_flags_enabled;
+  params.enable_call_inlining = g_call_inlining_enabled;
   params.enable_memory_ir = g_memory_ir_enabled;
   params.enable_address_folding = g_address_folding_enabled;
   params.enable_forward_links = g_forward_links_enabled;
@@ -534,6 +539,15 @@ size_t GetExecutableRegionSize(GuestAddr pc) {
       GuestMapShadow::GetInstance()->GetExecutableRegionSize(pc, config::kGuestPageSize);
   CHECK(is_executable);
   return size;
+}
+
+// A persistent record validates only its own source window.
+bool Inlined(const LiteTranslateParams& params) {
+  return params.inlined_code && !params.inlined_code->empty();
+}
+
+bool IsGuestCodeReadable(GuestAddr pc, size_t size) {
+  return GuestMapShadow::GetInstance()->IsExecutable(pc, size);
 }
 
 std::tuple<bool, HostCodePiece, size_t> TryLiteTranslateAndInstallRegion(
@@ -621,7 +635,8 @@ std::tuple<bool, HostCodePiece, size_t> TryLiteTranslateAndInstallRegion(
   size_t size = stop_pc - pc;
   if (success) {
     TranslationStageTimer install(params.metrics ? &params.metrics->install_ns : nullptr);
-    if (ticket && !params.enable_self_profiling) persistent->Store(ticket, machine_code, size);
+    if (ticket && !params.enable_self_profiling && !Inlined(params))
+      persistent->Store(ticket, machine_code, size);
     return install_code(&machine_code, size, "lite_la64");
   }
   RecordJitRejection(stop_pc);
@@ -635,10 +650,12 @@ std::tuple<bool, HostCodePiece, size_t> TryLiteTranslateAndInstallRegion(
   MachineCode prefix_code;
   prefix_code.RecordCodeReferences(ticket && !params.enable_self_profiling);
   params.end_pc = stop_pc;
+  if (params.inlined_code) params.inlined_code->clear();
   std::tie(success, stop_pc) = TryLiteTranslateRegion(pc, &prefix_code, params);
   CHECK(success);
   TranslationStageTimer install(params.metrics ? &params.metrics->install_ns : nullptr);
-  if (ticket && !params.enable_self_profiling) persistent->Store(ticket, prefix_code, size);
+  if (ticket && !params.enable_self_profiling && !Inlined(params))
+    persistent->Store(ticket, prefix_code, size);
   return install_code(&prefix_code, size, "lite_la64_prefix");
 }
 
@@ -677,6 +694,12 @@ bool TranslateRegion(GuestAddr pc, bool gear_up = false) {
     params.metrics = metrics;
     params.enable_self_profiling = !gear_up;
     params.counter_location = !gear_up ? &entry->invocation_counter : nullptr;
+    // Guest code inlined from outside the region: published as dependencies.
+    std::vector<std::pair<GuestAddr, GuestAddr>> inlined;
+    if (params.enable_call_inlining) {
+      params.inlined_code = &inlined;
+      params.code_readable = IsGuestCodeReadable;
+    }
     std::vector<TranslationCache::AdditionalRegion> additional;
     bool optimized;
     auto [success, piece, size] =
@@ -687,6 +710,7 @@ bool TranslateRegion(GuestAddr pc, bool gear_up = false) {
       // can never turn a working hot region into interpreted code.
       params.enable_reg_mapping = false;
       params.enable_integer_ir = false;
+      inlined.clear();
       auto fallback = TryLiteTranslateAndInstallRegion(pc, params, &additional, &optimized);
       std::tie(success, piece, size) = fallback;
     }
@@ -710,13 +734,16 @@ bool TranslateRegion(GuestAddr pc, bool gear_up = false) {
                           static_cast<unsigned long>(size / 4));
         }
       }
+      std::vector<TranslationCache::CodeRange> dependencies;
+      for (const auto& [begin, end] : inlined) dependencies.push_back({begin, end});
       size_t published = cache->SetTranslatedRegionsAndUnlock(
           pc,
           entry,
           size,
           optimized ? GuestCodeEntry::Kind::kLiteOptimized : GuestCodeEntry::Kind::kLiteTranslated,
           piece,
-          additional);
+          additional,
+          dependencies);
       if (published && !additional.empty()) {
         auto units = g_jit_bundle_units.fetch_add(1, std::memory_order_relaxed) + 1;
         auto regions =

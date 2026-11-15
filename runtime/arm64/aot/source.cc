@@ -86,6 +86,9 @@ LiteTranslateParams SystemCompileParams() {
   p.enable_deferred_fpsr_flags =
       p.enable_chained_fp_mode && p.enable_lazy_fpsr && p.enable_fp_special_fallback &&
       enabled("BERBERIS_DEFERRED_FPSR_FLAGS", "berberis.deferred_fpsr_flags", false);
+  // Keyed like the consumers' profile; AOT code itself never inlines callees
+  // (no inlined_code), since an artifact validates only its source window.
+  p.enable_call_inlining = enabled("BERBERIS_CALL_INLINING", "berberis.call_inlining", false);
   p.enable_memory_ir = enabled("BERBERIS_MEMORY_IR", "berberis.memory_ir", true);
   p.enable_address_folding = enabled("BERBERIS_ADDRESS_FOLDING", "berberis.address_folding", true);
   p.enable_forward_links = enabled("BERBERIS_FORWARD_LINKS", "berberis.forward_links", true);

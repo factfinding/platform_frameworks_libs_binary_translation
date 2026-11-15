@@ -18,6 +18,8 @@
 #define BERBERIS_LITE_TRANSLATOR_LITE_TRANSLATE_REGION_H_
 
 #include <tuple>
+#include <utility>
+#include <vector>
 
 #include "berberis/assembler/machine_code.h"
 #include "berberis/base/config.h"
@@ -147,6 +149,18 @@ struct LiteTranslateParams {
   // changes, and when generated code enters C++. Effective only as
   // DeferredFpsrFlags(); requires kDeferredFpsrFlagsOn in the trampolines.
   bool enable_deferred_fpsr_flags = false;
+  // Unified regions inline small forward-only leaf callees of direct BLs
+  // (no calls, no x30 writes), removing the call and return transitions.
+  // Needs inlined_code and code_readable; without them nothing is inlined.
+  bool enable_call_inlining = false;
+  // Not serialized. Receives the [begin, end) guest ranges that were inlined;
+  // the caller publishes them as code dependencies of the translation, so
+  // invalidating them also invalidates it. Set only on the foreground JIT
+  // path, never for AOT or the persistent cache, whose records would carry
+  // code from outside their validated source window.
+  std::vector<std::pair<GuestAddr, GuestAddr>>* inlined_code = nullptr;
+  // Not serialized. Whether guest code at [pc, pc + size) may be read now.
+  bool (*code_readable)(GuestAddr pc, size_t size) = nullptr;
   // Per-artifact planning state, not serialized. Null uses bounded JIT history;
   // symbolic translation without an explicit context conservatively stays local.
   FpHelperSharingContext* fp_helper_sharing_context = nullptr;
