@@ -1671,5 +1671,108 @@ TEST_F(MappedAotTest, UnlinkingAnArtifactDoesNotUnmapExecutingCode) {
   Run(code, Pc(), state);
   EXPECT_EQ(state.cpu.x[0], 10u);
 }
+
+// A stripped or packed library can lack section headers and an ELF entry. The
+// dynamic segment still names the loader's roots: an init array entry stored
+// in place (RELR style), a fini array entry supplied by an R_AARCH64_RELATIVE
+// addend, and an exported function found through DT_HASH or DT_GNU_HASH.
+std::vector<uint8_t> DynamicRootsElf(bool with_dynamic, bool gnu_hash) {
+  std::vector<uint8_t> elf(8192);
+  auto put = [&](uint64_t offset, const auto& value) {
+    memcpy(elf.data() + offset, &value, sizeof(value));
+  };
+  constexpr uint64_t kBase = 0x10000, kDynamic = 0x200, kInitArray = 0x400, kFiniArray = 0x408,
+                     kRela = 0x500, kHash = 0x600, kSymtab = 0x700, kStrtab = 0x800;
+  const Elf64_Dyn dynamic[]{{DT_INIT_ARRAY, {kBase + kInitArray}},
+                            {DT_INIT_ARRAYSZ, {8}},
+                            {DT_FINI_ARRAY, {kBase + kFiniArray}},
+                            {DT_FINI_ARRAYSZ, {8}},
+                            {DT_RELA, {kBase + kRela}},
+                            {DT_RELASZ, {sizeof(Elf64_Rela)}},
+                            {DT_RELAENT, {sizeof(Elf64_Rela)}},
+                            {gnu_hash ? DT_GNU_HASH : DT_HASH, {kBase + kHash}},
+                            {DT_SYMTAB, {kBase + kSymtab}},
+                            {DT_SYMENT, {sizeof(Elf64_Sym)}},
+                            {DT_STRTAB, {kBase + kStrtab}},
+                            {DT_STRSZ, {1}},
+                            {DT_NULL, {0}}};
+  Elf64_Ehdr h{};
+  memcpy(h.e_ident, ELFMAG, SELFMAG);
+  h.e_ident[EI_CLASS] = ELFCLASS64;
+  h.e_ident[EI_DATA] = ELFDATA2LSB;
+  h.e_ident[EI_VERSION] = EV_CURRENT;
+  h.e_type = ET_DYN;
+  h.e_machine = EM_AARCH64;
+  h.e_version = EV_CURRENT;
+  h.e_phoff = sizeof(h);
+  h.e_ehsize = sizeof(h);
+  h.e_phentsize = sizeof(Elf64_Phdr);
+  h.e_phnum = with_dynamic ? 2 : 1;
+  put(0, h);
+  put(sizeof(h),
+      Elf64_Phdr{PT_LOAD, PF_R | PF_W | PF_X, 0, kBase, 0, elf.size(), elf.size(), 4096});
+  put(sizeof(h) + sizeof(Elf64_Phdr),
+      Elf64_Phdr{PT_DYNAMIC,
+                 PF_R | PF_W,
+                 kDynamic,
+                 kBase + kDynamic,
+                 0,
+                 sizeof(dynamic),
+                 sizeof(dynamic),
+                 8});
+  put(kDynamic, dynamic);
+  put(kInitArray, uint64_t{0x11000});
+  put(kFiniArray, uint64_t{0});
+  put(kRela,
+      Elf64_Rela{kBase + kFiniArray, ELF64_R_INFO(0, 1027 /* R_AARCH64_RELATIVE */), 0x11010});
+  if (gnu_hash) {
+    // nbuckets, symoffset, bloom words, bloom shift; bloom; bucket; chain.
+    const uint32_t header[]{1, 1, 1, 6};
+    put(kHash, header);
+    put(kHash + 16, ~uint64_t{0});
+    put(kHash + 24, uint32_t{1});
+    put(kHash + 28, uint32_t{1});  // Low bit: last symbol of the chain.
+  } else {
+    const uint32_t table[]{1, 2, 1, 0, 0};  // nbucket, nchain, bucket, chain
+    put(kHash, table);
+  }
+  put(kSymtab + sizeof(Elf64_Sym),
+      Elf64_Sym{0, ELF64_ST_INFO(STB_GLOBAL, STT_FUNC), STV_DEFAULT, 1, 0x11020, 8});
+  for (uint64_t root : {0x1000, 0x1010, 0x1020}) {
+    // add x0,x0,#7; ret.
+    put(root, uint32_t{0x91001c00});
+    put(root + 4, uint32_t{0xd65f03c0});
+  }
+  return elf;
+}
+
+TEST_F(MappedAotTest, DynamicSegmentSuppliesRootsWithoutSectionHeaders) {
+  for (bool gnu_hash : {false, true}) {
+    SCOPED_TRACE(gnu_hash ? "DT_GNU_HASH" : "DT_HASH");
+    auto elf = DynamicRootsElf(true, gnu_hash);
+    ASSERT_TRUE(aot::WriteAt(source_, elf.data(), elf.size(), 0));
+    AotBuildOptions options;
+    options.params = params_;
+    options.entry_vaddrs = {0};  // What the system broker passes without a lookup.
+    ASSERT_TRUE(BuildMappedAot(source_, output_, options, &stats_, &error_)) << error_;
+    EXPECT_EQ(stats_.units, 3u);
+    EXPECT_FALSE(stats_.no_entry_points);
+  }
+}
+
+TEST_F(MappedAotTest, NoEntryPointsIsReportedAndAnEntryStillCompiles) {
+  auto elf = DynamicRootsElf(false, false);
+  ASSERT_TRUE(aot::WriteAt(source_, elf.data(), elf.size(), 0));
+  AotBuildOptions options;
+  options.params = params_;
+  options.entry_vaddrs = {0};
+  EXPECT_FALSE(BuildMappedAot(source_, output_, options, &stats_, &error_));
+  EXPECT_TRUE(stats_.no_entry_points);
+  EXPECT_NE(error_.find("no supported ELF entry points"), std::string::npos) << error_;
+  options.entry_vaddrs = {0x11010};
+  ASSERT_TRUE(BuildMappedAot(source_, output_, options, &stats_, &error_)) << error_;
+  EXPECT_EQ(stats_.units, 1u);
+  EXPECT_FALSE(stats_.no_entry_points);
+}
 }  // namespace
 }  // namespace berberis

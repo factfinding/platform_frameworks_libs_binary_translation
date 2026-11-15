@@ -128,9 +128,9 @@ TEST(AotBackgroundTest, CpuBudgetExhaustionIsReported) {
   EXPECT_EQ(DescribeCompilerStatus(status), "cpu-budget");
 
   const pid_t exited = fork();
-  if (!exited) _exit(3);
+  if (!exited) _exit(5);
   ASSERT_EQ(waitpid(exited, &status, 0), exited);
-  EXPECT_EQ(DescribeCompilerStatus(status), "exit 3");
+  EXPECT_EQ(DescribeCompilerStatus(status), "exit 5");
 
   const pid_t killed = fork();
   if (!killed) {
@@ -140,5 +140,53 @@ TEST(AotBackgroundTest, CpuBudgetExhaustionIsReported) {
   kill(killed, SIGKILL);
   ASSERT_EQ(waitpid(killed, &status, 0), killed);
   EXPECT_EQ(DescribeCompilerStatus(status), "signal 9");
+
+  const pid_t empty = fork();
+  if (!empty) _exit(kCompilerNoEntryPointsExit);
+  ASSERT_EQ(waitpid(empty, &status, 0), empty);
+  EXPECT_EQ(DescribeCompilerStatus(status), kNoEntryPointsReason);
+  EXPECT_EQ(CompileFailureReason(status, false), kNoEntryPointsReason);
+  EXPECT_EQ(CompileFailureReason(status, true), "entry no-entry-points");
+}
+
+TEST(AotBackgroundTest, FailureRecordRoundTripsAndRejectsMalformedText) {
+  const CompileFailureRecord record{std::string(64, 'a'), 3, 1794739306, "cpu-budget"};
+  const std::string text = FormatCompileFailure(record);
+  EXPECT_EQ(text, std::string(64, 'a') + "\n3\n1794739306\ncpu-budget\n");
+  CompileFailureRecord parsed;
+  ASSERT_TRUE(ParseCompileFailure(text, &parsed));
+  EXPECT_EQ(parsed.source_id, record.source_id);
+  EXPECT_EQ(parsed.failures, 3u);
+  EXPECT_EQ(parsed.time, 1794739306u);
+  EXPECT_EQ(parsed.reason, "cpu-budget");
+  for (const char* bad : {"",
+                          "id\n3\n100\n",
+                          "id\n0\n100\nexit 1\n",
+                          "id\n65\n100\nexit 1\n",
+                          "id\nx\n100\nexit 1\n",
+                          "id\n3\n\nexit 1\n",
+                          "\n3\n100\nexit 1\n",
+                          "id\n3\n100\nexit 1\nextra\n"})
+    EXPECT_FALSE(ParseCompileFailure(bad, &parsed)) << bad;
+}
+
+TEST(AotBackgroundTest, RetryPolicyHonorsDelayAndEntryPoints) {
+  const uint64_t now = 2000000000;
+  CompileFailureRecord failed{"id", 1, now - 3599, "exit 1"};
+  EXPECT_FALSE(CompileRetryAllowed(failed, false, now));
+  EXPECT_FALSE(CompileRetryAllowed(failed, true, now)) << "an entry does not bypass a failure";
+  failed.time = now - 3600;
+  EXPECT_TRUE(CompileRetryAllowed(failed, false, now));
+  failed.failures = 2;  // 4 h
+  EXPECT_FALSE(CompileRetryAllowed(failed, false, now));
+  EXPECT_TRUE(CompileRetryAllowed(failed, false, now + 3 * 3600));
+  failed.time = now + 60;  // A small clock step back keeps the delay.
+  EXPECT_FALSE(CompileRetryAllowed(failed, false, now));
+  failed.time = now + kSystemRetryCapSeconds + 1;  // Beyond any delay: stale.
+  EXPECT_TRUE(CompileRetryAllowed(failed, false, now));
+
+  const CompileFailureRecord empty{"id", 1, now, kNoEntryPointsReason};
+  EXPECT_FALSE(CompileRetryAllowed(empty, false, now + 365 * 86400ull)) << "never without entry";
+  EXPECT_TRUE(CompileRetryAllowed(empty, true, now)) << "a lookup's entry runs at once";
 }
 }  // namespace berberis::aot

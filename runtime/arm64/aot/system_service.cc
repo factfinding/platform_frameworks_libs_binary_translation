@@ -26,6 +26,7 @@
 #include <algorithm>
 #include <cerrno>
 #include <charconv>
+#include <climits>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -44,11 +45,6 @@ constexpr uid_t kSystemUid = 1000;
 constexpr uid_t kWorkerUid = 65534;
 constexpr size_t kMaxManifest = 8 * 1024 * 1024;  // Control metadata, never code capacity.
 constexpr size_t kMaxPendingJobs = 1024;          // Bound broker memory, not artifact size.
-// A failed system job waits 1 h, then 4 h, 16 h, ... up to a week, and each
-// retry gets twice the CPU budget (CompileCpuBudget).
-constexpr uint64_t kSystemRetrySeconds = 3600;
-constexpr uint64_t kSystemRetryCapSeconds = 7 * 24 * 3600;
-constexpr unsigned kMaxRecordedFailures = 64;
 bool Number(std::string_view text, uint64_t* value) {
   auto [end, error] = std::from_chars(text.data(), text.data() + text.size(), *value);
   return error == std::errc() && end == text.data() + text.size();
@@ -258,7 +254,8 @@ class Broker {
       // A replaced source is not a compiler failure; its new key starts afresh.
       const bool unchanged =
           sources_.contains(active_.id) && current >= 0 && SourceId(current) == active_.id;
-      if (result == child_ && !compiled && unchanged) RecordFailure(DescribeCompilerStatus(status));
+      if (result == child_ && !compiled && unchanged)
+        RecordFailure(CompileFailureReason(status, active_.options.entry_vaddrs.front() != 0));
       bool ok = compiled && unchanged;
       if (ok) ok = !fsync(output_);
       output_.reset();  // fs-verity requires every writable fd to be closed.
@@ -287,7 +284,8 @@ class Broker {
                 active_.key.c_str(),
                 error.c_str());
       } else {
-        if (active_.failures) unlink((store_ + "/" + active_.key + ".fail").c_str());
+        // Also after a no-entry-points record, which a lookup job does not count.
+        unlink((store_ + "/" + active_.key + ".fail").c_str());
         fprintf(stderr,
                 "berberis-aotd: published key=%s verity=%s\n",
                 active_.key.c_str(),
@@ -387,11 +385,12 @@ class Broker {
         jobs_.size() + retries_.size() >= kMaxPendingJobs || queued_.contains(key))
       return;
     unsigned failures = 0;
-    uint64_t failed_at = 0;
-    if (ReadFailure(key, id, &failures, &failed_at) &&
-        uint64_t(time(nullptr)) <
-            failed_at + RetryDelaySeconds(kSystemRetrySeconds, failures, kSystemRetryCapSeconds))
-      return;
+    CompileFailureRecord record;
+    if (ReadFailure(key, id, &record)) {
+      if (!CompileRetryAllowed(record, entry != 0, uint64_t(time(nullptr)))) return;
+      // A lookup's entry is new information after a no-entry-points result.
+      if (record.reason != kNoEntryPointsReason) failures = record.failures;
+    }
     queued_.insert(key);
     Job job{id, key, source.path, {}, failures};
     job.options.source_range = range;
@@ -399,40 +398,35 @@ class Broker {
     job.options.entry_vaddrs = {entry};
     (failures ? retries_ : jobs_).push_back(std::move(job));
   }
-  // <key>.fail holds "<source id>\n<failures>\n<unix time>\n<reason>\n". The
-  // key covers the source file identity, the compile profile and the runtime
-  // build, so a replaced source or a new library starts without failures.
-  bool ReadFailure(const std::string& key,
-                   const std::string& id,
-                   unsigned* failures,
-                   uint64_t* failed_at) {
+  // <key>.fail (FormatCompileFailure). The key covers the source file identity,
+  // the compile profile and the runtime build, so a replaced source or a new
+  // library starts without failures.
+  bool ReadFailure(const std::string& key, const std::string& id, CompileFailureRecord* record) {
     unique_fd fd(open((store_ + "/" + key + ".fail").c_str(), O_RDONLY | O_CLOEXEC | O_NOFOLLOW));
-    std::string text, line_id, count, when;
-    uint64_t n, t;
-    if (!TrustedFile(fd) || !ReadText(fd, 256, &text)) return false;
-    std::istringstream input(text);
-    if (!std::getline(input, line_id) || line_id != id || !std::getline(input, count) ||
-        !std::getline(input, when) || !Number(count, &n) || !Number(when, &t) || !n ||
-        n > kMaxRecordedFailures)
-      return false;
-    *failures = n;
-    *failed_at = t;
-    return true;
+    std::string text;
+    return TrustedFile(fd) && ReadText(fd, 256, &text) && ParseCompileFailure(text, record) &&
+           record->source_id == id;
   }
   void RecordFailure(const std::string& reason) {
-    const unsigned failures = std::min(active_.failures + 1, kMaxRecordedFailures);
-    const uint64_t delay = RetryDelaySeconds(kSystemRetrySeconds, failures, kSystemRetryCapSeconds);
-    StoreText(store_ + "/" + active_.key + ".fail",
-              active_.id + "\n" + std::to_string(failures) + "\n" +
-                  std::to_string(uint64_t(time(nullptr))) + "\n" + reason + "\n");
+    const CompileFailureRecord record{active_.id,
+                                      std::min(active_.failures + 1, kMaxRecordedFailures),
+                                      uint64_t(time(nullptr)),
+                                      reason};
+    StoreText(store_ + "/" + active_.key + ".fail", FormatCompileFailure(record));
+    if (reason == kNoEntryPointsReason) {
+      ALOGI("berberis-aot: %s has no static entry points; only lookups with an entry compile it",
+            active_.path.c_str());
+      return;
+    }
     ALOGW(
         "berberis-aot: compile of %s failed (%s, attempt %u, CPU budget %llu s); "
         "retry after %llu s with a larger budget",
         active_.path.c_str(),
         reason.c_str(),
-        failures,
+        record.failures,
         static_cast<unsigned long long>(budget_),
-        static_cast<unsigned long long>(delay));
+        static_cast<unsigned long long>(
+            RetryDelaySeconds(kSystemRetrySeconds, record.failures, kSystemRetryCapSeconds)));
   }
   void GarbageCollect() {
     DIR* directory = opendir(store_.c_str());
@@ -495,9 +489,20 @@ int Worker(int argc, char** argv) {
   options.entry_vaddrs = {values[6]};
   AotBuildStats stats;
   std::string error;
-  bool ok = BuildMappedAot(values[0], values[1], options, &stats, &error);
-  if (!ok) fprintf(stderr, "berberis-aot-worker: %s\n", error.c_str());
-  return ok ? 0 : 1;
+  if (BuildMappedAot(values[0], values[1], options, &stats, &error)) return 0;
+  fprintf(stderr, "berberis-aot-worker: %s\n", error.c_str());
+  // init discards the broker's stderr, which the worker inherits.
+  char source[PATH_MAX] = "?";
+  const std::string link = "/proc/self/fd/" + std::to_string(values[0]);
+  const ssize_t length = readlink(link.c_str(), source, sizeof(source) - 1);
+  if (length > 0) source[length] = 0;
+  ALOGW("berberis-aot: worker failed on %s range %llu+%llu entry %#llx: %s",
+        source,
+        static_cast<unsigned long long>(values[4]),
+        static_cast<unsigned long long>(values[5]),
+        static_cast<unsigned long long>(values[6]),
+        error.c_str());
+  return stats.no_entry_points ? kCompilerNoEntryPointsExit : 1;
 }
 }  // namespace
 

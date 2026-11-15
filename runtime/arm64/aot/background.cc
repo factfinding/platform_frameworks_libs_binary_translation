@@ -13,6 +13,7 @@
 #include <unistd.h>
 #include <algorithm>
 #include <cerrno>
+#include <charconv>
 #include <csignal>
 #include <cstdint>
 #include <cstring>
@@ -108,9 +109,54 @@ uint64_t RetryDelaySeconds(uint64_t first, unsigned failures, uint64_t cap) {
 }
 
 std::string DescribeCompilerStatus(int status) {
+  if (WIFEXITED(status) && WEXITSTATUS(status) == kCompilerNoEntryPointsExit)
+    return kNoEntryPointsReason;
   if (WIFEXITED(status)) return "exit " + std::to_string(WEXITSTATUS(status));
   if (WIFSIGNALED(status) && WTERMSIG(status) == SIGXCPU) return "cpu-budget";
   if (WIFSIGNALED(status)) return "signal " + std::to_string(WTERMSIG(status));
   return "status " + std::to_string(status);
+}
+
+std::string FormatCompileFailure(const CompileFailureRecord& record) {
+  return record.source_id + "\n" + std::to_string(record.failures) + "\n" +
+         std::to_string(record.time) + "\n" + record.reason + "\n";
+}
+
+bool ParseCompileFailure(const std::string& text, CompileFailureRecord* record) {
+  std::string_view rest(text);
+  std::string_view lines[4];
+  for (auto& line : lines) {
+    const size_t end = rest.find('\n');
+    if (end == std::string_view::npos) return false;
+    line = rest.substr(0, end);
+    rest.remove_prefix(end + 1);
+  }
+  auto number = [](std::string_view s, uint64_t* value) {
+    auto [end, error] = std::from_chars(s.data(), s.data() + s.size(), *value);
+    return !s.empty() && error == std::errc() && end == s.data() + s.size();
+  };
+  uint64_t failures, time;
+  if (!rest.empty() || lines[0].empty() || !number(lines[1], &failures) ||
+      !number(lines[2], &time) || !failures || failures > kMaxRecordedFailures)
+    return false;
+  record->source_id = lines[0];
+  record->failures = failures;
+  record->time = time;
+  record->reason = lines[3];
+  return true;
+}
+
+bool CompileRetryAllowed(const CompileFailureRecord& record, bool has_entry, uint64_t now) {
+  if (record.reason == kNoEntryPointsReason) return has_entry;
+  const uint64_t delay =
+      RetryDelaySeconds(kSystemRetrySeconds, record.failures, kSystemRetryCapSeconds);
+  // A record from beyond the longest delay in the future predates a clock step.
+  if (record.time > now) return record.time - now > kSystemRetryCapSeconds;
+  return now - record.time >= delay;
+}
+
+std::string CompileFailureReason(int status, bool has_entry) {
+  std::string reason = DescribeCompilerStatus(status);
+  return has_entry && reason == kNoEntryPointsReason ? "entry " + reason : reason;
 }
 }  // namespace berberis::aot

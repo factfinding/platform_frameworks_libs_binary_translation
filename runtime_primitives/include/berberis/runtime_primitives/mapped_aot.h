@@ -26,6 +26,9 @@ struct AotBuildOptions {
 };
 struct AotBuildStats {
   uint64_t units = 0, rejected = 0, code_bytes = 0, chunks = 0, file_bytes = 0;
+  // Set when no root produced a unit. That result is deterministic for the
+  // input and configuration; only an explicit entry address can change it.
+  bool no_entry_points = false;
 };
 
 // Both inputs are caller-owned descriptors. No guest code is executed. Output

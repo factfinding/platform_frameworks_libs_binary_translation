@@ -52,8 +52,43 @@ uint64_t CompileCpuBudget(uint64_t source_bytes, unsigned failures);
 // `first` seconds, times four per further failure, at most `cap` seconds.
 uint64_t RetryDelaySeconds(uint64_t first, unsigned failures, uint64_t cap);
 
+// A worker exits with this status when no root produced a unit
+// (AotBuildStats::no_entry_points), e.g. for a Dart AOT snapshot that exports
+// only data symbols, or a stub library without exported functions.
+inline constexpr int kCompilerNoEntryPointsExit = 3;
+inline constexpr char kNoEntryPointsReason[] = "no-entry-points";
+
 // Short reason for a compiler child's wait status: "cpu-budget" for the
-// RLIMIT_CPU signals, otherwise "exit N" or "signal N".
+// RLIMIT_CPU signal, kNoEntryPointsReason, otherwise "exit N" or "signal N".
 std::string DescribeCompilerStatus(int status);
+
+// A failed system job waits 1 h, then 4 h, 16 h, ... up to a week, and each
+// retry gets twice the CPU budget.
+inline constexpr uint64_t kSystemRetrySeconds = 3600;
+inline constexpr uint64_t kSystemRetryCapSeconds = 7 * 24 * 3600;
+inline constexpr unsigned kMaxRecordedFailures = 64;
+
+// Contents of a system <key>.fail file:
+// "<source id>\n<failures>\n<unix time>\n<reason>\n".
+struct CompileFailureRecord {
+  std::string source_id;
+  unsigned failures = 0;
+  uint64_t time = 0;
+  std::string reason;
+};
+std::string FormatCompileFailure(const CompileFailureRecord& record);
+// Rejects malformed records and failure counts outside [1, kMaxRecordedFailures].
+bool ParseCompileFailure(const std::string& text, CompileFailureRecord* record);
+
+// Whether a system job may run at `now` despite `record`. `has_entry` marks a
+// job queued by a consumer lookup, which carries a guest entry address. When a
+// job without one found no entry points, only such a job can do better: it
+// runs at once, while jobs without an entry never repeat the attempt. Any other
+// failure delays every job for the key by RetryDelaySeconds.
+bool CompileRetryAllowed(const CompileFailureRecord& record, bool has_entry, uint64_t now);
+
+// The reason recorded for a failed job. A no-entry-points result is only
+// definitive for a job without an entry; with one, it is an ordinary failure.
+std::string CompileFailureReason(int status, bool has_entry);
 }  // namespace berberis::aot
 #endif

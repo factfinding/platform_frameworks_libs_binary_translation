@@ -15,7 +15,10 @@ instruction lowering. It does not contain Apple code or depend on Rosetta.
   persistent JIT cache and AOT compatibility key. `runtime_image_identity.h`
   supplies the common runtime build-ID/helper-address provenance check.
 - `compiler.cc` reads an ARM64 ELF snapshot, discovers roots from its entry,
-  function symbols and explicit entry addresses, then follows direct successors.
+  function symbols in the section headers, the dynamic segment (DT_INIT/DT_FINI,
+  init/fini arrays including their RELATIVE relocation addends, and functions
+  exported through DT_HASH/DT_GNU_HASH, for libraries without section headers)
+  and explicit nonzero entry addresses, then follows direct successors.
   Each unit is independently callable and includes the complete analysis window.
   Unsupported roots stay with the JIT/interpreter. A supported prefix can still
   be emitted. No guest constructors or instructions run in the compiler.
@@ -190,8 +193,8 @@ later, copying the snapshot again each time.
 - **Budget** (`CompileCpuBudget`): at least 300 s, otherwise 6 CPU seconds per
   MiB of compiled bytes (the APK slice or the whole ELF; a 176.7 MiB
   `libil2cpp.so` measured 601 s and 518 MiB peak RSS), doubled after each
-  failure of the same job, at most 4 h. The soft limit raises SIGXCPU, which is reported as
-  `cpu-budget`; the hard limit 5 s later is a SIGKILL backstop.
+  failure of the same job, at most 4 h. The soft limit raises SIGXCPU, which is
+  reported as `cpu-budget`; the hard limit 5 s later is a SIGKILL backstop.
 - **System retries**: a failed job writes `<key>.fail` (`source id`, failure
   count, time, reason) beside its would-be artifact. Reconciliation skips it for
   1 h after the first failure, then 4 h, 16 h, ... up to a week, and queues due
@@ -200,10 +203,20 @@ later, copying the snapshot again each time.
   library starts afresh; garbage collection removes records of departed sources,
   and a successful publication removes the record. A replaced source is not
   counted as a failure.
+- **No entry points**: a worker that finds no root producing a unit exits with
+  status 3 (`no-entry-points`). Examples are a Flutter/Dart AOT snapshot
+  (`libapp.so`, which exports only `_kDart*` data symbols) and stub libraries
+  without exported functions. The result is deterministic for the key, so a job
+  without an entry address never repeats it, while a consumer lookup, which
+  carries the guest address it is translating, is queued at once as new work.
+  A lookup job that also finds nothing is an ordinary failure with the usual
+  delay.
 - **Private retries**: in memory per job name; the wait grows from 30 s by a
   factor of four up to a day, and each retry gets the larger budget.
-- Failures are logged to logcat (`berberis-aot: ... failed (reason, attempt N,
-  CPU budget S s)`), because init discards the broker's stderr.
+- Failures are logged to logcat because init discards the broker's stderr: the
+  broker logs `berberis-aot: compile of PATH failed (reason, attempt N, CPU
+  budget S s)`, and the worker logs its own error with the source, range and
+  entry (`berberis-aot: worker failed on ...`).
 
 The system store accepts only its current system-owned codegen/HWCAP profile;
 process-local experimental profiles fall back to JIT or the private adapter. This
