@@ -9,6 +9,7 @@
 #include <array>
 #include <atomic>
 #include <bit>
+#include <map>
 #include <optional>
 #include <vector>
 
@@ -249,6 +250,73 @@ bool WritesFpcr(const Region& r) {
     for (const auto& n : b.nodes)
       if (n.op == Op::kWriteFpcr) return true;
   return false;
+}
+// enable_fz_guard_sharing, for a region without FPCR writes: the values no
+// lane of which is subnormal whenever FPCR.FZ is set. Under FZ every FP
+// arithmetic result is flushed (ARM FPRound; the native FZ path flushes or
+// keeps results away from the tiny range, the exact path is ARM itself), and
+// the whole region runs with the FPCR it was entered with. Zero splats
+// qualify too; a block parameter does when every incoming argument does.
+// FABS/FNEG are excluded (they do not flush), so are general, conditional
+// and high-half forms, whose results keep other lanes or are not FP data.
+std::vector<bool> FzNormalValues(const Region& r) {
+  std::vector<bool> normal(r.values.size(), false);
+  auto zero_constant = [&](ValueId id) {
+    if (id == kInvalid || id >= r.values.size() || r.values[id].definition < 0) return false;
+    const auto& d = r.blocks[r.values[id].block].nodes[r.values[id].definition];
+    return d.op == Op::kConstant && d.immediate == 0;
+  };
+  for (const auto& b : r.blocks)
+    for (const auto& n : b.nodes) {
+      if (n.output == kInvalid || n.output >= normal.size()) continue;
+      if (n.op == Op::kVectorSplat && zero_constant(n.inputs[0])) normal[n.output] = true;
+      if (n.op != Op::kFloat || n.fp.general || n.fp.conditional || n.fp.high ||
+          (n.width != 32 && n.width != 64))
+        continue;
+      switch (n.fp.operation) {
+        case FpOperation::kAdd:
+        case FpOperation::kSub:
+        case FpOperation::kMul:
+        case FpOperation::kDiv:
+        case FpOperation::kSqrt:
+        case FpOperation::kFma:
+        case FpOperation::kFms:
+        case FpOperation::kMax:
+        case FpOperation::kMin:
+        case FpOperation::kMaxNum:
+        case FpOperation::kMinNum:
+          normal[n.output] = true;
+          break;
+        default:
+          break;
+      }
+    }
+  // Block parameters: optimistic, then refuted by any incoming argument. The
+  // entry block's parameters come from outside the region.
+  for (unsigned b = 1; b < r.blocks.size(); ++b)
+    for (ValueId p : r.blocks[b].parameters)
+      if (p != kInvalid && p < normal.size() && r.values[p].definition < 0) normal[p] = true;
+  for (ValueId p : r.blocks[0].parameters)
+    if (p != kInvalid && p < normal.size()) normal[p] = false;
+  for (bool changed = true; changed;) {
+    changed = false;
+    for (const auto& b : r.blocks)
+      for (const auto& e : b.successors) {
+        if (e.target == kInvalid) continue;
+        const auto& params = r.blocks[e.target].parameters;
+        for (unsigned s = 0; s < kSlots; ++s) {
+          const ValueId p = params[s];
+          if (p == kInvalid || p >= normal.size() || !normal[p] || r.values[p].definition >= 0)
+            continue;
+          const ValueId a = e.arguments[s];
+          if (a == kInvalid || a >= normal.size() || !normal[a]) {
+            normal[p] = false;
+            changed = true;
+          }
+        }
+      }
+  }
+  return normal;
 }
 // FPSR keeps native exception bits in host Flags until a region exit, so such
 // regions keep exact per-operation FPSR instead.
@@ -584,6 +652,10 @@ class Emitter {
     lazy_fpsr_enabled_ = p.enable_native_fp && p.enable_lazy_fpsr;
     deferred_fpsr_ = DeferredFpsrFlags(p);
     native_fz_ = NativeFz(p);
+    // The guard bits live in kFpcrFlag, and a region-wide FZ proof needs an
+    // FPCR that stays as entered.
+    fz_share_ = FzGuardSharing(p) && fpcr_flag_ && special_fallback_ && !WritesFpcr(r);
+    if (fz_share_) fz_normal_ = FzNormalValues(r);
     // Guest FPSR read as data, or an FPCR change that decides whether later
     // host Flags are guest state, first needs the Flags earlier regions left.
     // Lazy regions do neither (WritesFpcr excludes them with the fallback).
@@ -626,6 +698,15 @@ class Emitter {
       known_fpcr_ = eager_fp_environment_ ? block.parameters[kFpcrSlot] : kInvalid;
       cached_fp_pair_ = {kInvalid, kInvalid, 0};
       memory_ordered_ = false;
+      // Stored FZ guards hold for straight-line code after them only.
+      fz_stored_.clear();
+      fz_next_bit_ = kFzFirstBit;
+      fz_uses_.clear();
+      if (fz_share_)
+        for (const auto& node : block.nodes)
+          if (node.op == Op::kFloat)
+            for (ValueId v : node.inputs)
+              if (v != kInvalid) ++fz_uses_[v];
       for (unsigned i = 0; i < block.nodes.size(); ++i) {
         if (machine_ && !machine_->blocks[b][i].barrier)
           EmitMachine(machine_->blocks[b][i]);
@@ -2261,12 +2342,38 @@ class Emitter {
   // guarded lowering for the exact leaf.
   bool special_fallback_ = false;
   A::Label* special_fpcr_target_ = nullptr;
+  // enable_fz_guard_sharing: how the FZ guard of one input is emitted.
+  //   skip    the value is never subnormal under FZ (FzNormalValues)
+  //   record  guard it alone and store "failed" in bit `bit` of kFpcrFlag
+  //   bit     (without record) an earlier guard in this block stored it there
+  struct FzInputPlan {
+    uint8_t bit = 0;
+    bool record = false, skip = false;
+  };
   struct FpSpecialSite {
     const Node* node;
     A::Label* special;
     A::Label* slow;
     A::Label* resume;
+    std::array<FzInputPlan, 3> fz{};
   };
+  bool fz_share_ = false;
+  std::vector<bool> fz_normal_;
+  // Guards stored in this block: bits kFzFirstBit.. of kFpcrFlag, above the
+  // FPCR bits that SetFpcrFlag keeps (0x703), which it clears at each region
+  // entry. Only cold FZ paths write them, so outside FZ kFpcrFlag is unchanged.
+  static constexpr unsigned kFzFirstBit = 16, kFzLastBit = 63;
+  struct FzStored {
+    ValueId value;
+    unsigned kind;
+    unsigned bytes;
+    unsigned bit;
+  };
+  std::vector<FzStored> fz_stored_;
+  unsigned fz_next_bit_ = kFzFirstBit;
+  // FP-node input uses of each value still ahead in the current block: a
+  // guard is stored only for a value that is used again.
+  std::map<ValueId, unsigned> fz_uses_;
   std::vector<FpSpecialSite> fp_special_sites_;
   // Guarded pre-native lowerings; each sends special values to `slow`.
   bool GuardedFloat(const Node& n, A::Label& done, A::Label* slow) {
@@ -2297,7 +2404,7 @@ class Emitter {
       auto* other = as_.MakeLabel();
       special_bits(FpFlagsDropMask(true));
       as_.Bnez(A::t0, *other);
-      if (FzGuardInputs(n, site.slow)) {
+      if (FzGuardInputs(n, site.slow, fz_share_ ? &site.fz : nullptr)) {
         fz_mode_ = true;
         const bool native = NativeCompare(n, site.slow) || NativeConvert(n, site.slow) ||
                             NativePairwise(n, site.slow) || NativeFloat(n, site.slow);
@@ -2391,41 +2498,20 @@ class Emitter {
     if (f.pair || f.reduction) return 16;
     return std::min(16u, unsigned(f.lanes) * n.width / 8);
   }
-  // Guards the inputs of a covered operation; false if it is not covered.
-  bool FzGuardInputs(const Node& n, A::Label* slow) {
+  struct FzGuardSpec {
+    unsigned input;
+    FzGuard kind;
+    unsigned bytes;
+  };
+  // The input guards of a covered operation; false if it is not covered.
+  bool FzGuardSpecs(const Node& n, std::vector<FzGuardSpec>* specs) {
     const auto& f = n.fp;
     if (n.width != 32 && n.width != 64) return false;
     const unsigned active = FzActiveBytes(n);
-    struct Group {
-      FzGuard kind;
-      unsigned bytes;
-      std::vector<ValueId> values;
-    };
-    std::vector<Group> groups;
     auto guard = [&](unsigned i, FzGuard kind) {
       if (n.inputs[i] == kInvalid) return;
       // An indexed operand is a whole register; one of its lanes is used.
-      const unsigned bytes = i == 1 && f.indexed ? 16 : active;
-      for (auto& g : groups)
-        if (g.kind == kind && g.bytes == bytes) {
-          if (std::find(g.values.begin(), g.values.end(), n.inputs[i]) == g.values.end())
-            g.values.push_back(n.inputs[i]);
-          return;
-        }
-      groups.push_back({kind, bytes, {n.inputs[i]}});
-    };
-    auto emit = [&] {
-      // One branch per distinct number of checked bytes.
-      for (unsigned bytes : {4u, 8u, 16u}) {
-        bool first = true;
-        for (const auto& g : groups)
-          if (g.bytes == bytes) {
-            FzGuardGroup(g.values, n.width, g.kind, first);
-            first = false;
-          }
-        if (!first) BranchIfAnyLane(A::vr3, bytes, *slow);
-      }
-      return true;
+      specs->push_back({i, kind, i == 1 && f.indexed ? 16u : active});
     };
     switch (f.operation) {
       case FpOperation::kAbs:
@@ -2443,34 +2529,143 @@ class Emitter {
       case FpOperation::kCompareFlags:
         guard(0, FzGuard::kNormal);
         guard(1, FzGuard::kNormal);
-        return emit();
+        return true;
       case FpOperation::kMul:
         guard(0, FzGuard::kFactor);
         guard(1, FzGuard::kFactor);
-        return emit();
+        return true;
       case FpOperation::kFma:
       case FpOperation::kFms:
         guard(0, FzGuard::kFactor);
         guard(1, FzGuard::kFactor);
         guard(2, FzGuard::kNormal);
-        return emit();
+        return true;
       case FpOperation::kDiv:
         guard(0, FzGuard::kFactor);
         guard(1, FzGuard::kDivisor);
-        return emit();
+        return true;
       case FpOperation::kConvert:
         if (n.width == 64 && f.output_width == 32) {
           guard(0, FzGuard::kNarrow);
-          return emit();
+          return true;
         }
         if (n.width == 32 && f.output_width == 64) {
           guard(0, FzGuard::kNormal);
-          return emit();
+          return true;
         }
         return false;
       default:
         return false;
     }
+  }
+  // enable_fz_guard_sharing, called in emission order for every special-FPCR
+  // site of the current block. Every such site starts with its special-FPCR
+  // branch (BranchIfSpecialFpcr comes first in each native lowering), so
+  // under FZ its cold guards run each time the block passes the node, before
+  // any later node of the block: a stored outcome always belongs to the
+  // current execution of the block. A passing guard of a kind also covers the
+  // weaker kNormal, and fewer bytes of the same value.
+  void PlanFzGuards(const Node& n, std::array<FzInputPlan, 3>* plans) {
+    for (ValueId v : n.inputs)
+      if (v != kInvalid && fz_uses_[v]) --fz_uses_[v];
+    std::vector<FzGuardSpec> specs;
+    if (!FzGuardSpecs(n, &specs)) return;
+    for (const auto& s : specs) {
+      const ValueId v = n.inputs[s.input];
+      auto& plan = (*plans)[s.input];
+      if (s.kind == FzGuard::kNormal && v < fz_normal_.size() && fz_normal_[v]) {
+        plan.skip = true;
+        continue;
+      }
+      auto covers = [&](const FzStored& stored) {
+        return stored.value == v && stored.bytes >= s.bytes &&
+               (stored.kind == unsigned(s.kind) ||
+                (s.kind == FzGuard::kNormal && stored.kind == unsigned(FzGuard::kFactor)));
+      };
+      auto it = std::find_if(fz_stored_.begin(), fz_stored_.end(), covers);
+      if (it != fz_stored_.end()) {
+        plan.bit = it->bit;
+        continue;
+      }
+      // Store only for a value used again later in the block; a value used
+      // once is cheaper in the grouped guard. A second use by this same node
+      // (FMUL v, v) finds the entry above and tests the bit after recording.
+      if (!fz_uses_[v] || fz_next_bit_ > kFzLastBit) continue;  // Plain guard.
+      plan.bit = fz_next_bit_++;
+      plan.record = true;
+      fz_stored_.push_back({v, unsigned(s.kind), s.bytes, plan.bit});
+    }
+  }
+  // Guards the inputs of a covered operation; false if it is not covered.
+  // With `plans` (enable_fz_guard_sharing) recorded guards run first and all
+  // store their outcome before any branch, so a failing input never leaves a
+  // later stored guard of this node unwritten; then stored bits are tested,
+  // then the remaining inputs are guarded as before.
+  bool FzGuardInputs(const Node& n,
+                     A::Label* slow,
+                     const std::array<FzInputPlan, 3>* plans = nullptr) {
+    std::vector<FzGuardSpec> specs;
+    if (!FzGuardSpecs(n, &specs)) return false;
+    struct Group {
+      FzGuard kind;
+      unsigned bytes;
+      std::vector<ValueId> values;
+    };
+    std::vector<Group> groups;
+    unsigned record_low = 64, record_high = 0;
+    std::vector<unsigned> tested;
+    for (const auto& s : specs) {
+      const ValueId v = n.inputs[s.input];
+      const FzInputPlan* plan = plans ? &(*plans)[s.input] : nullptr;
+      if (plan && plan->skip) continue;
+      if (plan && plan->record) {
+        FzGuardGroup({v}, n.width, s.kind, true);
+        if (s.bytes >= 16) {
+          as_.VsetnezV(0, A::vr3);
+          as_.Movcf2gr(A::t0, 0);
+        } else {
+          s.bytes == 8 ? as_.Movfr2grD(A::t0, A::vr3) : as_.Movfr2grS(A::t0, A::vr3);
+          as_.Sltu(A::t0, A::zero, A::t0);
+        }
+        as_.BstrinsD(kFpcrFlag, A::t0, plan->bit, plan->bit);
+        record_low = std::min(record_low, unsigned(plan->bit));
+        record_high = std::max(record_high, unsigned(plan->bit));
+        continue;
+      }
+      if (plan && plan->bit) {
+        tested.push_back(plan->bit);
+        continue;
+      }
+      bool merged = false;
+      for (auto& g : groups)
+        if (g.kind == s.kind && g.bytes == s.bytes) {
+          if (std::find(g.values.begin(), g.values.end(), v) == g.values.end())
+            g.values.push_back(v);
+          merged = true;
+          break;
+        }
+      if (!merged) groups.push_back({s.kind, s.bytes, {v}});
+    }
+    // Recorded bits of one node are consecutive (PlanFzGuards).
+    if (record_low <= record_high) {
+      as_.BstrpickD(A::t0, kFpcrFlag, record_high, record_low);
+      as_.Bnez(A::t0, *slow);
+    }
+    for (unsigned bit : tested) {
+      as_.BstrpickD(A::t0, kFpcrFlag, bit, bit);
+      as_.Bnez(A::t0, *slow);
+    }
+    // One branch per distinct number of checked bytes.
+    for (unsigned bytes : {4u, 8u, 16u}) {
+      bool first = true;
+      for (const auto& g : groups)
+        if (g.bytes == bytes) {
+          FzGuardGroup(g.values, n.width, g.kind, first);
+          first = false;
+        }
+      if (!first) BranchIfAnyLane(A::vr3, bytes, *slow);
+    }
+    return true;
   }
   // After a guarded add, subtract or fused multiply-add: a subnormal result
   // is exact; ARM flushes it to zero with its sign and sets UFC.
@@ -3615,7 +3810,11 @@ class Emitter {
     const bool native = NativeCompare(n, slow) || NativeConvert(n, slow) ||
                         NativePairwise(n, slow) || NativeFloat(n, slow);
     special_fpcr_target_ = nullptr;
-    if (native && special) fp_special_sites_.push_back({&n, special, slow, done});
+    if (native && special) {
+      FpSpecialSite site{&n, special, slow, done};
+      if (fz_share_) PlanFzGuards(n, &site.fz);
+      fp_special_sites_.push_back(site);
+    }
     const bool fast = native || GuardedFloat(n, *done, slow);
     if (!fast) as_.B(*slow);
     // Successful arithmetic falls through into the next guest operation.

@@ -161,6 +161,13 @@ struct LiteTranslateParams {
   // exceptions under FZ, so consumers fold rather than drop them. Effective
   // only as NativeFz(); requires kNativeFzOn in the trampolines.
   bool enable_native_fz = false;
+  // With NativeFz() and the FPCR flag register: FZ input guards are not
+  // repeated. Inputs produced by the region's own FP arithmetic are never
+  // subnormal under FZ, so they skip the subnormal guard; within a block the
+  // first guard of a value records its outcome in a bit of the FPCR flag
+  // register and later uses of the value test that bit. Off in regions that
+  // write FPCR. Effective only as FzGuardSharing().
+  bool enable_fz_guard_sharing = false;
   // Not serialized. Receives the [begin, end) guest ranges that were inlined;
   // the caller publishes them as code dependencies of the translation, so
   // invalidating them also invalidates it. Set only on the foreground JIT
@@ -236,6 +243,9 @@ inline bool DeferredFpsrFlags(const LiteTranslateParams& p) {
 
 inline bool NativeFz(const LiteTranslateParams& p) {
   return p.enable_native_fz && p.enable_native_fp && p.enable_fp_special_fallback;
+}
+inline bool FzGuardSharing(const LiteTranslateParams& p) {
+  return p.enable_fz_guard_sharing && NativeFz(p) && p.enable_fpcr_flag;
 }
 // FPCR special-mode bits, rotated right by 24 (FZ 0, DN 1, FIZ/AH/NEP 8-10),
 // under which host Flags are not guest exceptions and are dropped.

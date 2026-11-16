@@ -93,6 +93,7 @@ bool g_deferred_fpsr_flags_enabled = false;
 bool g_call_inlining_enabled = false;
 // Effective NativeFz() of every generated region.
 bool g_native_fz_enabled = false;
+bool g_fz_guard_sharing_enabled = false;
 bool g_memory_ir_enabled = true;
 bool g_address_folding_enabled = true;
 bool g_forward_links_enabled = true;
@@ -403,6 +404,9 @@ void UpdateIntegerIRMode() {
   // Same conditions as NativeFz() of OptimizedCodegenParams().
   g_native_fz_enabled = g_native_fp_enabled && g_fp_special_fallback_enabled && native_fz &&
                         strcmp(native_fz, "1") == 0;
+  static ConfigStr fz_sharing_config("BERBERIS_FZ_GUARD_SHARING", "berberis.fz_guard_sharing");
+  const char* fz_sharing = fz_sharing_config.get();
+  g_fz_guard_sharing_enabled = fz_sharing && strcmp(fz_sharing, "1") == 0;
   // Generated code and trampolines must agree before any region runs.
   berberis_chained_fp_mode = g_chained_fp_mode_enabled
                                  ? kChainedFpModeOn |
@@ -471,6 +475,7 @@ LiteTranslateParams OptimizedCodegenParams() {
   params.enable_deferred_fpsr_flags = g_deferred_fpsr_flags_enabled;
   params.enable_call_inlining = g_call_inlining_enabled;
   params.enable_native_fz = g_native_fz_enabled;
+  params.enable_fz_guard_sharing = g_fz_guard_sharing_enabled;
   params.enable_memory_ir = g_memory_ir_enabled;
   params.enable_address_folding = g_address_folding_enabled;
   params.enable_forward_links = g_forward_links_enabled;

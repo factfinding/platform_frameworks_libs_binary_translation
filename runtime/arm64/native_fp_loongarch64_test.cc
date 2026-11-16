@@ -208,7 +208,8 @@ size_t CompileWords(const std::vector<uint32_t>& body,
                     bool bitwise_skip_fcsr = false,
                     bool chained_fp_mode = false,
                     bool deferred_fpsr_flags = false,
-                    bool native_fz = false) {
+                    bool native_fz = false,
+                    bool fz_guard_sharing = false) {
   InitHostEntries();
   words = body;
   for (unsigned i = 0; i < 3; ++i) words.push_back(0xd503201f);
@@ -228,6 +229,7 @@ size_t CompileWords(const std::vector<uint32_t>& body,
   p.enable_chained_fp_mode = chained_fp_mode;
   p.enable_deferred_fpsr_flags = deferred_fpsr_flags;
   p.enable_native_fz = native_fz;
+  p.enable_fz_guard_sharing = fz_guard_sharing;
   // Shared-helper sharing depends on process history (first sighting stays
   // local), which would bias the size comparison by compile order.
   p.enable_shared_fp_helpers = false;
@@ -720,7 +722,7 @@ TEST(NativeFpTest, DeferredFpsrFlagsMatchExactPath) {
 // operations run behind FZ guards and the rest take the exact path. Results,
 // FPSR (IDC, UFC and IXC included) and FPCR must match the exact path bit for
 // bit, with lazy or eager FPSR and with deferred Flags.
-void NativeFzMatchesExactPath(bool lazy, bool deferred) {
+void NativeFzMatchesExactPath(bool lazy, bool deferred, bool sharing = false) {
   constexpr uint32_t kFpcr[] = {0x01000000, 0x01400000, 0x01800000, 0x01c00000};
   size_t native_bytes = 0, exact_bytes = 0;
   uint64_t executions = 0;
@@ -743,7 +745,8 @@ void NativeFzMatchesExactPath(bool lazy, bool deferred) {
                                  true,
                                  true,
                                  deferred,
-                                 true);
+                                 true,
+                                 sharing);
     exact_bytes += CompileWords({form.word}, false, false, exact_code, exact_words);
     ScopedExecRegion native(&native_code), exact(&exact_code);
     const bool single = !IsDouble(form.name);
@@ -784,9 +787,10 @@ void NativeFzMatchesExactPath(bool lazy, bool deferred) {
       }
     }
   }
-  printf("NATIVE_FZ lazy=%d deferred=%d executions=%llu bytes native=%zu exact=%zu\n",
+  printf("NATIVE_FZ lazy=%d deferred=%d sharing=%d executions=%llu bytes native=%zu exact=%zu\n",
          lazy,
          deferred,
+         sharing,
          (unsigned long long)executions,
          native_bytes,
          exact_bytes);
@@ -799,6 +803,88 @@ TEST(NativeFpTest, NativeFzEagerFpsrMatchesExactPath) {
 }
 TEST(NativeFpTest, NativeFzDeferredMatchesExactPath) {
   NativeFzMatchesExactPath(true, true);
+}
+TEST(NativeFpTest, FzGuardSharingMatchesExactPath) {
+  NativeFzMatchesExactPath(true, false, true);
+  NativeFzMatchesExactPath(true, true, true);
+}
+
+// enable_fz_guard_sharing: several FP operations of one block share inputs
+// (FMLA by element over the same B and indexed registers, a 16-byte guard
+// covering a later 4-byte use, an addend produced by the region's own FMLA),
+// and a loop whose accumulators reach the header through block parameters.
+// Inputs include subnormal and tiny values, so stored guards also fail;
+// entries with ordinary FPCRs must never see stored bits.
+TEST(NativeFpTest, FzGuardSharingSequencesMatchExactPath) {
+  const std::vector<std::vector<uint32_t>> sequences = {
+      // fmla v8,v1,v2[0]; fmla v9,v1,v2[1]; fmla v8,v3,v2[2]; fadd v10,v8,v9;
+      // fmul v11,v1,v1; fmla v9,v3,v1[3]; fmul s4,s1,s3
+      {0x4f821028, 0x4fa21029, 0x4f821868, 0x4e29d50a, 0x6e21dc2b, 0x4fa11869, 0x1e230824},
+      // loop: fmla v8,v1,v2[0]; fmla v9,v1,v2[1]; fadd v10,v8,v9; subs x1,#1; b.ne
+      {0x4f821028, 0x4fa21029, 0x4e29d50a, 0xf1000421, 0x54ffff81},
+      // fmla v8,v1,v3 (4s) twice: the second addend is the first result
+      {0x4e23cc28, 0x4e23cc28, 0x4e29d50a},
+  };
+  constexpr uint32_t kEntry[] = {0x01000000, 0x01c00000, 0, 0x01000000, 0x01400000, 0x00400000};
+  for (bool deferred : {false, true}) {
+    const uint8_t mode =
+        deferred ? kChainedFpModeOn | kDeferredFpsrFlagsOn | kNativeFzOn : kChainedFpModeOn;
+    for (unsigned index = 0; index < sequences.size(); ++index) {
+      SCOPED_TRACE(testing::Message() << "sequence " << index << " deferred " << deferred);
+      MachineCode shared_code, plain_code, exact_code;
+      std::vector<uint32_t> shared_words, plain_words, exact_words;
+      const size_t shared_bytes = CompileWords(sequences[index], true, true, shared_code,
+                                               shared_words, true, true, true, true, true, true,
+                                               true, deferred, true, true);
+      const size_t plain_bytes = CompileWords(sequences[index], true, true, plain_code,
+                                              plain_words, true, true, true, true, true, true,
+                                              true, deferred, true, false);
+      CompileWords(sequences[index], false, false, exact_code, exact_words);
+      EXPECT_LT(shared_bytes, plain_bytes);
+      printf("FZ_GUARD_SHARING sequence=%u deferred=%d bytes shared=%zu plain=%zu\n", index,
+             deferred, shared_bytes, plain_bytes);
+      ScopedExecRegion shared(&shared_code), exact(&exact_code);
+      g_rng = 0xF5A2 ^ index;
+      for (unsigned i = 0; i < 40000; ++i) {
+        ThreadState expected{}, actual{};
+        expected.cpu.cached_fpcr = kEntry[i % std::size(kEntry)];
+        for (unsigned reg = 0; reg < 12; ++reg) expected.cpu.v[reg] = Vector(true);
+        // Mostly ordinary values, so that stored guards pass as well as fail.
+        if (i % 4) {
+          for (unsigned reg : {1u, 2u, 3u})
+            expected.cpu.v[reg] = (Next() & 1) ? 0x3f8000003f400000ULL : 0xbf0000003e800000ULL;
+        }
+        expected.cpu.x[1] = 1 + Next() % 3;
+        expected.cpu.flags = 0xb;
+        expected.cpu.emulated_fpsr = (i & 1) ? 0x08000010u : 0;
+        actual.cpu = expected.cpu;
+        {
+          ScopedTrampolineMode off(0);
+          Execute(exact.GetHostCodeAddr(), exact_words, expected);
+        }
+        {
+          ScopedTrampolineMode on(mode);
+          Execute(shared.GetHostCodeAddr(), shared_words, actual);
+        }
+        if (deferred) ASSERT_EQ(HostFlags(), 0u) << "pending Flags left for C++, sample " << i;
+        for (unsigned reg = 0; reg < 12; ++reg)
+          ASSERT_TRUE(actual.cpu.v[reg] == expected.cpu.v[reg])
+              << "v" << reg << std::hex << " fpcr=" << expected.cpu.cached_fpcr << std::dec
+              << " sample " << i;
+        ASSERT_EQ(actual.cpu.x[1], expected.cpu.x[1]);
+        ASSERT_EQ(actual.cpu.cached_fpcr, expected.cpu.cached_fpcr);
+        ASSERT_EQ(actual.cpu.insn_addr - ToGuestAddr(shared_words.data()),
+                  expected.cpu.insn_addr - ToGuestAddr(exact_words.data()));
+        // Ordinary FPCRs keep the documented UFC deviation of native code.
+        const uint32_t fz = expected.cpu.cached_fpcr & 0x01000000;
+        const uint32_t diff = actual.cpu.emulated_fpsr ^ expected.cpu.emulated_fpsr;
+        ASSERT_EQ(diff & (fz ? ~0u : ~0x8u), 0u)
+            << std::hex << "exact=" << expected.cpu.emulated_fpsr
+            << " native=" << actual.cpu.emulated_fpsr << " fpcr=" << expected.cpu.cached_fpcr
+            << std::dec << " sample " << i;
+      }
+    }
+  }
 }
 
 // Sequences that enter under FZ or switch between FZ and ordinary FPCRs
@@ -998,6 +1084,7 @@ TEST(NativeFpTest, DisabledByDefaultAndKeyedSeparately) {
   EXPECT_FALSE(p.enable_chained_fp_mode);
   EXPECT_FALSE(p.enable_deferred_fpsr_flags);
   EXPECT_FALSE(p.enable_native_fz);
+  EXPECT_FALSE(p.enable_fz_guard_sharing);
   // The trampoline flag itself follows the process configuration (device
   // properties included) once any test initializes the runtime.
   EXPECT_FALSE(kChainedFpModeDefault);
@@ -1015,13 +1102,22 @@ TEST(NativeFpTest, DisabledByDefaultAndKeyedSeparately) {
     q.*member = false;
     EXPECT_FALSE(DeferredFpsrFlags(q));
   }
-  bool deferred_keyed = false, fz_keyed = false;
+  bool deferred_keyed = false, fz_keyed = false, sharing_keyed = false;
   for (auto member : kLiteCodegenOptions) {
     deferred_keyed |= member == &LiteTranslateParams::enable_deferred_fpsr_flags;
     fz_keyed |= member == &LiteTranslateParams::enable_native_fz;
+    sharing_keyed |= member == &LiteTranslateParams::enable_fz_guard_sharing;
   }
   EXPECT_TRUE(deferred_keyed);
   EXPECT_TRUE(fz_keyed);
+  EXPECT_TRUE(sharing_keyed);
+  // FZ guard sharing needs native FZ and the FPCR flag register.
+  LiteTranslateParams sharing;
+  sharing.enable_fz_guard_sharing = sharing.enable_native_fz = true;
+  sharing.enable_native_fp = sharing.enable_fp_special_fallback = true;
+  EXPECT_FALSE(FzGuardSharing(sharing));
+  sharing.enable_fpcr_flag = true;
+  EXPECT_TRUE(FzGuardSharing(sharing));
   // Native FZ needs native FP and the special-FPCR fallback.
   LiteTranslateParams fz;
   fz.enable_native_fz = true;
