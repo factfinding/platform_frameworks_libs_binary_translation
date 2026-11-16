@@ -50,6 +50,9 @@ static_assert(sizeof(Header) == 160 && sizeof(Chunk) == 32 && sizeof(Unit) == 11
 static_assert(sizeof(Reference) == 16 && sizeof(Recovery) == 8);
 
 using RuntimeIdentity = RuntimeImageIdentity;
+// The loaded runtime image does not change within a process; computing its
+// identity walks every loaded module, so it is done once.
+const RuntimeIdentity& ProcessRuntimeIdentity();
 Hash Digest(std::span<const uint8_t> bytes);
 std::string Hex(const Hash& hash);
 bool ReadFile(int fd, Bytes* bytes, std::string* error, AotSourceRange range = {});
@@ -58,6 +61,16 @@ bool WriteAt(int fd, const void* data, size_t size, uint64_t offset);
 bool ReadAt(int fd, void* data, size_t size, uint64_t offset);
 std::string FileKey(int fd, const LiteTranslateParams& params, AotSourceRange range = {});
 std::optional<uint64_t> ElfAddress(int fd, uint64_t file_offset, AotSourceRange range = {});
+// Executable PT_LOAD segments of the AArch64 ELF at `range`, in program header
+// order; empty when the file is no such ELF or a header cannot be read.
+struct ExecutableSegment {
+  uint64_t offset, size, vaddr;
+};
+std::vector<ExecutableSegment> ExecutableSegments(int fd, AotSourceRange range = {});
+// ElfAddress() over segments read by ExecutableSegments() for the same range.
+std::optional<uint64_t> ElfAddress(std::span<const ExecutableSegment> segments,
+                                   uint64_t file_offset,
+                                   AotSourceRange range = {});
 std::vector<AotSourceRange> SourceRanges(int fd);
 LiteTranslateParams SystemCompileParams();
 LiteTranslateParams Normalize(LiteTranslateParams params);

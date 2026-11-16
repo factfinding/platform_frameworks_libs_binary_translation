@@ -29,7 +29,7 @@ struct MappedAotImage::Impl {
   size_t file_size = 0;
   Header header{};
   AotSourceRange source_range;
-  RuntimeIdentity identity;
+  const RuntimeIdentity& identity = ProcessRuntimeIdentity();
   const Unit* units = nullptr;
   const Chunk* chunks = nullptr;
   std::map<uint64_t, uint8_t*> maps;

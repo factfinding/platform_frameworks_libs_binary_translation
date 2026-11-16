@@ -59,7 +59,7 @@ bool StoreMetadata(const std::string& path, const std::string& text) {
   return ok;
 }
 std::string ContentKey(const Hash& hash, const LiteTranslateParams& params) {
-  auto configuration = Configuration(params, RuntimeIdentity{});
+  auto configuration = Configuration(params, ProcessRuntimeIdentity());
   Bytes bytes(hash.begin(), hash.end());
   bytes.insert(bytes.end(), configuration.begin(), configuration.end());
   return Hex(Digest(bytes));

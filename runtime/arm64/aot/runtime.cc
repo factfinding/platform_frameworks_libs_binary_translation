@@ -12,6 +12,7 @@
 #include <cstdio>
 #include <map>
 #include <mutex>
+#include <tuple>
 
 #include "berberis/base/config_globals.h"
 #include "berberis/base/gettid.h"
@@ -31,6 +32,9 @@ struct Module {
 };
 std::map<std::pair<std::string, uint64_t>, Module> g_modules;
 std::map<std::string, std::vector<AotSourceRange>> g_source_ranges;
+std::map<std::tuple<std::string, uint64_t, uint64_t>, std::vector<aot::ExecutableSegment>>
+    g_segments;
+constexpr size_t kMaxRememberedSegments = 4096;
 uint64_t g_aot_hits = 0;
 }  // namespace
 void PrepareMappedAotForFork() {
@@ -83,7 +87,19 @@ bool TryMappedAot(GuestAddr pc,
     if (captured.file_offset < candidate.offset ||
         (candidate.size && captured.file_offset - candidate.offset >= candidate.size))
       continue;
-    vaddr = aot::ElfAddress(source.Get(), captured.file_offset, candidate);
+    // source_key covers the file's fstat identity, so the program headers
+    // read here stay valid for as long as the key does.
+    auto [segments, read] =
+        g_segments.try_emplace(std::tuple(source_key, candidate.offset, candidate.size));
+    if (read) {
+      if (g_segments.size() > kMaxRememberedSegments) {
+        g_segments.clear();
+        segments = g_segments.try_emplace(std::tuple(source_key, candidate.offset, candidate.size))
+                       .first;
+      }
+      segments->second = aot::ExecutableSegments(source.Get(), candidate);
+    }
+    vaddr = aot::ElfAddress(segments->second, captured.file_offset, candidate);
     if (vaddr) {
       range = candidate;
       break;

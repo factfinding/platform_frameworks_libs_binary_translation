@@ -299,6 +299,48 @@ TEST_F(MappedAotTest, ChangedSourceAndConfigurationReject) {
   EXPECT_FALSE(image->Lookup(4096, Pc(), &code, &coverage));
   EXPECT_EQ(MappedAotImage::Open(output_, source_, params_, &error_), nullptr);
 }
+TEST_F(MappedAotTest, RememberedFileKeyFollowsSourceParamsAndRange) {
+  const auto key = aot::FileKey(source_, params_);
+  ASSERT_FALSE(key.empty());
+  EXPECT_EQ(aot::FileKey(source_, params_), key);
+  EXPECT_NE(aot::FileKey(source_, params_, {4096, 4096}), key);
+  auto other = params_;
+  other.enable_integer_ir = !other.enable_integer_ir;
+  EXPECT_NE(aot::FileKey(source_, other), key);
+  // A remembered key must not outlive the fstat identity it was computed
+  // from. The size is part of it and, unlike coarse timestamps, always moves.
+  ASSERT_EQ(ftruncate(source_, 12288), 0);
+  const auto grown = aot::FileKey(source_, params_);
+  EXPECT_NE(grown, key);
+  ASSERT_EQ(ftruncate(source_, 8192), 0);
+  EXPECT_NE(aot::FileKey(source_, params_), grown);
+}
+
+TEST_F(MappedAotTest, ExecutableSegmentsMatchElfAddress) {
+  const auto segments = aot::ExecutableSegments(source_);
+  ASSERT_EQ(segments.size(), 1u);
+  for (uint64_t offset : {uint64_t{0}, uint64_t{4096}, uint64_t{8191}, uint64_t{8192}})
+    EXPECT_EQ(aot::ElfAddress(segments, offset), aot::ElfAddress(source_, offset)) << offset;
+  EXPECT_EQ(aot::ElfAddress(segments, 4096), std::optional<uint64_t>(0x11000));
+  // Offsets are relative to the range: below it is no address, inside it the
+  // segments read for that range apply.
+  EXPECT_EQ(aot::ElfAddress(segments, 100, {4096, 0}), std::nullopt);
+  EXPECT_EQ(aot::ElfAddress(segments, 4096, {4096, 0}), std::optional<uint64_t>(0x10000));
+  const uint8_t not_elf = 0;
+  ASSERT_TRUE(aot::WriteAt(source_, &not_elf, 1, 0));
+  EXPECT_TRUE(aot::ExecutableSegments(source_).empty());
+}
+
+TEST(AotFormatTest, ProcessRuntimeIdentityIsTheLoadedImage) {
+  const auto& identity = aot::ProcessRuntimeIdentity();
+  EXPECT_EQ(&identity, &aot::ProcessRuntimeIdentity());
+  aot::RuntimeIdentity fresh;
+  EXPECT_FALSE(identity.build_id.empty());
+  EXPECT_EQ(identity.build_id, fresh.build_id);
+  EXPECT_EQ(identity.segments, fresh.segments);
+  EXPECT_EQ(identity.anchor, fresh.anchor);
+}
+
 TEST_F(MappedAotTest, CorruptCodeAndIndexReject) {
   Build();
   aot::Header h;

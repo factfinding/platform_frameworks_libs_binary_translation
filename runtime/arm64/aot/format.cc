@@ -12,6 +12,8 @@
 #include <cerrno>
 #include <cstring>
 #include <limits>
+#include <map>
+#include <mutex>
 #include "berberis/base/config.h"
 #include "berberis/guest_state/guest_state.h"
 #include "berberis/lite_translator/lite_codegen_options.h"
@@ -163,23 +165,75 @@ bool PatchBinding(std::span<uint8_t> code, uint32_t offset, uint64_t slot) {
 }  // namespace berberis::aot
 
 namespace berberis::aot {
+const RuntimeIdentity& ProcessRuntimeIdentity() {
+  static const RuntimeIdentity identity;
+  return identity;
+}
+namespace {
+// FileKey() is a pure function of the file's fstat identity, the range and
+// the normalized parameters. The consumer asks for it on every translation
+// in a file-backed module, so the digests are remembered per process.
+std::mutex g_file_keys_mutex;
+std::map<std::array<uint64_t, 11>, std::string> g_file_keys;
+constexpr size_t kMaxRememberedFileKeys = 4096;
+}  // namespace
 std::string FileKey(int fd, const LiteTranslateParams& params, AotSourceRange range) {
   struct stat st{};
   if (fstat(fd, &st) || !S_ISREG(st.st_mode)) return {};
-  RuntimeIdentity identity;
-  auto config = Configuration(params, identity);
+  const auto normalized = Normalize(params);
+  const std::array<uint64_t, 9> file{uint64_t(st.st_dev),
+                                     uint64_t(st.st_ino),
+                                     uint64_t(st.st_size),
+                                     uint64_t(st.st_mtim.tv_sec),
+                                     uint64_t(st.st_mtim.tv_nsec),
+                                     uint64_t(st.st_ctim.tv_sec),
+                                     uint64_t(st.st_ctim.tv_nsec),
+                                     range.offset,
+                                     range.size};
+  std::array<uint64_t, 11> memo{};
+  std::copy(file.begin(), file.end(), memo.begin());
+  memo[9] = OptionBits(normalized);
+  memo[10] = *normalized.target_hwcap;
+  {
+    std::lock_guard lock(g_file_keys_mutex);
+    if (auto it = g_file_keys.find(memo); it != g_file_keys.end()) return it->second;
+  }
+  auto config = Configuration(normalized, ProcessRuntimeIdentity());
   Bytes bytes(config.begin(), config.end());
-  for (uint64_t value : {uint64_t(st.st_dev),
-                         uint64_t(st.st_ino),
-                         uint64_t(st.st_size),
-                         uint64_t(st.st_mtim.tv_sec),
-                         uint64_t(st.st_mtim.tv_nsec),
-                         uint64_t(st.st_ctim.tv_sec),
-                         uint64_t(st.st_ctim.tv_nsec),
-                         range.offset,
-                         range.size})
+  for (uint64_t value : file)
     for (unsigned i = 0; i < 8; ++i) bytes.push_back(value >> (i * 8));
-  return Hex(Digest(bytes));
+  std::string key = Hex(Digest(bytes));
+  std::lock_guard lock(g_file_keys_mutex);
+  if (g_file_keys.size() >= kMaxRememberedFileKeys) g_file_keys.clear();
+  g_file_keys.emplace(memo, key);
+  return key;
+}
+std::vector<ExecutableSegment> ExecutableSegments(int fd, AotSourceRange range) {
+  Elf64_Ehdr h;
+  if (!ReadAt(fd, &h, sizeof(h), range.offset) || memcmp(h.e_ident, ELFMAG, SELFMAG) ||
+      h.e_ident[EI_CLASS] != ELFCLASS64 || h.e_ident[EI_DATA] != ELFDATA2LSB ||
+      h.e_machine != EM_AARCH64 || h.e_phentsize != sizeof(Elf64_Phdr))
+    return {};
+  std::vector<ExecutableSegment> segments;
+  for (unsigned i = 0; i < h.e_phnum; ++i) {
+    Elf64_Phdr p;
+    if (h.e_phoff > INT64_MAX - uint64_t(i + 1) * sizeof(p) ||
+        !ReadAt(fd, &p, sizeof(p), range.offset + h.e_phoff + i * sizeof(p)))
+      return {};
+    if (p.p_type == PT_LOAD && (p.p_flags & PF_X) && p.p_vaddr <= UINT64_MAX - p.p_filesz)
+      segments.push_back({p.p_offset, p.p_filesz, p.p_vaddr});
+  }
+  return segments;
+}
+std::optional<uint64_t> ElfAddress(std::span<const ExecutableSegment> segments,
+                                   uint64_t file_offset,
+                                   AotSourceRange range) {
+  if (file_offset < range.offset) return {};
+  file_offset -= range.offset;
+  for (const auto& s : segments)
+    if (file_offset >= s.offset && file_offset - s.offset < s.size)
+      return s.vaddr + file_offset - s.offset;
+  return {};
 }
 std::optional<uint64_t> ElfAddress(int fd, uint64_t file_offset, AotSourceRange range) {
   if (file_offset < range.offset) return {};
