@@ -5,6 +5,8 @@
 // independent QEMU oracles) bit for bit, except FPSR.UFC under default FZ/DN/AH
 // where host tininess-after-rounding detection is the documented deviation.
 // FZ, DN and AH must fall back to the exact path with no difference at all.
+#include <algorithm>
+#include <cmath>
 #include <cstdint>
 #include <cstring>
 #include <vector>
@@ -212,7 +214,9 @@ size_t CompileWords(const std::vector<uint32_t>& body,
                     bool fz_guard_sharing = false,
                     bool fz_ignore = false,
                     bool unified = true,
-                    bool fast_nan = false) {
+                    bool fast_nan = false,
+                    bool native_fp_step = false,
+                    bool fast_estimate = false) {
   InitHostEntries();
   words = body;
   for (unsigned i = 0; i < 3; ++i) words.push_back(0xd503201f);
@@ -235,6 +239,8 @@ size_t CompileWords(const std::vector<uint32_t>& body,
   p.enable_fz_guard_sharing = fz_guard_sharing;
   p.enable_fz_ignore = fz_ignore;
   p.enable_fast_nan = fast_nan;
+  p.enable_native_fp_step = native_fp_step;
+  p.enable_fast_estimate = fast_estimate;
   // Shared-helper sharing depends on process history (first sighting stays
   // local), which would bias the size comparison by compile order.
   p.enable_shared_fp_helpers = false;
@@ -953,6 +959,245 @@ TEST(NativeFpTest, FastNanFmaDiffersOnlyInNan) {
          (unsigned long long)nan_lanes);
 }
 
+struct RecipForm {
+  const char* name;
+  uint32_t word;
+  unsigned width, lanes;
+};
+float BitsToFloat(uint32_t bits) {
+  float f;
+  memcpy(&f, &bits, 4);
+  return f;
+}
+uint32_t FloatToBits(float f) {
+  uint32_t bits;
+  memcpy(&bits, &f, 4);
+  return bits;
+}
+double BitsToDouble(uint64_t bits) {
+  double d;
+  memcpy(&d, &bits, 8);
+  return d;
+}
+uint64_t DoubleToBits(double d) {
+  uint64_t bits;
+  memcpy(&bits, &d, 8);
+  return bits;
+}
+uint64_t Lane(__uint128_t v, unsigned width, unsigned lane) {
+  return width == 32 ? uint64_t(v >> (32 * lane)) & 0xffffffffu : uint64_t(v >> (64 * lane));
+}
+// Operands of a Newton step: random and special pairs, and pairs whose
+// product is near 2 or 3 (tiny, cancelled step results).
+void StepOperands(const RecipForm& form, bool rsqrt, ThreadState& state) {
+  const bool single = form.width == 32;
+  for (unsigned reg = 0; reg < 4; ++reg) state.cpu.v[reg] = Vector(single);
+  if (Next() & 1) return;
+  __uint128_t m = 0;
+  const double target = rsqrt ? 3.0 : 2.0;
+  for (unsigned lane = 0; lane < 128 / form.width; ++lane) {
+    const uint64_t a = Lane(state.cpu.v[1], form.width, lane);
+    const uint64_t nudge = Next() % 5;
+    uint64_t b;
+    if (single) {
+      b = FloatToBits(float(target / double(BitsToFloat(uint32_t(a))))) + nudge - 2;
+      b &= 0xffffffffu;
+    } else {
+      b = DoubleToBits(target / BitsToDouble(a)) + nudge - 2;
+    }
+    m |= __uint128_t{b} << (lane * form.width);
+  }
+  state.cpu.v[2] = m;
+}
+
+// berberis.native_fp_step: FRECPS/FRSQRTS match the exact path bit for bit
+// (FPSR beyond the documented UFC included), with plain native FP and with
+// the production switch set; with fast_nan, NaN lanes may differ in payload
+// and FPSR in IOC as well.
+void NativeFpStepMatchesExactPath(bool production, bool fast_nan) {
+  constexpr RecipForm kStep[] = {
+      {"frecps s", 0x5e22fc20, 32, 1},     {"frecps d", 0x5e62fc20, 64, 1},
+      {"frecps 4s", 0x4e22fc20, 32, 4},    {"frecps 2d", 0x4e62fc20, 64, 2},
+      {"frecps 2s", 0x0e22fc20, 32, 2},    {"frsqrts s", 0x5ea2fc20, 32, 1},
+      {"frsqrts d", 0x5ee2fc20, 64, 1},    {"frsqrts 4s", 0x4ea2fc20, 32, 4},
+      {"frsqrts 2d", 0x4ee2fc20, 64, 2},   {"frsqrts 2s", 0x0ea2fc20, 32, 2},
+  };
+  // RN, RP, RM, RZ run natively; FZ, DN, AH and FZ|DN take the exact path.
+  constexpr uint32_t kFpcr[] = {0,          0x00400000, 0x00800000, 0x00c00000,
+                                0x01000000, 0x02000000, 0x00000002, 0x03000000};
+  size_t step_bytes = 0, exact_bytes = 0;
+  uint64_t nan_lanes = 0, ufc_only = 0;
+  for (const auto& form : kStep) {
+    SCOPED_TRACE(form.name);
+    const bool rsqrt = strstr(form.name, "frsqrts") != nullptr;
+    MachineCode step_code, exact_code;
+    std::vector<uint32_t> step_words, exact_words;
+    if (production)
+      step_bytes += CompileWords({form.word}, true, true, step_code, step_words, true, true, true,
+                                 true, true, true, true, false, true, false, true, true, fast_nan,
+                                 true);
+    else
+      step_bytes += CompileWords({form.word}, true, false, step_code, step_words, false, false,
+                                 false, false, false, false, false, false, false, false, false,
+                                 true, fast_nan, true);
+    exact_bytes += CompileWords({form.word}, false, false, exact_code, exact_words);
+    ScopedExecRegion step(&step_code), exact(&exact_code);
+    g_rng = 0x57E9 ^ form.word ^ (production ? 0x100 : 0) ^ (fast_nan ? 0x200 : 0);
+    for (uint32_t fpcr : kFpcr) {
+      const bool fallback = (fpcr & 0x03000003) != 0;
+      for (unsigned i = 0; i < 4096; ++i) {
+        ThreadState expected{}, actual{};
+        StepOperands(form, rsqrt, expected);
+        expected.cpu.flags = 0xb;
+        expected.cpu.cached_fpcr = fpcr;
+        expected.cpu.emulated_fpsr = (i & 1) ? 0x08000010u : 0;
+        actual.cpu = expected.cpu;
+        {
+          ScopedTrampolineMode off(0);
+          Execute(exact.GetHostCodeAddr(), exact_words, expected);
+        }
+        {
+          ScopedTrampolineMode mode(production ? kChainedFpModeOn : 0);
+          Execute(step.GetHostCodeAddr(), step_words, actual);
+        }
+        for (unsigned lane = 0; lane < 128 / form.width; ++lane) {
+          const uint64_t e = Lane(expected.cpu.v[0], form.width, lane);
+          const uint64_t a = Lane(actual.cpu.v[0], form.width, lane);
+          if (fast_nan && !fallback && lane < form.lanes &&
+              IsNanLane(expected.cpu.v[0], form.width, lane)) {
+            ++nan_lanes;
+            ASSERT_TRUE(IsNanLane(actual.cpu.v[0], form.width, lane))
+                << "lane " << lane << " fpcr=" << std::hex << fpcr;
+          } else {
+            ASSERT_EQ(a, e) << "lane " << lane << " fpcr=" << std::hex << fpcr << " v1="
+                            << Lane(expected.cpu.v[1], form.width, lane)
+                            << " v2=" << Lane(expected.cpu.v[2], form.width, lane);
+          }
+        }
+        for (unsigned reg = 1; reg < 4; ++reg) ASSERT_TRUE(actual.cpu.v[reg] == expected.cpu.v[reg]);
+        ASSERT_EQ(actual.cpu.cached_fpcr, expected.cpu.cached_fpcr);
+        const uint32_t diff = actual.cpu.emulated_fpsr ^ expected.cpu.emulated_fpsr;
+        const uint32_t allowed = fallback ? 0u : fast_nan ? 0x9u : 0x8u;
+        ASSERT_EQ(diff & ~allowed, 0u) << std::hex << "fpcr=" << fpcr
+                                       << " exact=" << expected.cpu.emulated_fpsr
+                                       << " native=" << actual.cpu.emulated_fpsr << " v1="
+                                       << Lane(expected.cpu.v[1], form.width, 0)
+                                       << " v2=" << Lane(expected.cpu.v[2], form.width, 0);
+        ufc_only += diff != 0;
+      }
+    }
+  }
+  // Inline guards and a cold exact call outgrow the plain leaf call (as for FDIV).
+  if (fast_nan) EXPECT_GT(nan_lanes, 1000u);
+  printf("NATIVE_FP_STEP production=%d fast_nan=%d bytes step=%zu exact=%zu nan_lanes=%llu "
+         "fpsr_diffs=%llu\n",
+         production, fast_nan, step_bytes, exact_bytes, (unsigned long long)nan_lanes,
+         (unsigned long long)ufc_only);
+}
+TEST(NativeFpTest, NativeFpStepMatchesExactPath) { NativeFpStepMatchesExactPath(false, false); }
+TEST(NativeFpTest, NativeFpStepProductionMatchesExactPath) {
+  NativeFpStepMatchesExactPath(true, false);
+}
+TEST(NativeFpTest, NativeFpStepFastNanDiffersOnlyInNan) { NativeFpStepMatchesExactPath(true, true); }
+
+// berberis.fast_estimate: FRECPE/FRSQRTE give the host's 1/x and 1/sqrt(x).
+// Special inputs match ARM's results; other results stay within ARM's 8-bit
+// estimate error of the exact path; FPSR differs at most in IXC, UFC, OFC.
+TEST(NativeFpTest, FastEstimateWithinArmEstimateError) {
+  constexpr RecipForm kEstimate[] = {
+      {"frecpe s", 0x5ea1d820, 32, 1},   {"frecpe d", 0x5ee1d820, 64, 1},
+      {"frecpe 4s", 0x4ea1d820, 32, 4},  {"frecpe 2d", 0x4ee1d820, 64, 2},
+      {"frecpe 2s", 0x0ea1d820, 32, 2},  {"frsqrte s", 0x7ea1d820, 32, 1},
+      {"frsqrte d", 0x7ee1d820, 64, 1},  {"frsqrte 4s", 0x6ea1d820, 32, 4},
+      {"frsqrte 2d", 0x6ee1d820, 64, 2}, {"frsqrte 2s", 0x2ea1d820, 32, 2},
+  };
+  constexpr uint32_t kFpcr[] = {0, 0x00400000, 0x00800000, 0x00c00000, 0x01000000, 0x02000000};
+  size_t fast_bytes = 0, exact_bytes = 0;
+  double max_error = 0;
+  uint64_t special = 0, ordinary = 0, overflow = 0;
+  for (const auto& form : kEstimate) {
+    SCOPED_TRACE(form.name);
+    MachineCode fast_code, exact_code;
+    std::vector<uint32_t> fast_words, exact_words;
+    fast_bytes += CompileWords({form.word}, true, true, fast_code, fast_words, true, true, true,
+                               true, true, true, true, false, true, false, true, true, true, true,
+                               true);
+    exact_bytes += CompileWords({form.word}, false, false, exact_code, exact_words);
+    ScopedExecRegion fast(&fast_code), exact(&exact_code);
+    g_rng = 0xE57 ^ form.word;
+    for (uint32_t fpcr : kFpcr) {
+      const bool fallback = (fpcr & 0x03000003) != 0;
+      for (unsigned i = 0; i < 4096; ++i) {
+        ThreadState expected{}, actual{};
+        for (unsigned reg = 0; reg < 4; ++reg) expected.cpu.v[reg] = Vector(form.width == 32);
+        expected.cpu.flags = 0xb;
+        expected.cpu.cached_fpcr = fpcr;
+        expected.cpu.emulated_fpsr = (i & 1) ? 0x08000010u : 0;
+        actual.cpu = expected.cpu;
+        {
+          ScopedTrampolineMode off(0);
+          Execute(exact.GetHostCodeAddr(), exact_words, expected);
+        }
+        {
+          ScopedTrampolineMode on(kChainedFpModeOn);
+          Execute(fast.GetHostCodeAddr(), fast_words, actual);
+        }
+        if (fallback) {
+          ASSERT_TRUE(actual.cpu.v[0] == expected.cpu.v[0]);
+          ASSERT_EQ(actual.cpu.emulated_fpsr, expected.cpu.emulated_fpsr);
+          continue;
+        }
+        for (unsigned lane = 0; lane < 128 / form.width; ++lane) {
+          const uint64_t e = Lane(expected.cpu.v[0], form.width, lane);
+          const uint64_t a = Lane(actual.cpu.v[0], form.width, lane);
+          if (lane >= form.lanes) {
+            ASSERT_EQ(a, e) << "lane " << lane;
+            continue;
+          }
+          const bool single = form.width == 32;
+          const double ev = single ? BitsToFloat(uint32_t(e)) : BitsToDouble(e);
+          const double av = single ? BitsToFloat(uint32_t(a)) : BitsToDouble(a);
+          if (ev != ev || ev == 0 || __builtin_isinf(ev)) {
+            ++special;
+            // NaN stays NaN; zero and infinity are bit-identical.
+            if (ev != ev)
+              ASSERT_TRUE(av != av) << std::hex << "in=" << Lane(expected.cpu.v[1], form.width, lane);
+            else
+              ASSERT_EQ(a, e) << std::hex << "in=" << Lane(expected.cpu.v[1], form.width, lane);
+            continue;
+          }
+          // ARM rounds a reciprocal estimate of the smallest inputs to a
+          // finite value just below the overflow threshold; the host's
+          // correctly rounded 1/x may overflow there.
+          if (__builtin_isinf(av) && std::abs(ev) > (single ? 0x1p127 : 0x1p1023)) {
+            ++overflow;
+            continue;
+          }
+          ++ordinary;
+          const double tiny = single ? 0x1p-148 : 0x1p-1073;
+          const double error = std::abs(av - ev) / std::abs(ev);
+          if (std::abs(av - ev) > tiny) max_error = std::max(max_error, error);
+          ASSERT_TRUE(std::abs(av - ev) <= 0x1p-7 * std::abs(ev) + tiny)
+              << std::hex << "in=" << Lane(expected.cpu.v[1], form.width, lane) << " exact=" << e
+              << " fast=" << a << " fpcr=" << fpcr;
+        }
+        for (unsigned reg = 1; reg < 4; ++reg) ASSERT_TRUE(actual.cpu.v[reg] == expected.cpu.v[reg]);
+        const uint32_t diff = actual.cpu.emulated_fpsr ^ expected.cpu.emulated_fpsr;
+        ASSERT_EQ(diff & ~0x1cu, 0u) << std::hex << "exact=" << expected.cpu.emulated_fpsr
+                                     << " fast=" << actual.cpu.emulated_fpsr
+                                     << " in=" << Lane(expected.cpu.v[1], form.width, 0);
+      }
+    }
+  }
+  // Code size is reported only: the exact leaf call is small too.
+  EXPECT_GT(special, 1000u);
+  EXPECT_GT(ordinary, 10000u);
+  printf("FAST_ESTIMATE bytes fast=%zu exact=%zu special=%llu ordinary=%llu overflow=%llu "
+         "max_rel_error=%g\n",
+         fast_bytes, exact_bytes, (unsigned long long)special, (unsigned long long)ordinary,
+         (unsigned long long)overflow, max_error);
+}
+
 // With enable_fz_ignore, MSR FPCR of an FZ value runs later FP code exactly as
 // with FZ clear (subnormal inputs and results kept, same FPSR), while MRS
 // FPCR and the stored bit return the written FZ. Unified and Lite code, and
@@ -1309,6 +1554,8 @@ TEST(NativeFpTest, DisabledByDefaultAndKeyedSeparately) {
   EXPECT_FALSE(p.enable_fz_guard_sharing);
   EXPECT_FALSE(p.enable_fz_ignore);
   EXPECT_FALSE(p.enable_fast_nan);
+  EXPECT_FALSE(p.enable_native_fp_step);
+  EXPECT_FALSE(p.enable_fast_estimate);
   // The trampoline flag itself follows the process configuration (device
   // properties included) once any test initializes the runtime.
   EXPECT_FALSE(kChainedFpModeDefault);
@@ -1327,8 +1574,10 @@ TEST(NativeFpTest, DisabledByDefaultAndKeyedSeparately) {
     EXPECT_FALSE(DeferredFpsrFlags(q));
   }
   bool deferred_keyed = false, fz_keyed = false, sharing_keyed = false, ignore_keyed = false,
-       nan_keyed = false;
+       nan_keyed = false, step_keyed = false, estimate_keyed = false;
   for (auto member : kLiteCodegenOptions) {
+    step_keyed |= member == &LiteTranslateParams::enable_native_fp_step;
+    estimate_keyed |= member == &LiteTranslateParams::enable_fast_estimate;
     deferred_keyed |= member == &LiteTranslateParams::enable_deferred_fpsr_flags;
     fz_keyed |= member == &LiteTranslateParams::enable_native_fz;
     sharing_keyed |= member == &LiteTranslateParams::enable_fz_guard_sharing;
@@ -1337,6 +1586,8 @@ TEST(NativeFpTest, DisabledByDefaultAndKeyedSeparately) {
   }
   EXPECT_TRUE(ignore_keyed);
   EXPECT_TRUE(nan_keyed);
+  EXPECT_TRUE(step_keyed);
+  EXPECT_TRUE(estimate_keyed);
   EXPECT_TRUE(deferred_keyed);
   EXPECT_TRUE(fz_keyed);
   EXPECT_TRUE(sharing_keyed);

@@ -105,6 +105,13 @@ LiteTranslateParams SystemCompileParams() {
     const char* value = config.get();
     p.enable_fast_nan = !value || !*value || !strcmp(value, "1");
   }
+  p.enable_native_fp_step =
+      p.enable_native_fp && enabled("BERBERIS_NATIVE_FP_STEP", "berberis.native_fp_step", false);
+  {
+    ConfigStr config("BERBERIS_FAST_ESTIMATE", "berberis.fast_estimate");
+    const char* value = config.get();
+    p.enable_fast_estimate = !value || !*value || !strcmp(value, "1");
+  }
   p.enable_memory_ir = enabled("BERBERIS_MEMORY_IR", "berberis.memory_ir", true);
   p.enable_address_folding = enabled("BERBERIS_ADDRESS_FOLDING", "berberis.address_folding", true);
   p.enable_forward_links = enabled("BERBERIS_FORWARD_LINKS", "berberis.forward_links", true);

@@ -179,6 +179,20 @@ bool NativeFloatShape(const Node& n) {
   const bool vector = f.lanes > 1;
   return !vector || f.lanes * n.width == 128 || f.lanes * n.width == 64;
 }
+// FRECPS/FRSQRTS (enable_native_fp_step) and FRECPE/FRSQRTE
+// (enable_fast_estimate) lowered by NativeReciprocal.
+bool NativeReciprocalShape(const Node& n, bool step, bool estimate) {
+  const auto& f = n.fp;
+  const auto op = f.operation;
+  const bool is_step = op == FpOperation::kRecps || op == FpOperation::kRsqrts;
+  const bool is_estimate = op == FpOperation::kRecpe || op == FpOperation::kRsqrte;
+  if (!(is_step && step) && !(is_estimate && estimate)) return false;
+  if ((n.width != 32 && n.width != 64) || f.absolute || f.zero || f.pair || f.general ||
+      f.from_general || f.reduction || f.conditional || f.indexed || f.negate_addend || f.high ||
+      f.fractional)
+    return false;
+  return f.lanes == 1 || f.lanes * n.width == 128 || f.lanes * n.width == 64;
+}
 // Scalar conversions lowered by NativeConvert. ARM rounding 0..3 (N, P, M, Z)
 // maps to ftintrne/rp/rm/rz; ties-away (4), fixed-point, vector and unsigned
 // results stay exact. UCVTF only for 32-bit sources (exact via int64).
@@ -236,11 +250,12 @@ bool NativePairShape(const Node& n) {
 }
 // Lazy FPSR pays an FCSR save/restore around every exact leaf call, so it is
 // only profitable when no FP node in the region needs the leaf by shape.
-bool AllFloatNative(const Region& r) {
+bool AllFloatNative(const Region& r, bool step, bool estimate) {
   for (const auto& b : r.blocks)
     for (const auto& n : b.nodes)
       if (n.op == Op::kFloat && !NativeFloatShape(n) && !NativeCompareShape(n) &&
-          !NativeConvertShape(n) && !NativePairShape(n))
+          !NativeConvertShape(n) && !NativePairShape(n) &&
+          !NativeReciprocalShape(n, step, estimate))
         return false;
   return true;
 }
@@ -648,7 +663,8 @@ class Emitter {
     // the FPCR it ran with, whether to fold host Flags; that FPCR must stay
     // constant inside the region.
     lazy_fpsr_ = p.enable_native_fp && p.enable_lazy_fpsr && hardware_fp_ && !ObservesFpsr(r) &&
-                 AllFloatNative(r) && !(special_fallback_ && WritesFpcr(r));
+                 AllFloatNative(r, p.enable_native_fp_step, p.enable_fast_estimate) &&
+                 !(special_fallback_ && WritesFpcr(r));
     lazy_fpsr_enabled_ = p.enable_native_fp && p.enable_lazy_fpsr;
     deferred_fpsr_ = DeferredFpsrFlags(p);
     native_fz_ = NativeFz(p);
@@ -3775,6 +3791,12 @@ class Emitter {
     // Cause[28:24] belongs to this single operation; capture it immediately.
     // Lazy FPSR leaves it in host Flags for the region exit instead.
     if (!bitwise && !lazy_fpsr_ && plan_.locations[n.fpsr_out]) as_.Movfcsr2gr(A::t1);
+    NativeFloatResult(n, d, vector, half_vector, bitwise);
+    return true;
+  }
+  // Writes the result `d` of a native FP node and, unless `bitwise`, folds the
+  // host Cause the caller captured in t1 into FPSR (or leaves it to lazy FPSR).
+  void NativeFloatResult(const Node& n, V d, bool vector, bool half_vector, bool bitwise) {
     if (const auto& output = plan_.locations[n.output]) {
       if (!vector) {
         WriteLowVector(*output, d, n.width);
@@ -3801,6 +3823,136 @@ class Emitter {
         Write(location, status);
       }
     }
+  }
+  // enable_native_fp_step: FRECPS and FRSQRTS. ARM (FPRecipStepFused,
+  // FPRSqrtStepFused) negates the first operand, NaN sign included, then
+  // rounds 2 - a*b, or (3 - a*b)/2, once. That is one FMA of -a, or of the
+  // exactly halved -a/2 against 1.5, except where ARM returns 2.0 or 1.5 for
+  // 0 * infinity (either order, any signs, no exception). FRSQRTS also needs
+  // -a/2 exact: `a` zero, infinite, NaN or normal with a biased exponent of 2
+  // or more. Other lanes, and with exact NaN handling NaN operands of FRSQRTS
+  // (halving quiets an sNaN `a` first, changing which NaN wins), take the
+  // exact path before any host FP operation runs. FRECPS keeps ARM's NaN
+  // selection: its addend is never NaN.
+  //
+  // enable_fast_estimate: FRECPE/FRSQRTE as the host's full-precision
+  // reciprocal and reciprocal square root. Zero, infinity, negative and NaN
+  // inputs match ARM's results (and DZC/IOC); ordinary results are more
+  // accurate than ARM's 8-bit estimate, so their bits differ, and FPSR may
+  // additionally show IXC (and UFC/OFC near the range limits).
+  bool NativeReciprocal(const Node& n, A::Label* slow) {
+    if (!params_.enable_native_fp ||
+        !NativeReciprocalShape(n, params_.enable_native_fp_step, params_.enable_fast_estimate))
+      return false;
+    const auto& f = n.fp;
+    const auto op = f.operation;
+    const bool step = op == FpOperation::kRecps || op == FpOperation::kRsqrts;
+    const bool rsqrt = op == FpOperation::kRsqrts || op == FpOperation::kRsqrte;
+    const bool single = n.width == 32;
+    const bool vector = f.lanes > 1;
+    const bool half_vector = vector && f.lanes * n.width == 64;
+    BranchIfSpecialFpcr(n, slow);
+    EnsureFpEnvironment(n.fpcr_in);
+    V a = VectorInput(n.inputs[0], A::vr0);
+    V b = step ? VectorInput(n.inputs[1], A::vr1) : a;
+    if (half_vector) {
+      // ARM ignores the upper 64 bits. Steps clear them (0 * 0 + c raises
+      // nothing); estimates repeat the low half, whose flags are the guest's
+      // anyway, since a reciprocal of zero raises DZC.
+      if (step) {
+        as_.VbsllV(A::vr0, a, 8);
+        as_.VbsrlV(A::vr0, A::vr0, 8);
+      } else {
+        as_.VreplveiD(A::vr0, a, 0);
+      }
+      if (step) {
+        as_.VbsllV(A::vr1, b, 8);
+        as_.VbsrlV(A::vr1, A::vr1, 8);
+        b = A::vr1;
+      }
+      a = A::vr0;
+    }
+    if (!step) {
+      const V d = vector && !half_vector ? VectorResult(n.output, A::vr3) : A::vr3;
+      if (vector)
+        rsqrt ? (single ? as_.VfrsqrtS(d, a) : as_.VfrsqrtD(d, a))
+              : (single ? as_.VfrecipS(d, a) : as_.VfrecipD(d, a));
+      else
+        rsqrt ? (single ? as_.FrsqrtS(d, a) : as_.FrsqrtD(d, a))
+              : (single ? as_.FrecipS(d, a) : as_.FrecipD(d, a));
+      if (!lazy_fpsr_ && plan_.locations[n.fpsr_out]) as_.Movfcsr2gr(A::t1);
+      NativeFloatResult(n, d, vector, half_vector, false);
+      return true;
+    }
+    {
+      // vr2 = lanes needing the exact path. FCLASS bits: 2 -inf, 5 -0,
+      // 6 +inf, 9 +0. After c |= c >> 4 bit 2 means infinite and bit 5
+      // zero; 0 * infinity is bit 2 of c & c >> 3 for the operands' union.
+      single ? as_.VfclassS(A::vr2, a) : as_.VfclassD(A::vr2, a);
+      single ? as_.VfclassS(A::vr4, b) : as_.VfclassD(A::vr4, b);
+      as_.VorV(A::vr2, A::vr2, A::vr4);
+      as_.VsrliW(A::vr4, A::vr2, 4);
+      as_.VorV(A::vr2, A::vr2, A::vr4);
+      as_.VsrliW(A::vr4, A::vr2, 3);
+      as_.VandV(A::vr2, A::vr2, A::vr4);
+      as_.VandiB(A::vr2, A::vr2, 4);
+      if (op == FpOperation::kRsqrts) {
+        // Nonzero `a` with a biased exponent below 2 (vr3 is free until the
+        // result is computed).
+        if (single) {
+          as_.VslliW(A::vr4, a, 1);
+          as_.VseqiW(A::vr3, A::vr4, 0);
+          as_.VsrliW(A::vr4, A::vr4, 24);
+          as_.VsltiWu(A::vr4, A::vr4, 2);
+        } else {
+          as_.VslliD(A::vr4, a, 1);
+          as_.VseqiD(A::vr3, A::vr4, 0);
+          as_.VsrliD(A::vr4, A::vr4, 53);
+          as_.VsltiDu(A::vr4, A::vr4, 2);
+        }
+        as_.VandnV(A::vr4, A::vr3, A::vr4);
+        as_.VorV(A::vr2, A::vr2, A::vr4);
+        if (!params_.enable_fast_nan && vector) {
+          single ? as_.VfcmpCunS(A::vr4, a, b) : as_.VfcmpCunD(A::vr4, a, b);
+          as_.VorV(A::vr2, A::vr2, A::vr4);
+        }
+      }
+      if (vector) {
+        // Cleared upper lanes of a 64-bit vector are +0 and pass.
+        as_.VsetnezV(0, A::vr2);
+        as_.Movcf2gr(A::t0, 0);
+      } else {
+        // Scalars: only lane 0 counts (FCLASS raises nothing for the rest).
+        as_.Movfr2grD(A::t0, A::vr2);
+        if (single) as_.BstrpickD(A::t0, A::t0, 31, 0);
+        if (op == FpOperation::kRsqrts && !params_.enable_fast_nan) {
+          single ? as_.FcmpCunS(a, b) : as_.FcmpCunD(a, b);
+          as_.Movcf2gr(A::t1);
+          as_.Or(A::t0, A::t0, A::t1);
+        }
+      }
+      as_.Bnez(A::t0, *slow);
+    }
+    // vr4 = -a (then -a/2 for FRSQRTS), vr2 = the addend.
+    single ? as_.VbitreviW(A::vr4, a, 31) : as_.VbitreviD(A::vr4, a, 63);
+    const uint64_t addend = op == FpOperation::kRsqrts
+                                ? (single ? 0x3fc00000u : 0x3ff8000000000000ull)
+                                : (single ? 0x40000000u : 0x4000000000000000ull);
+    as_.LiOptimized(A::t0, addend);
+    single ? as_.Vreplgr2vrW(A::vr2, A::t0) : as_.Vreplgr2vrD(A::vr2, A::t0);
+    if (op == FpOperation::kRsqrts) {
+      // `a` is dead from here on; vr0 is at most its scratch copy.
+      as_.LiOptimized(A::t0, single ? 0x3f000000u : 0x3fe0000000000000ull);
+      single ? as_.Vreplgr2vrW(A::vr0, A::t0) : as_.Vreplgr2vrD(A::vr0, A::t0);
+      vector ? (single ? as_.VfmulS(A::vr4, A::vr4, A::vr0) : as_.VfmulD(A::vr4, A::vr4, A::vr0))
+             : (single ? as_.FmulS(A::vr4, A::vr4, A::vr0) : as_.FmulD(A::vr4, A::vr4, A::vr0));
+    }
+    // Every guard has run; a full vector result may target its register.
+    const V d = vector && !half_vector ? VectorResult(n.output, A::vr3) : A::vr3;
+    vector ? (single ? as_.VfmaddS(d, A::vr4, b, A::vr2) : as_.VfmaddD(d, A::vr4, b, A::vr2))
+           : (single ? as_.FmaddS(d, A::vr4, b, A::vr2) : as_.FmaddD(d, A::vr4, b, A::vr2));
+    if (!lazy_fpsr_ && plan_.locations[n.fpsr_out]) as_.Movfcsr2gr(A::t1);
+    NativeFloatResult(n, d, vector, half_vector, false);
     return true;
   }
   void Float(const Node& n, const Block& block) {
@@ -3809,7 +3961,8 @@ class Emitter {
     auto* special = special_fallback_ ? as_.MakeLabel() : nullptr;
     special_fpcr_target_ = special;
     const bool native = NativeCompare(n, slow) || NativeConvert(n, slow) ||
-                        NativePairwise(n, slow) || NativeFloat(n, slow);
+                        NativePairwise(n, slow) || NativeFloat(n, slow) ||
+                        NativeReciprocal(n, slow);
     special_fpcr_target_ = nullptr;
     if (native && special) {
       FpSpecialSite site{&n, special, slow, done};

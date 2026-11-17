@@ -178,6 +178,16 @@ struct LiteTranslateParams {
   // the addend's NaN, also for inf*0+qNaN; the host may not). Non-NM
   // FMAX/FMIN keep their exact NaN handling, which differs in value.
   bool enable_fast_nan = false;
+  // berberis.native_fp_step: native FRECPS (2 - a*b) and FRSQRTS ((3 - a*b)/2)
+  // with ARM's single rounding. Lanes ARM treats specially (0 * infinity) and
+  // FRSQRTS multiplicands that cannot be halved exactly take the exact path,
+  // as do NaN operands of FRSQRTS unless enable_fast_nan. Exact otherwise.
+  bool enable_native_fp_step = false;
+  // berberis.fast_estimate: FRECPE/FRSQRTE return the host's full-precision
+  // 1/x and 1/sqrt(x) (LoongArch has no 8-bit estimate in the base ISA)
+  // instead of ARM's table estimate. Special inputs give ARM's results; FPSR
+  // may also show IXC, and UFC for results in the subnormal range.
+  bool enable_fast_estimate = false;
   // Not serialized. Receives the [begin, end) guest ranges that were inlined;
   // the caller publishes them as code dependencies of the translation, so
   // invalidating them also invalidates it. Set only on the foreground JIT

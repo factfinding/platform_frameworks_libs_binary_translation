@@ -1262,6 +1262,35 @@ class Assembler : public AssemblerBase {
   void VfsqrtD(SimdRegister vd, SimdRegister vj) {
     Emit32(0x729ce800 | EncodeVd(vd) | EncodeVj(vj));
   }
+  // Full-precision 1/x and 1/sqrt(x) (not the LA v1.1 estimates vfrecipe/vfrsqrte).
+  void VfrecipS(SimdRegister vd, SimdRegister vj) {
+    Emit32(0x729cf400 | EncodeVd(vd) | EncodeVj(vj));
+  }
+  void VfrecipD(SimdRegister vd, SimdRegister vj) {
+    Emit32(0x729cf800 | EncodeVd(vd) | EncodeVj(vj));
+  }
+  void VfrsqrtS(SimdRegister vd, SimdRegister vj) {
+    Emit32(0x729d0400 | EncodeVd(vd) | EncodeVj(vj));
+  }
+  void VfrsqrtD(SimdRegister vd, SimdRegister vj) {
+    Emit32(0x729d0800 | EncodeVd(vd) | EncodeVj(vj));
+  }
+  void FrecipS(SimdRegister fd, SimdRegister fj) {
+    Emit32(0x01145400 | EncodeVd(fd) | EncodeVj(fj));
+  }
+  void FrecipD(SimdRegister fd, SimdRegister fj) {
+    Emit32(0x01145800 | EncodeVd(fd) | EncodeVj(fj));
+  }
+  void FrsqrtS(SimdRegister fd, SimdRegister fj) {
+    Emit32(0x01146400 | EncodeVd(fd) | EncodeVj(fj));
+  }
+  void FrsqrtD(SimdRegister fd, SimdRegister fj) {
+    Emit32(0x01146800 | EncodeVd(fd) | EncodeVj(fj));
+  }
+  // vd = vk & ~vj.
+  void VandnV(SimdRegister vd, SimdRegister vj, SimdRegister vk) {
+    Emit32(0x7128'0000 | EncodeVk(vk) | EncodeVj(vj) | EncodeVd(vd));
+  }
   void VfrintS(SimdRegister vd, SimdRegister vj) {
     Emit32(0x729d3400 | EncodeVd(vd) | EncodeVj(vj));
   }

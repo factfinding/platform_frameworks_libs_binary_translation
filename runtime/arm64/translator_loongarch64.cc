@@ -94,6 +94,8 @@ bool g_call_inlining_enabled = false;
 // Effective NativeFz() of every generated region.
 bool g_native_fz_enabled = false;
 bool g_fz_guard_sharing_enabled = false;
+bool g_native_fp_step_enabled = false;
+bool g_fast_estimate = false;
 bool g_memory_ir_enabled = true;
 bool g_address_folding_enabled = true;
 bool g_forward_links_enabled = true;
@@ -430,6 +432,21 @@ void UpdateIntegerIRMode() {
     if (app_config.get() && *app_config.get()) fast_nan = app_config.get();
   }
   g_fast_nan = !fast_nan || !*fast_nan || strcmp(fast_nan, "1") == 0;
+  // berberis.native_fp_step: exact, so off by default like other new lowerings.
+  static ConfigStr step_config("BERBERIS_NATIVE_FP_STEP", "berberis.native_fp_step");
+  const char* step = step_config.get();
+  g_native_fp_step_enabled = g_native_fp_enabled && step && strcmp(step, "1") == 0;
+  // berberis.fast_estimate: inexact like fz_ignore and fast_nan, with the same
+  // default (unset or empty means on) and per-app lookup.
+  static ConfigStr estimate_config("BERBERIS_FAST_ESTIMATE", "berberis.fast_estimate");
+  const char* estimate = estimate_config.get();
+  if (const char* package = GetAppPackageName()) {
+    std::string key = std::string("berberis.fast_estimate.") + package;
+    for (char& c : key) c = (c >= 'A' && c <= 'Z') ? char(c - 'A' + 'a') : c;
+    ConfigStr app_config("BERBERIS_FAST_ESTIMATE", key.c_str());
+    if (app_config.get() && *app_config.get()) estimate = app_config.get();
+  }
+  g_fast_estimate = !estimate || !*estimate || strcmp(estimate, "1") == 0;
   // Generated code and trampolines must agree before any region runs.
   berberis_chained_fp_mode = g_chained_fp_mode_enabled
                                  ? kChainedFpModeOn |
@@ -501,6 +518,8 @@ LiteTranslateParams OptimizedCodegenParams() {
   params.enable_fz_guard_sharing = g_fz_guard_sharing_enabled;
   params.enable_fz_ignore = g_fz_ignore;
   params.enable_fast_nan = g_fast_nan;
+  params.enable_native_fp_step = g_native_fp_step_enabled;
+  params.enable_fast_estimate = g_fast_estimate;
   params.enable_memory_ir = g_memory_ir_enabled;
   params.enable_address_folding = g_address_folding_enabled;
   params.enable_forward_links = g_forward_links_enabled;
