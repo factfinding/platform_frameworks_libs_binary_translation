@@ -611,7 +611,7 @@ class Interpreter {
         break;
       }
       case Decoder::SystemReg::kFpcr:
-        state_->cpu.cached_fpcr = EffectiveFpcr(value, g_fz_ignore);
+        state_->cpu.cached_fpcr = EffectiveFpcr(value, g_fz_ignore, g_fast_nan);
         // Mirror the ARM FPCR rounding-mode and flush-to-zero bits into the
         // host x86 MXCSR so subsequent interpreted FP ops observe the guest-
         // requested rounding mode and denormal behaviour. ARM RMode at

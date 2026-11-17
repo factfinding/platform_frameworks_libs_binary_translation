@@ -3696,7 +3696,8 @@ class Emitter {
     }
     V a = in[0], b = in[1], c = in[2];
     // Documented deviations go to the exact path before anything is written.
-    if (op == FpOperation::kMax || op == FpOperation::kMin || fused) {
+    // enable_fast_nan accepts the host NaN of an FMA with a NaN addend.
+    if (op == FpOperation::kMax || op == FpOperation::kMin || (fused && !params_.enable_fast_nan)) {
       const V x = fused ? c : a, y = fused ? c : b;
       if (vector) {
         if (single)
@@ -4278,12 +4279,18 @@ class Emitter {
     if (n.op == Op::kWriteFpcr || n.op == Op::kWriteFpsr) {
       Read(*plan_.locations[n.inputs[0]], dst);
       if (n.op == Op::kWriteFpcr) {
-        // EffectiveFpcr(): RES0 bit 31 holds an ignored FZ, never guest data.
-        as_.BstrinsD(dst, A::zero, 31, 31);
+        // EffectiveFpcr(): RES0 bits 31 and 30 hold an ignored FZ and DN,
+        // never guest data.
+        as_.BstrinsD(dst, A::zero, 31, 30);
         if (params_.enable_fz_ignore) {
           as_.BstrpickD(A::t1, dst, 24, 24);
           as_.BstrinsD(dst, A::zero, 24, 24);
           as_.BstrinsD(dst, A::t1, 31, 31);
+        }
+        if (params_.enable_fast_nan) {
+          as_.BstrpickD(A::t1, dst, 25, 25);
+          as_.BstrinsD(dst, A::zero, 25, 25);
+          as_.BstrinsD(dst, A::t1, 30, 30);
         }
       }
       // Later native FP operations test the flag for this new FPCR value.

@@ -86,7 +86,7 @@ class GuestContext {
     if (fpsimd->head.magic == FPSIMD_MAGIC && fpsimd->head.size == sizeof(Guest_fpsimd_context)) {
       memcpy(cpu->v, fpsimd->vregs, sizeof(fpsimd->vregs));
       cpu->emulated_fpsr = fpsimd->fpsr;
-      cpu->cached_fpcr = EffectiveFpcr(fpsimd->fpcr, g_fz_ignore);
+      cpu->cached_fpcr = EffectiveFpcr(fpsimd->fpcr, g_fz_ignore, g_fast_nan);
     }
   }
 

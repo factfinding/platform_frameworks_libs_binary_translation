@@ -420,6 +420,16 @@ void UpdateIntegerIRMode() {
   // Like other translators on hosts without flush-to-zero, FZ is recorded but
   // not applied by default; "0" restores the exact (slower) emulation.
   g_fz_ignore = !fz_ignore || !*fz_ignore || strcmp(fz_ignore, "1") == 0;
+  // berberis.fast_nan: same default and per-app lookup.
+  static ConfigStr fast_nan_config("BERBERIS_FAST_NAN", "berberis.fast_nan");
+  const char* fast_nan = fast_nan_config.get();
+  if (const char* package = GetAppPackageName()) {
+    std::string key = std::string("berberis.fast_nan.") + package;
+    for (char& c : key) c = (c >= 'A' && c <= 'Z') ? char(c - 'A' + 'a') : c;
+    ConfigStr app_config("BERBERIS_FAST_NAN", key.c_str());
+    if (app_config.get() && *app_config.get()) fast_nan = app_config.get();
+  }
+  g_fast_nan = !fast_nan || !*fast_nan || strcmp(fast_nan, "1") == 0;
   // Generated code and trampolines must agree before any region runs.
   berberis_chained_fp_mode = g_chained_fp_mode_enabled
                                  ? kChainedFpModeOn |
@@ -490,6 +500,7 @@ LiteTranslateParams OptimizedCodegenParams() {
   params.enable_native_fz = g_native_fz_enabled;
   params.enable_fz_guard_sharing = g_fz_guard_sharing_enabled;
   params.enable_fz_ignore = g_fz_ignore;
+  params.enable_fast_nan = g_fast_nan;
   params.enable_memory_ir = g_memory_ir_enabled;
   params.enable_address_folding = g_address_folding_enabled;
   params.enable_forward_links = g_forward_links_enabled;

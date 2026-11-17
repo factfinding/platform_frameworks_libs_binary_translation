@@ -664,7 +664,7 @@ struct Block {
   uint64_t runtime_pc = 0;
 };
 struct Region {
-  static constexpr uint32_t kSemanticVersion = 63;
+  static constexpr uint32_t kSemanticVersion = 64;
   uint64_t source_begin = 0, source_end = 0;
   std::vector<uint32_t> source;  // Own immutable dependencies; no caller buffer lifetime.
   std::vector<Value> values;

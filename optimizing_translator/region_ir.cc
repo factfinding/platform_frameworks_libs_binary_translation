@@ -1468,10 +1468,13 @@ BuildResult BuildArm64Region(std::span<const uint32_t> words,
       } else if (d.kind == Kind::kFpRead) {
         result = imm(Op::kAnd, state[d.opcode ? kFpsrSlot : kFpcrSlot], UINT32_MAX);
         if (!d.opcode) {
-          // ArchitecturalFpcr(): an ignored FZ in RES0 bit 31 reads as FZ.
-          const ValueId ignored = raw(Op::kLsr, result, constant(31, at));
-          const ValueId kept = imm(Op::kAnd, result, 0x7fffffff);
-          result = raw(Op::kOr, kept, raw(Op::kShl, ignored, constant(24, at)));
+          // ArchitecturalFpcr(): an ignored FZ in RES0 bit 31 reads as FZ,
+          // an ignored DN in bit 30 as DN.
+          const ValueId fz = raw(Op::kLsr, result, constant(31, at));
+          const ValueId dn = imm(Op::kAnd, raw(Op::kLsr, result, constant(30, at)), 1);
+          const ValueId kept = imm(Op::kAnd, result, 0x3fffffff);
+          result = raw(Op::kOr, kept, raw(Op::kShl, fz, constant(24, at)));
+          result = raw(Op::kOr, result, raw(Op::kShl, dn, constant(25, at)));
         }
       } else if (d.kind == Kind::kFpSelect) {
         auto extract = [&](unsigned reg) {

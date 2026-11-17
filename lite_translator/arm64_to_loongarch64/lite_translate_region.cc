@@ -976,6 +976,7 @@ class LiteTranslator {
     deferred_fpsr_ = context && DeferredFpsrFlags(*context);
     native_fz_ = context && NativeFz(*context);
     fz_ignore_ = context && context->enable_fz_ignore;
+    fast_nan_ = context && context->enable_fast_nan;
     if (enable_lbt) {
       // HWCAP includes kernel support for saving/restoring LBT state. Do not
       // infer support from the CPU model or emit LBT on an unsupported host.
@@ -3024,12 +3025,18 @@ class LiteTranslator {
         }
         LoadXOrZero(rt, Assembler::t0);
         if (!(insn & 32)) {
-          // EffectiveFpcr(): RES0 bit 31 holds an ignored FZ, never guest data.
-          as_.BstrinsD(Assembler::t0, Assembler::zero, 31, 31);
+          // EffectiveFpcr(): RES0 bits 31 and 30 hold an ignored FZ and DN,
+          // never guest data.
+          as_.BstrinsD(Assembler::t0, Assembler::zero, 31, 30);
           if (fz_ignore_) {
             as_.BstrpickD(Assembler::t1, Assembler::t0, 24, 24);
             as_.BstrinsD(Assembler::t0, Assembler::zero, 24, 24);
             as_.BstrinsD(Assembler::t0, Assembler::t1, 31, 31);
+          }
+          if (fast_nan_) {
+            as_.BstrpickD(Assembler::t1, Assembler::t0, 25, 25);
+            as_.BstrinsD(Assembler::t0, Assembler::zero, 25, 25);
+            as_.BstrinsD(Assembler::t0, Assembler::t1, 30, 30);
           }
         }
         as_.StW(Assembler::t0,
@@ -6844,11 +6851,15 @@ class LiteTranslator {
     switch (insn & 0xffffffe0u) {
       case 0xd53b4400u:  // MRS FPCR
         as_.LdWU(Assembler::t0, Assembler::s8, offsetof(ThreadState, cpu.cached_fpcr));
-        // ArchitecturalFpcr(): an ignored FZ in bit 31 reads as FZ.
+        // ArchitecturalFpcr(): an ignored FZ in bit 31 reads as FZ, an
+        // ignored DN in bit 30 as DN.
         as_.BstrpickD(Assembler::t1, Assembler::t0, 31, 31);
-        as_.BstrinsD(Assembler::t0, Assembler::zero, 31, 31);
         as_.SlliD(Assembler::t1, Assembler::t1, 24);
         as_.Or(Assembler::t0, Assembler::t0, Assembler::t1);
+        as_.BstrpickD(Assembler::t1, Assembler::t0, 30, 30);
+        as_.SlliD(Assembler::t1, Assembler::t1, 25);
+        as_.Or(Assembler::t0, Assembler::t0, Assembler::t1);
+        as_.BstrinsD(Assembler::t0, Assembler::zero, 31, 30);
         StoreXOrDiscard(rd, Assembler::t0);
         return true;
       case 0xd53b4420u:  // MRS FPSR; guest flags exclude ambient host exceptions.
@@ -11019,6 +11030,8 @@ class LiteTranslator {
   bool native_fz_ = false;
   // enable_fz_ignore: MSR FPCR records FZ in bit 31 (EffectiveFpcr).
   bool fz_ignore_ = false;
+  // enable_fast_nan: MSR FPCR records DN in bit 30 (EffectiveFpcr).
+  bool fast_nan_ = false;
   bool lbt_arm_ = false;
   bool lbt_x86_ = false;
   bool lbt_flag_spans_ = false;

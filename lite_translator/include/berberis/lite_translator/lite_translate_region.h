@@ -172,6 +172,12 @@ struct LiteTranslateParams {
   // (EffectiveFpcr), so FZ is recorded but no tier flushes. MRS FPCR always
   // shows bit 31 as FZ again (ArchitecturalFpcr), whatever this setting.
   bool enable_fz_ignore = false;
+  // berberis.fast_nan: NaN results may differ from Arm's in payload and IOC
+  // only. MSR FPCR stores DN in RES0 bit 30 (EffectiveFpcr), so no tier
+  // applies Default NaN; native FMA skips its NaN-addend guard (Arm returns
+  // the addend's NaN, also for inf*0+qNaN; the host may not). Non-NM
+  // FMAX/FMIN keep their exact NaN handling, which differs in value.
+  bool enable_fast_nan = false;
   // Not serialized. Receives the [begin, end) guest ranges that were inlined;
   // the caller publishes them as code dependencies of the translation, so
   // invalidating them also invalidates it. Set only on the foreground JIT

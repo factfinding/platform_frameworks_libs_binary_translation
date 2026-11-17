@@ -115,7 +115,10 @@ TEST_F(SystemBoundaryTest, FpControlAllRegistersAndZeroRegister) {
       const auto before = state_->cpu;
       Run(&word, 1);
       const auto actual = (op & 32) ? state_->cpu.emulated_fpsr : state_->cpu.cached_fpcr;
-      EXPECT_EQ(actual, rt == 31 ? 0 : uint32_t(before.x[rt]));
+      // FPCR RES0 bits 31 and 30 hold an ignored FZ/DN (EffectiveFpcr), so a
+      // guest write never stores them, as RES0 bits read as zero on hardware.
+      const uint32_t written = rt == 31 ? 0 : uint32_t(before.x[rt]);
+      EXPECT_EQ(actual, (op & 32) ? written : written & ~(kFpcrIgnoredFz | kFpcrIgnoredDn));
       EXPECT_EQ(memcmp(state_->cpu.x, before.x, sizeof(before.x)), 0);
     }
 }

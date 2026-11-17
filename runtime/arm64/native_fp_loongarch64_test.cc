@@ -211,7 +211,8 @@ size_t CompileWords(const std::vector<uint32_t>& body,
                     bool native_fz = false,
                     bool fz_guard_sharing = false,
                     bool fz_ignore = false,
-                    bool unified = true) {
+                    bool unified = true,
+                    bool fast_nan = false) {
   InitHostEntries();
   words = body;
   for (unsigned i = 0; i < 3; ++i) words.push_back(0xd503201f);
@@ -233,6 +234,7 @@ size_t CompileWords(const std::vector<uint32_t>& body,
   p.enable_native_fz = native_fz;
   p.enable_fz_guard_sharing = fz_guard_sharing;
   p.enable_fz_ignore = fz_ignore;
+  p.enable_fast_nan = fast_nan;
   // Shared-helper sharing depends on process history (first sighting stays
   // local), which would bias the size comparison by compile order.
   p.enable_shared_fp_helpers = false;
@@ -824,6 +826,131 @@ TEST(NativeFpTest, FzIgnoreFpcrEncoding) {
   for (uint32_t fpcr : {0u, 0x01000000u, 0x03c00000u, 0x00400000u, 0x02000000u, 0x01000001u})
     for (bool ignore : {false, true})
       EXPECT_EQ(ArchitecturalFpcr(EffectiveFpcr(fpcr, ignore)), fpcr) << std::hex << fpcr;
+  // berberis.fast_nan keeps DN in RES0 bit 30.
+  EXPECT_EQ(EffectiveFpcr(0x02000000, false, true), 0x40000000u);
+  EXPECT_EQ(EffectiveFpcr(0x03400000, true, true), 0xc0400000u);
+  EXPECT_EQ(EffectiveFpcr(0x03000000, true, false), 0x82000000u);
+  EXPECT_EQ(EffectiveFpcr(0xc0000000, false, false), 0u);
+  for (uint32_t fpcr : {0u, 0x02000000u, 0x03000000u, 0x03c00000u, 0x02000002u})
+    for (bool fz : {false, true})
+      for (bool dn : {false, true})
+        EXPECT_EQ(ArchitecturalFpcr(EffectiveFpcr(fpcr, fz, dn)), fpcr) << std::hex << fpcr;
+}
+
+// berberis.fast_nan with fz_ignore: MSR FPCR of DN and FZ|DN runs FP code
+// exactly as with both clear (NaN results included, since the ordinary path
+// propagates like Arm without DN), and MRS FPCR returns what was written.
+TEST(NativeFpTest, FastNanRunsDnAsOrdinaryFpcr) {
+  // msr fpcr,x1; fadd v4.4s,v1,v2; fmul d5,d1,d2; fdiv s6,s1,s2; mrs x3,fpcr
+  const std::vector<uint32_t> words_in = {0xd51b4401, 0x4e22d424, 0x1e620825, 0x1e221826, 0xd53b4403};
+  constexpr uint32_t kFpcr[] = {0x02000000, 0x03000000, 0x03400000, 0x02c00000, 0, 0x01000000};
+  for (bool unified : {true, false}) {
+    SCOPED_TRACE(testing::Message() << "unified " << unified);
+    MachineCode fast_code, reference_code;
+    std::vector<uint32_t> fast_words, reference_words;
+    CompileWords(words_in, unified, true, fast_code, fast_words, true, true, true, true, true, true,
+                 true, false, unified, false, true, unified, true);
+    CompileWords(words_in, unified, true, reference_code, reference_words, true, true, true, true,
+                 true, true, true, false, unified, false, false, unified, false);
+    ScopedExecRegion fast(&fast_code), reference(&reference_code);
+    g_rng = 0xFA57 ^ unified;
+    for (unsigned i = 0; i < 20000; ++i) {
+      const uint32_t fpcr = kFpcr[i % std::size(kFpcr)];
+      ThreadState expected{}, actual{};
+      for (unsigned reg = 0; reg < 8; ++reg) expected.cpu.v[reg] = Vector(reg != 5);
+      expected.cpu.flags = 0xb;
+      expected.cpu.emulated_fpsr = (i & 1) ? 0x08000010u : 0;
+      actual.cpu = expected.cpu;
+      expected.cpu.x[1] = fpcr & ~(kFpcrFz | kFpcrDn);
+      actual.cpu.x[1] = fpcr;
+      {
+        ScopedTrampolineMode on(kChainedFpModeOn);
+        Execute(reference.GetHostCodeAddr(), reference_words, expected);
+        Execute(fast.GetHostCodeAddr(), fast_words, actual);
+      }
+      for (unsigned reg = 0; reg < 8; ++reg)
+        ASSERT_TRUE(actual.cpu.v[reg] == expected.cpu.v[reg])
+            << "v" << reg << std::hex << " fpcr=" << fpcr << std::dec << " sample " << i;
+      ASSERT_EQ(actual.cpu.emulated_fpsr, expected.cpu.emulated_fpsr) << std::hex << fpcr;
+      ASSERT_EQ(actual.cpu.x[3], fpcr) << "MRS FPCR, sample " << i;
+      ASSERT_EQ(actual.cpu.cached_fpcr, EffectiveFpcr(fpcr, true, true));
+    }
+  }
+}
+
+bool IsNanLane(__uint128_t v, unsigned width, unsigned lane) {
+  const uint64_t bits = width == 32 ? uint64_t(v >> (32 * lane)) & 0xffffffffu : uint64_t(v >> (64 * lane));
+  return width == 32 ? (bits & 0x7fffffffu) > 0x7f800000u : (bits & ~(1ull << 63)) > 0x7ff0000000000000ull;
+}
+
+// berberis.fast_nan drops the FMA NaN-addend guard: every non-NaN result
+// stays bit-identical to the exact path, NaN results stay NaN (payload may
+// differ), and FPSR may differ only in IOC (and the documented UFC).
+TEST(NativeFpTest, FastNanFmaDiffersOnlyInNan) {
+  struct Form {
+    const char* name;
+    uint32_t word;
+    unsigned width, lanes;
+  };
+  constexpr Form kFma[] = {
+      {"fmadd s", 0x1f020c20, 32, 1},  {"fmadd d", 0x1f420c20, 64, 1},
+      {"fmsub s", 0x1f028c20, 32, 1},  {"fnmadd d", 0x1f620c20, 64, 1},
+      {"fmla 4s", 0x4e22cc20, 32, 4},  {"fmla 2d", 0x4e62cc20, 64, 2},
+      {"fmla 2s", 0x0e22cc20, 32, 2},  {"fmla 4s[1]", 0x4fa21020, 32, 4},
+      {"fmls 4s", 0x4ea2cc20, 32, 4},
+  };
+  constexpr uint32_t kFpcr[] = {0, 0x00400000, 0x00800000, 0x00c00000};
+  size_t fast_bytes = 0, guarded_bytes = 0;
+  uint64_t nan_lanes = 0;
+  for (const auto& form : kFma) {
+    SCOPED_TRACE(form.name);
+    MachineCode fast_code, guarded_code, exact_code;
+    std::vector<uint32_t> fast_words, guarded_words, exact_words;
+    fast_bytes += CompileWords({form.word}, true, true, fast_code, fast_words, true, true, true,
+                               true, true, true, true, false, true, false, true, true, true);
+    guarded_bytes += CompileWords({form.word}, true, true, guarded_code, guarded_words, true, true,
+                                  true, true, true, true, true, false, true, false, true, true, false);
+    CompileWords({form.word}, false, false, exact_code, exact_words);
+    ScopedExecRegion fast(&fast_code), exact(&exact_code);
+    g_rng = 0xFA5E ^ form.word;
+    for (uint32_t fpcr : kFpcr) {
+      for (unsigned i = 0; i < 4096; ++i) {
+        ThreadState expected{}, actual{};
+        for (unsigned reg = 0; reg < 4; ++reg) expected.cpu.v[reg] = Vector(form.width == 32);
+        expected.cpu.flags = 0xb;
+        expected.cpu.cached_fpcr = fpcr;
+        expected.cpu.emulated_fpsr = (i & 1) ? 0x08000010u : 0;
+        actual.cpu = expected.cpu;
+        {
+          ScopedTrampolineMode off(0);
+          Execute(exact.GetHostCodeAddr(), exact_words, expected);
+        }
+        {
+          ScopedTrampolineMode on(kChainedFpModeOn);
+          Execute(fast.GetHostCodeAddr(), fast_words, actual);
+        }
+        for (unsigned lane = 0; lane < 128 / form.width; ++lane) {
+          const __uint128_t mask = form.width == 32 ? __uint128_t(0xffffffffu) << (32 * lane)
+                                                    : __uint128_t(~0ull) << (64 * lane);
+          if (lane < form.lanes && IsNanLane(expected.cpu.v[0], form.width, lane)) {
+            ++nan_lanes;
+            ASSERT_TRUE(IsNanLane(actual.cpu.v[0], form.width, lane))
+                << "lane " << lane << " fpcr=" << std::hex << fpcr << " sample " << std::dec << i;
+          } else {
+            ASSERT_TRUE((actual.cpu.v[0] & mask) == (expected.cpu.v[0] & mask))
+                << "lane " << lane << " fpcr=" << std::hex << fpcr << " sample " << std::dec << i;
+          }
+        }
+        for (unsigned reg = 1; reg < 4; ++reg) ASSERT_TRUE(actual.cpu.v[reg] == expected.cpu.v[reg]);
+        ASSERT_EQ((actual.cpu.emulated_fpsr ^ expected.cpu.emulated_fpsr) & ~0x9u, 0u)
+            << std::hex << "exact=" << expected.cpu.emulated_fpsr << " fast=" << actual.cpu.emulated_fpsr;
+      }
+    }
+  }
+  EXPECT_GT(nan_lanes, 1000u);
+  EXPECT_LT(fast_bytes, guarded_bytes);
+  printf("FAST_NAN fma bytes fast=%zu guarded=%zu nan_lanes=%llu\n", fast_bytes, guarded_bytes,
+         (unsigned long long)nan_lanes);
 }
 
 // With enable_fz_ignore, MSR FPCR of an FZ value runs later FP code exactly as
@@ -1139,16 +1266,20 @@ class HostFcsrModeListener : public ::testing::EmptyTestEventListener {
   void OnTestStart(const ::testing::TestInfo&) override {
     saved_mode_ = berberis_chained_fp_mode;
     berberis_chained_fp_mode = 0;
-    // Likewise berberis.fz_ignore, which C++ FPCR writers (the interpreter,
-    // signal return) follow: tests expect architectural FZ unless they opt in.
+    // Likewise berberis.fz_ignore and fast_nan, which C++ FPCR writers (the
+    // interpreter, signal return) follow: tests expect architectural FZ/DN.
     saved_fz_ignore_ = g_fz_ignore;
     g_fz_ignore = false;
+    saved_fast_nan_ = g_fast_nan;
+    g_fast_nan = false;
   }
   uint8_t saved_mode_ = 0;
   bool saved_fz_ignore_ = false;
+  bool saved_fast_nan_ = false;
   void OnTestEnd(const ::testing::TestInfo& info) override {
     berberis_chained_fp_mode = saved_mode_;
     g_fz_ignore = saved_fz_ignore_;
+    g_fast_nan = saved_fast_nan_;
     uint32_t fcsr;
     asm volatile("movfcsr2gr %0, $fcsr0" : "=r"(fcsr));
     if ((fcsr & 0x31f) == 0) return;
@@ -1177,6 +1308,7 @@ TEST(NativeFpTest, DisabledByDefaultAndKeyedSeparately) {
   EXPECT_FALSE(p.enable_native_fz);
   EXPECT_FALSE(p.enable_fz_guard_sharing);
   EXPECT_FALSE(p.enable_fz_ignore);
+  EXPECT_FALSE(p.enable_fast_nan);
   // The trampoline flag itself follows the process configuration (device
   // properties included) once any test initializes the runtime.
   EXPECT_FALSE(kChainedFpModeDefault);
@@ -1194,14 +1326,17 @@ TEST(NativeFpTest, DisabledByDefaultAndKeyedSeparately) {
     q.*member = false;
     EXPECT_FALSE(DeferredFpsrFlags(q));
   }
-  bool deferred_keyed = false, fz_keyed = false, sharing_keyed = false, ignore_keyed = false;
+  bool deferred_keyed = false, fz_keyed = false, sharing_keyed = false, ignore_keyed = false,
+       nan_keyed = false;
   for (auto member : kLiteCodegenOptions) {
     deferred_keyed |= member == &LiteTranslateParams::enable_deferred_fpsr_flags;
     fz_keyed |= member == &LiteTranslateParams::enable_native_fz;
     sharing_keyed |= member == &LiteTranslateParams::enable_fz_guard_sharing;
     ignore_keyed |= member == &LiteTranslateParams::enable_fz_ignore;
+    nan_keyed |= member == &LiteTranslateParams::enable_fast_nan;
   }
   EXPECT_TRUE(ignore_keyed);
+  EXPECT_TRUE(nan_keyed);
   EXPECT_TRUE(deferred_keyed);
   EXPECT_TRUE(fz_keyed);
   EXPECT_TRUE(sharing_keyed);

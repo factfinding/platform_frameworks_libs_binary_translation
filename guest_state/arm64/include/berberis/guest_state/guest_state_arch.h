@@ -80,24 +80,33 @@ struct ThreadState {
 #endif
 };
 
-// berberis.fz_ignore: like other translators on hosts without a flush-to-zero
-// mode, FPCR.FZ written by the guest is recorded but takes no effect. The
-// guest write keeps FZ out of cpu.cached_fpcr, which every execution tier
-// consults, and records it in RES0 bit 31 instead; reads (MRS FPCR, signal
-// frames) show the architectural value again.
+// berberis.fz_ignore and berberis.fast_nan: like other translators on hosts
+// without these modes, FPCR.FZ (fz_ignore) and FPCR.DN (fast_nan) written by
+// the guest are recorded but take no effect. The guest write keeps them out of
+// cpu.cached_fpcr, which every execution tier consults, and records them in
+// RES0 bits 31 (FZ) and 30 (DN) instead; reads (MRS FPCR, signal frames) show
+// the architectural value again.
 inline constexpr uint32_t kFpcrFz = 1u << 24;
+inline constexpr uint32_t kFpcrDn = 1u << 25;
 inline constexpr uint32_t kFpcrIgnoredFz = 1u << 31;
-// Process configuration of berberis.fz_ignore (per app), for C++ writers.
+inline constexpr uint32_t kFpcrIgnoredDn = 1u << 30;
+// Process configuration (per app), for C++ writers.
 inline bool g_fz_ignore = false;
-// cpu.cached_fpcr for a guest FPCR write. RES0 bit 31 never comes from the guest.
-inline uint32_t EffectiveFpcr(uint64_t written, bool fz_ignore) {
-  uint32_t fpcr = static_cast<uint32_t>(written) & ~kFpcrIgnoredFz;
+inline bool g_fast_nan = false;
+// cpu.cached_fpcr for a guest FPCR write. RES0 bits 31 and 30 never come from
+// the guest.
+inline uint32_t EffectiveFpcr(uint64_t written, bool fz_ignore, bool dn_ignore = false) {
+  uint32_t fpcr = static_cast<uint32_t>(written) & ~(kFpcrIgnoredFz | kFpcrIgnoredDn);
   if (fz_ignore && (fpcr & kFpcrFz)) fpcr = (fpcr & ~kFpcrFz) | kFpcrIgnoredFz;
+  if (dn_ignore && (fpcr & kFpcrDn)) fpcr = (fpcr & ~kFpcrDn) | kFpcrIgnoredDn;
   return fpcr;
 }
 // The FPCR value the guest observes for cpu.cached_fpcr.
 inline uint32_t ArchitecturalFpcr(uint32_t cached) {
-  return (cached & kFpcrIgnoredFz) ? (cached & ~kFpcrIgnoredFz) | kFpcrFz : cached;
+  uint32_t fpcr = cached & ~(kFpcrIgnoredFz | kFpcrIgnoredDn);
+  if (cached & kFpcrIgnoredFz) fpcr |= kFpcrFz;
+  if (cached & kFpcrIgnoredDn) fpcr |= kFpcrDn;
+  return fpcr;
 }
 
 inline constexpr unsigned kNumGuestRegs = std::size(CPUState{}.x);
