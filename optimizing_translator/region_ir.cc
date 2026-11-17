@@ -1467,6 +1467,12 @@ BuildResult BuildArm64Region(std::span<const uint32_t> words,
                       .width = 32});
       } else if (d.kind == Kind::kFpRead) {
         result = imm(Op::kAnd, state[d.opcode ? kFpsrSlot : kFpcrSlot], UINT32_MAX);
+        if (!d.opcode) {
+          // ArchitecturalFpcr(): an ignored FZ in RES0 bit 31 reads as FZ.
+          const ValueId ignored = raw(Op::kLsr, result, constant(31, at));
+          const ValueId kept = imm(Op::kAnd, result, 0x7fffffff);
+          result = raw(Op::kOr, kept, raw(Op::kShl, ignored, constant(24, at)));
+        }
       } else if (d.kind == Kind::kFpSelect) {
         auto extract = [&](unsigned reg) {
           return emit(Node{.op = Op::kVectorExtract,

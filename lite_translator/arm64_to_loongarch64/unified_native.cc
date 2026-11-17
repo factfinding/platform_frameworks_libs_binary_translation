@@ -4277,6 +4277,15 @@ class Emitter {
     R dst = output && output->kind == LocationKind::kGpr ? Physical(output->index) : A::t0;
     if (n.op == Op::kWriteFpcr || n.op == Op::kWriteFpsr) {
       Read(*plan_.locations[n.inputs[0]], dst);
+      if (n.op == Op::kWriteFpcr) {
+        // EffectiveFpcr(): RES0 bit 31 holds an ignored FZ, never guest data.
+        as_.BstrinsD(dst, A::zero, 31, 31);
+        if (params_.enable_fz_ignore) {
+          as_.BstrpickD(A::t1, dst, 24, 24);
+          as_.BstrinsD(dst, A::zero, 24, 24);
+          as_.BstrinsD(dst, A::t1, 31, 31);
+        }
+      }
       // Later native FP operations test the flag for this new FPCR value.
       if (n.op == Op::kWriteFpcr && fpcr_flag_) SetFpcrFlag(dst);
       // Guarded attempts abandoned under a special FPCR can leave host Flags

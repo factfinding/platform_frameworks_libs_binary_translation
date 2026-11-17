@@ -209,14 +209,16 @@ size_t CompileWords(const std::vector<uint32_t>& body,
                     bool chained_fp_mode = false,
                     bool deferred_fpsr_flags = false,
                     bool native_fz = false,
-                    bool fz_guard_sharing = false) {
+                    bool fz_guard_sharing = false,
+                    bool fz_ignore = false,
+                    bool unified = true) {
   InitHostEntries();
   words = body;
   for (unsigned i = 0; i < 3; ++i) words.push_back(0xd503201f);
   LiteTranslateParams p;
   p.allow_dispatch = false;
   p.enable_integer_ir = true;
-  p.enable_unified_native = true;
+  p.enable_unified_native = unified;
   p.enable_forward_links = true;
   p.enable_native_fp = native_fp;
   p.enable_lazy_fpsr = lazy_fpsr;
@@ -230,6 +232,7 @@ size_t CompileWords(const std::vector<uint32_t>& body,
   p.enable_deferred_fpsr_flags = deferred_fpsr_flags;
   p.enable_native_fz = native_fz;
   p.enable_fz_guard_sharing = fz_guard_sharing;
+  p.enable_fz_ignore = fz_ignore;
   // Shared-helper sharing depends on process history (first sighting stays
   // local), which would bias the size comparison by compile order.
   p.enable_shared_fp_helpers = false;
@@ -239,7 +242,7 @@ size_t CompileWords(const std::vector<uint32_t>& body,
   auto [ok, end] = TryLiteTranslateRegion(ToGuestAddr(words.data()), &code, p);
   EXPECT_TRUE(ok);
   EXPECT_EQ(end, p.end_pc);
-  EXPECT_EQ(m.unified_native_regions, 1u);
+  EXPECT_EQ(m.unified_native_regions, unified ? 1u : 0u);
   return code.install_size();
 }
 size_t Compile(uint32_t word, bool native_fp, MachineCode& code, std::vector<uint32_t>& words,
@@ -809,6 +812,88 @@ TEST(NativeFpTest, FzGuardSharingMatchesExactPath) {
   NativeFzMatchesExactPath(true, true, true);
 }
 
+// berberis.fz_ignore: a guest FZ write is kept in RES0 bit 31 of
+// cpu.cached_fpcr and reads back as FZ; RES0 bit 31 itself is never guest data.
+TEST(NativeFpTest, FzIgnoreFpcrEncoding) {
+  EXPECT_EQ(EffectiveFpcr(0x01000000, true), 0x80000000u);
+  EXPECT_EQ(EffectiveFpcr(0x01c00000, true), 0x80c00000u);
+  EXPECT_EQ(EffectiveFpcr(0x03000000, true), 0x82000000u);  // DN stays in effect.
+  EXPECT_EQ(EffectiveFpcr(0x01000000, false), 0x01000000u);
+  EXPECT_EQ(EffectiveFpcr(0x80000000, false), 0u);
+  EXPECT_EQ(EffectiveFpcr(0x81000000, true), 0x80000000u);
+  for (uint32_t fpcr : {0u, 0x01000000u, 0x03c00000u, 0x00400000u, 0x02000000u, 0x01000001u})
+    for (bool ignore : {false, true})
+      EXPECT_EQ(ArchitecturalFpcr(EffectiveFpcr(fpcr, ignore)), fpcr) << std::hex << fpcr;
+}
+
+// With enable_fz_ignore, MSR FPCR of an FZ value runs later FP code exactly as
+// with FZ clear (subnormal inputs and results kept, same FPSR), while MRS
+// FPCR and the stored bit return the written FZ. Unified and Lite code, and
+// an entry that already holds an ignored FZ.
+TEST(NativeFpTest, FzIgnoreRunsAsOrdinaryFpcr) {
+  // msr fpcr,x1; fmul s0,s1,s2; fadd s5,s1,s2; fmla v8,v1,v2[0]; fmul v9,v1,v2; mrs x3,fpcr
+  const std::vector<uint32_t> with_write = {0xd51b4401, 0x1e220820, 0x1e222825,
+                                            0x4f821028, 0x6e22dc29, 0xd53b4403};
+  // fmul s0,s1,s2; fmla v8,v1,v2[0]; mrs x3,fpcr
+  const std::vector<uint32_t> without_write = {0x1e220820, 0x4f821028, 0xd53b4403};
+  constexpr uint32_t kFpcr[] = {0x01000000, 0x01400000, 0x01c00000, 0x03000000, 0, 0x00800000};
+  for (bool unified : {true, false}) {
+    for (bool write : {true, false}) {
+      SCOPED_TRACE(testing::Message() << "unified " << unified << " write " << write);
+      const auto& words_in = write ? with_write : without_write;
+      MachineCode ignore_code, reference_code;
+      std::vector<uint32_t> ignore_words, reference_words;
+      CompileWords(words_in, unified, true, ignore_code, ignore_words, true, true, true, true,
+                   true, true, true, false, unified, false, true, unified);
+      CompileWords(words_in, unified, true, reference_code, reference_words, true, true, true,
+                   true, true, true, true, false, unified, false, false, unified);
+      ScopedExecRegion ignore(&ignore_code), reference(&reference_code);
+      g_rng = 0xF161 ^ (unified * 2 + write);
+      for (unsigned i = 0; i < 20000; ++i) {
+        const uint32_t fpcr = kFpcr[i % std::size(kFpcr)];
+        ThreadState expected{}, actual{};
+        for (unsigned reg = 0; reg < 12; ++reg) expected.cpu.v[reg] = Vector(true);
+        expected.cpu.flags = 0xb;
+        expected.cpu.emulated_fpsr = (i & 1) ? 0x08000010u : 0;
+        actual.cpu = expected.cpu;
+        // Reference: the same code under the FPCR without FZ.
+        expected.cpu.x[1] = fpcr & ~kFpcrFz;
+        actual.cpu.x[1] = fpcr;
+        expected.cpu.cached_fpcr = write ? 0 : fpcr & ~kFpcrFz;
+        actual.cpu.cached_fpcr = write ? 0 : EffectiveFpcr(fpcr, true);
+        {
+          ScopedTrampolineMode on(kChainedFpModeOn);
+          Execute(reference.GetHostCodeAddr(), reference_words, expected);
+          Execute(ignore.GetHostCodeAddr(), ignore_words, actual);
+        }
+        for (unsigned reg = 0; reg < 12; ++reg)
+          ASSERT_TRUE(actual.cpu.v[reg] == expected.cpu.v[reg])
+              << "v" << reg << std::hex << " fpcr=" << fpcr << std::dec << " sample " << i;
+        ASSERT_EQ(actual.cpu.emulated_fpsr, expected.cpu.emulated_fpsr)
+            << std::hex << "fpcr=" << fpcr << std::dec << " sample " << i;
+        ASSERT_EQ(actual.cpu.x[3], fpcr) << "MRS FPCR, sample " << i;
+        ASSERT_EQ(actual.cpu.cached_fpcr, EffectiveFpcr(fpcr, true));
+        ASSERT_EQ(actual.cpu.insn_addr - ToGuestAddr(ignore_words.data()),
+                  expected.cpu.insn_addr - ToGuestAddr(reference_words.data()));
+      }
+    }
+  }
+  // Without the switch, MSR FPCR still drops a guest RES0 bit 31.
+  MachineCode code;
+  std::vector<uint32_t> words;
+  CompileWords({0xd51b4401, 0xd53b4403}, true, true, code, words, true, true, true, true, true,
+               true, true);
+  ScopedExecRegion region(&code);
+  ThreadState state{};
+  state.cpu.x[1] = 0x81000000;
+  {
+    ScopedTrampolineMode on(kChainedFpModeOn);
+    Execute(region.GetHostCodeAddr(), words, state);
+  }
+  EXPECT_EQ(state.cpu.cached_fpcr, 0x01000000u);
+  EXPECT_EQ(state.cpu.x[3], 0x01000000u);
+}
+
 // enable_fz_guard_sharing: several FP operations of one block share inputs
 // (FMLA by element over the same B and indexed registers, a 16-byte guard
 // covering a later 4-byte use, an addend produced by the region's own FMLA),
@@ -1054,10 +1139,16 @@ class HostFcsrModeListener : public ::testing::EmptyTestEventListener {
   void OnTestStart(const ::testing::TestInfo&) override {
     saved_mode_ = berberis_chained_fp_mode;
     berberis_chained_fp_mode = 0;
+    // Likewise berberis.fz_ignore, which C++ FPCR writers (the interpreter,
+    // signal return) follow: tests expect architectural FZ unless they opt in.
+    saved_fz_ignore_ = g_fz_ignore;
+    g_fz_ignore = false;
   }
   uint8_t saved_mode_ = 0;
+  bool saved_fz_ignore_ = false;
   void OnTestEnd(const ::testing::TestInfo& info) override {
     berberis_chained_fp_mode = saved_mode_;
+    g_fz_ignore = saved_fz_ignore_;
     uint32_t fcsr;
     asm volatile("movfcsr2gr %0, $fcsr0" : "=r"(fcsr));
     if ((fcsr & 0x31f) == 0) return;
@@ -1085,6 +1176,7 @@ TEST(NativeFpTest, DisabledByDefaultAndKeyedSeparately) {
   EXPECT_FALSE(p.enable_deferred_fpsr_flags);
   EXPECT_FALSE(p.enable_native_fz);
   EXPECT_FALSE(p.enable_fz_guard_sharing);
+  EXPECT_FALSE(p.enable_fz_ignore);
   // The trampoline flag itself follows the process configuration (device
   // properties included) once any test initializes the runtime.
   EXPECT_FALSE(kChainedFpModeDefault);
@@ -1102,12 +1194,14 @@ TEST(NativeFpTest, DisabledByDefaultAndKeyedSeparately) {
     q.*member = false;
     EXPECT_FALSE(DeferredFpsrFlags(q));
   }
-  bool deferred_keyed = false, fz_keyed = false, sharing_keyed = false;
+  bool deferred_keyed = false, fz_keyed = false, sharing_keyed = false, ignore_keyed = false;
   for (auto member : kLiteCodegenOptions) {
     deferred_keyed |= member == &LiteTranslateParams::enable_deferred_fpsr_flags;
     fz_keyed |= member == &LiteTranslateParams::enable_native_fz;
     sharing_keyed |= member == &LiteTranslateParams::enable_fz_guard_sharing;
+    ignore_keyed |= member == &LiteTranslateParams::enable_fz_ignore;
   }
+  EXPECT_TRUE(ignore_keyed);
   EXPECT_TRUE(deferred_keyed);
   EXPECT_TRUE(fz_keyed);
   EXPECT_TRUE(sharing_keyed);

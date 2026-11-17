@@ -538,7 +538,7 @@ class Interpreter {
         return nzcv;
       }
       case Decoder::SystemReg::kFpcr:
-        return state_->cpu.cached_fpcr;
+        return ArchitecturalFpcr(state_->cpu.cached_fpcr);
       case Decoder::SystemReg::kFpsr:
         // FPSR exception-flag mirroring: host MXCSR cumulative exception
         // bits set by any FP op (interpreter OR JIT-emitted) reflect into
@@ -611,7 +611,7 @@ class Interpreter {
         break;
       }
       case Decoder::SystemReg::kFpcr:
-        state_->cpu.cached_fpcr = static_cast<uint32_t>(value);
+        state_->cpu.cached_fpcr = EffectiveFpcr(value, g_fz_ignore);
         // Mirror the ARM FPCR rounding-mode and flush-to-zero bits into the
         // host x86 MXCSR so subsequent interpreted FP ops observe the guest-
         // requested rounding mode and denormal behaviour. ARM RMode at
@@ -625,7 +625,7 @@ class Interpreter {
         // analog; exception enables are intentionally left masked so host FP
         // never raises SIGFPE. The MXCSR->FPSR cumulative-flag mirroring
         // below builds on this.
-        ProgramHostMxcsrFromFpcr(static_cast<uint32_t>(value));
+        ProgramHostMxcsrFromFpcr(state_->cpu.cached_fpcr);
         break;
       case Decoder::SystemReg::kFpsr:
         state_->cpu.emulated_fpsr = static_cast<uint32_t>(value);

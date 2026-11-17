@@ -975,6 +975,7 @@ class LiteTranslator {
     lazy_fpsr_ = context && context->enable_lazy_fpsr;
     deferred_fpsr_ = context && DeferredFpsrFlags(*context);
     native_fz_ = context && NativeFz(*context);
+    fz_ignore_ = context && context->enable_fz_ignore;
     if (enable_lbt) {
       // HWCAP includes kernel support for saving/restoring LBT state. Do not
       // infer support from the CPU model or emit LBT on an unsupported host.
@@ -3022,6 +3023,15 @@ class LiteTranslator {
           as_.Movgr2fcsrStatus(Assembler::zero);
         }
         LoadXOrZero(rt, Assembler::t0);
+        if (!(insn & 32)) {
+          // EffectiveFpcr(): RES0 bit 31 holds an ignored FZ, never guest data.
+          as_.BstrinsD(Assembler::t0, Assembler::zero, 31, 31);
+          if (fz_ignore_) {
+            as_.BstrpickD(Assembler::t1, Assembler::t0, 24, 24);
+            as_.BstrinsD(Assembler::t0, Assembler::zero, 24, 24);
+            as_.BstrinsD(Assembler::t0, Assembler::t1, 31, 31);
+          }
+        }
         as_.StW(Assembler::t0,
                 Assembler::s8,
                 (insn & 32) ? offsetof(ThreadState, cpu.emulated_fpsr)
@@ -6834,6 +6844,11 @@ class LiteTranslator {
     switch (insn & 0xffffffe0u) {
       case 0xd53b4400u:  // MRS FPCR
         as_.LdWU(Assembler::t0, Assembler::s8, offsetof(ThreadState, cpu.cached_fpcr));
+        // ArchitecturalFpcr(): an ignored FZ in bit 31 reads as FZ.
+        as_.BstrpickD(Assembler::t1, Assembler::t0, 31, 31);
+        as_.BstrinsD(Assembler::t0, Assembler::zero, 31, 31);
+        as_.SlliD(Assembler::t1, Assembler::t1, 24);
+        as_.Or(Assembler::t0, Assembler::t0, Assembler::t1);
         StoreXOrDiscard(rd, Assembler::t0);
         return true;
       case 0xd53b4420u:  // MRS FPSR; guest flags exclude ambient host exceptions.
@@ -9872,6 +9887,7 @@ class LiteTranslator {
     // Little-endian FPCR's high byte contains FZ/DN/AHP. Taking the special
     // path for any of them is conservative; rounding mode does not affect FCMP.
     as_.LdBU(Assembler::t4, Assembler::s8, offsetof(ThreadState, cpu.cached_fpcr) + 3);
+    as_.Andi(Assembler::t4, Assembler::t4, 7);  // Not bit 31 (an ignored FZ).
     LoadV(rn, Assembler::vr1);
     if (with_zero)
       as_.Movgr2frD(Assembler::vr2, Assembler::zero);
@@ -11001,6 +11017,8 @@ class LiteTranslator {
   bool deferred_fpsr_ = false;
   // NativeFz(): FPCR.FZ alone keeps host Flags as guest exceptions.
   bool native_fz_ = false;
+  // enable_fz_ignore: MSR FPCR records FZ in bit 31 (EffectiveFpcr).
+  bool fz_ignore_ = false;
   bool lbt_arm_ = false;
   bool lbt_x86_ = false;
   bool lbt_flag_spans_ = false;

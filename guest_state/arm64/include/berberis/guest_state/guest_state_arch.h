@@ -80,6 +80,26 @@ struct ThreadState {
 #endif
 };
 
+// berberis.fz_ignore: like other translators on hosts without a flush-to-zero
+// mode, FPCR.FZ written by the guest is recorded but takes no effect. The
+// guest write keeps FZ out of cpu.cached_fpcr, which every execution tier
+// consults, and records it in RES0 bit 31 instead; reads (MRS FPCR, signal
+// frames) show the architectural value again.
+inline constexpr uint32_t kFpcrFz = 1u << 24;
+inline constexpr uint32_t kFpcrIgnoredFz = 1u << 31;
+// Process configuration of berberis.fz_ignore (per app), for C++ writers.
+inline bool g_fz_ignore = false;
+// cpu.cached_fpcr for a guest FPCR write. RES0 bit 31 never comes from the guest.
+inline uint32_t EffectiveFpcr(uint64_t written, bool fz_ignore) {
+  uint32_t fpcr = static_cast<uint32_t>(written) & ~kFpcrIgnoredFz;
+  if (fz_ignore && (fpcr & kFpcrFz)) fpcr = (fpcr & ~kFpcrFz) | kFpcrIgnoredFz;
+  return fpcr;
+}
+// The FPCR value the guest observes for cpu.cached_fpcr.
+inline uint32_t ArchitecturalFpcr(uint32_t cached) {
+  return (cached & kFpcrIgnoredFz) ? (cached & ~kFpcrIgnoredFz) | kFpcrFz : cached;
+}
+
 inline constexpr unsigned kNumGuestRegs = std::size(CPUState{}.x);
 inline constexpr unsigned kNumGuestSimdRegs = std::size(CPUState{}.v);
 

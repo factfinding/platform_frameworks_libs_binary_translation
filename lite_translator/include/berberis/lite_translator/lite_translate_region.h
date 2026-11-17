@@ -168,6 +168,10 @@ struct LiteTranslateParams {
   // register and later uses of the value test that bit. Off in regions that
   // write FPCR. Effective only as FzGuardSharing().
   bool enable_fz_guard_sharing = false;
+  // berberis.fz_ignore: MSR FPCR stores FZ in RES0 bit 31 of cpu.cached_fpcr
+  // (EffectiveFpcr), so FZ is recorded but no tier flushes. MRS FPCR always
+  // shows bit 31 as FZ again (ArchitecturalFpcr), whatever this setting.
+  bool enable_fz_ignore = false;
   // Not serialized. Receives the [begin, end) guest ranges that were inlined;
   // the caller publishes them as code dependencies of the translation, so
   // invalidating them also invalidates it. Set only on the foreground JIT

@@ -93,6 +93,13 @@ LiteTranslateParams SystemCompileParams() {
                        enabled("BERBERIS_NATIVE_FZ", "berberis.native_fz", false);
   p.enable_fz_guard_sharing =
       enabled("BERBERIS_FZ_GUARD_SHARING", "berberis.fz_guard_sharing", false);
+  // Same default as the consumers: unset or empty means on. Apps that
+  // override it per package look up a different key and use their own JIT.
+  {
+    ConfigStr config("BERBERIS_FZ_IGNORE", "berberis.fz_ignore");
+    const char* value = config.get();
+    p.enable_fz_ignore = !value || !*value || !strcmp(value, "1");
+  }
   p.enable_memory_ir = enabled("BERBERIS_MEMORY_IR", "berberis.memory_ir", true);
   p.enable_address_folding = enabled("BERBERIS_ADDRESS_FOLDING", "berberis.address_folding", true);
   p.enable_forward_links = enabled("BERBERIS_FORWARD_LINKS", "berberis.forward_links", true);
