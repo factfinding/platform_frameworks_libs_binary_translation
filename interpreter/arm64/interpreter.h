@@ -3620,11 +3620,8 @@ class Interpreter {
       state_->cpu.v[rd] = 0;
       memcpy(&state_->cpu.v[rd], &result, 8);
     } else if (ftype == 0b11) {
-      // Half-precision FMADD/FMSUB/FNMADD/FNMSUB.
-      // Use double-precision fma() so the multiply-add is computed exactly
-      // before single-rounding back to FP16.  binary64 mantissa (53 bits)
-      // covers any (binary16 * binary16) + binary16 product exactly, so the
-      // only rounding is the final float->half conversion.
+      // Half-precision FMADD/FMSUB/FNMADD/FNMSUB: evaluated exactly in long
+      // double and rounded once to FP16 under the guest FPCR (HalfResult).
       uint16_t bn, bm, ba;
       memcpy(&bn, &state_->cpu.v[rn], 2);
       memcpy(&bm, &state_->cpu.v[rm], 2);
@@ -3642,7 +3639,25 @@ class Interpreter {
       } else {
         result = fma(fn, fm, -fa);
       }
-      uint16_t result_bits = FpSingleToHalf(static_cast<float>(result));
+      // FMADD: n*m + a; FMSUB: -(n*m) + a; FNMADD: -(n*m + a); FNMSUB: n*m - a.
+      const bool sp = std::signbit(fn) != std::signbit(fm), sa = std::signbit(fa);
+      const long double product = static_cast<long double>(fn) * fm;
+      long double exact;
+      bool zero_negative;
+      if (!o1 && !o0) {
+        exact = product + fa;
+        zero_negative = ZeroSumIsNegative(sp, sa);
+      } else if (!o1 && o0) {
+        exact = -product + fa;
+        zero_negative = ZeroSumIsNegative(!sp, sa);
+      } else if (o1 && !o0) {
+        exact = -(product + fa);
+        zero_negative = !ZeroSumIsNegative(sp, sa);
+      } else {
+        exact = product - fa;
+        zero_negative = ZeroSumIsNegative(sp, !sa);
+      }
+      uint16_t result_bits = HalfResult(exact, zero_negative, static_cast<float>(result));
       state_->cpu.v[rd] = 0;
       memcpy(&state_->cpu.v[rd], &result_bits, 2);
     } else {
@@ -5031,9 +5046,6 @@ class Interpreter {
       case Decoder::AdvSimdThreeSameOpcode::kSqrdmlahVec:
       case Decoder::AdvSimdThreeSameOpcode::kSqrdmlshVec: {
         uint8_t bits_local = esize * 8;
-        int64_t smax = (1LL << (bits_local - 1)) - 1;
-        int64_t smin = -(1LL << (bits_local - 1));
-        __int128 round = static_cast<__int128>(1) << (bits_local - 1);
         bool is_sub = (args.opcode == Decoder::AdvSimdThreeSameOpcode::kSqrdmlshVec);
         uint8_t shift = (8 - esize) * 8;
 
@@ -5048,21 +5060,12 @@ class Interpreter {
           int64_t a = static_cast<int64_t>(a_u << shift) >> shift;
           int64_t b = static_cast<int64_t>(b_u << shift) >> shift;
 
-          // Stage 1: SQRDMULH(a, b).  2*a*b fits int64_t for esize<=4.
-          __int128 product = (static_cast<__int128>(2) * a * b) + round;
-          int64_t addend = static_cast<int64_t>(product >> bits_local);
-          if (addend > smax) addend = smax;
-          if (addend < smin) addend = smin;
-
-          // Stage 2: signed-saturating add/sub into Vd[i].
           uint64_t acc_u = 0;
           memcpy(&acc_u,
                  reinterpret_cast<const uint8_t*>(&dst) + i * esize,
                  esize);
           int64_t acc = static_cast<int64_t>(acc_u << shift) >> shift;
-          int64_t out = is_sub ? acc - addend : acc + addend;
-          if (out > smax) out = smax;
-          if (out < smin) out = smin;
+          int64_t out = RoundingDoublingMulAcc(acc, a, b, bits_local, is_sub);
           uint64_t out_u = static_cast<uint64_t>(out);
           memcpy(reinterpret_cast<uint8_t*>(&result) + i * esize, &out_u, esize);
         }
@@ -5191,12 +5194,9 @@ class Interpreter {
       case Decoder::AdvSimdThreeSameOpcode::kFrecpsV:
       case Decoder::AdvSimdThreeSameOpcode::kFrsqrtsV:
         {
-        // FP16 vector lanes via float round-trip.
-        // Promote each 2-byte half to binary32, do the op in binary32 (which
-        // is exact for any single FP16 op because binary32's 24-bit mantissa
-        // strictly contains binary16's 11), then narrow back to half.  FMA
-        // uses binary64 to keep the multiply-add exact before the single
-        // narrow to half. Reuses FpHalfToSingle / FpSingleToHalf from.
+        // FP16 vector lanes. Arithmetic is evaluated exactly (HalfResult)
+        // and rounded once to half under the guest FPCR. Min/max select an
+        // input, so their float result narrows exactly.
         if (args.is_fp16) {
           uint8_t fp_num = args.q ? 8 : 4;
           for (uint8_t i = 0; i < fp_num; i++) {
@@ -5210,28 +5210,31 @@ class Interpreter {
             uint16_t rh;
             switch (args.opcode) {
               case Decoder::AdvSimdThreeSameOpcode::kFaddV:
-                rh = FpSingleToHalf(a + b); break;
+                rh = HalfResult(static_cast<long double>(a) + b,
+                                ZeroSumIsNegative(std::signbit(a), std::signbit(b)), a + b);
+                break;
               case Decoder::AdvSimdThreeSameOpcode::kFsubV:
-                rh = FpSingleToHalf(a - b); break;
+                rh = HalfResult(static_cast<long double>(a) - b,
+                                ZeroSumIsNegative(std::signbit(a), !std::signbit(b)), a - b);
+                break;
               case Decoder::AdvSimdThreeSameOpcode::kFmulV:
-                rh = FpSingleToHalf(a * b); break;
+                rh = HalfResult(static_cast<long double>(a) * b, std::signbit(a) != std::signbit(b),
+                                a * b);
+                break;
               case Decoder::AdvSimdThreeSameOpcode::kFmulxV:
                 rh = FpSingleToHalf(FmulxScalar<float>(a, b)); break;
               case Decoder::AdvSimdThreeSameOpcode::kFdivV:
-                rh = FpSingleToHalf(a / b); break;
-              case Decoder::AdvSimdThreeSameOpcode::kFmlaV: {
-                // FMLA: Vd[i] = Vd[i] + Vn[i] * Vm[i].  Use binary64 fma() so
-                // the multiply-add has no intermediate rounding before the
-                // single narrow back to half.
-                double r64 = std::fma(static_cast<double>(a), static_cast<double>(b),
-                                      static_cast<double>(d));
-                rh = FpSingleToHalf(static_cast<float>(r64));
+                rh = HalfResult(static_cast<long double>(a) / b, std::signbit(a) != std::signbit(b),
+                                a / b);
                 break;
-              }
+              case Decoder::AdvSimdThreeSameOpcode::kFmlaV:
               case Decoder::AdvSimdThreeSameOpcode::kFmlsV: {
-                double r64 = std::fma(static_cast<double>(-a), static_cast<double>(b),
-                                      static_cast<double>(d));
-                rh = FpSingleToHalf(static_cast<float>(r64));
+                // Vd[i] +/- Vn[i] * Vm[i] with a single rounding.
+                const bool fmls = args.opcode == Decoder::AdvSimdThreeSameOpcode::kFmlsV;
+                const float an = fmls ? -a : a;
+                rh = HalfResult(static_cast<long double>(an) * b + d,
+                                ZeroSumIsNegative(std::signbit(an) != std::signbit(b), std::signbit(d)),
+                                std::fmaf(an, b, d));
                 break;
               }
               case Decoder::AdvSimdThreeSameOpcode::kFmaxV:
@@ -5258,8 +5261,9 @@ class Interpreter {
                 rh = (std::fabs(a) > std::fabs(b)) ? uint16_t{0xFFFF} : uint16_t{0};
                 break;
               case Decoder::AdvSimdThreeSameOpcode::kFabdV:
-                rh = FpSingleToHalf(std::fabs(a - b)); break;
-              // FP16 vector FRECPS / FRSQRTS via FP32.
+                rh = HalfResult(std::fabs(static_cast<long double>(a) - b), false, std::fabs(a - b));
+                break;
+              // FP16 vector FRECPS / FRSQRTS via FP32 (correct in RN).
               case Decoder::AdvSimdThreeSameOpcode::kFrecpsV:
                 rh = FpSingleToHalf(FrecpsScalar<float>(a, b)); break;
               case Decoder::AdvSimdThreeSameOpcode::kFrsqrtsV:
@@ -5577,9 +5581,7 @@ class Interpreter {
           memcpy(&state_->cpu.v[args.rd], &d, 8);
           return;
         }
-        case 0b000111: {  // FCVT Hd, Sn (single -> half) - approximate
-          // Store as half-precision using truncation to 16-bit float.
-          // For simplicity, store the lower 16 bits of the float representation.
+        case 0b000111: {  // FCVT Hd, Sn (single -> half), FPCR rounding
           uint16_t half = FpSingleToHalf(src);
           state_->cpu.v[args.rd] = 0;
           memcpy(&state_->cpu.v[args.rd], &half, 2);
@@ -5648,9 +5650,8 @@ class Interpreter {
           memcpy(&state_->cpu.v[args.rd], &f, 4);
           return;
         }
-        case 0b000111: {  // FCVT Hd, Dn (double -> half) - approximate
-          float f = static_cast<float>(src);
-          uint16_t half = FpSingleToHalf(f);
+        case 0b000111: {  // FCVT Hd, Dn (double -> half), FPCR rounding, one rounding
+          uint16_t half = FpDoubleToHalf(src);
           state_->cpu.v[args.rd] = 0;
           memcpy(&state_->cpu.v[args.rd], &half, 2);
           return;
@@ -5844,32 +5845,36 @@ class Interpreter {
       state_->cpu.v[args.rd] = 0;
       memcpy(&state_->cpu.v[args.rd], &result, 8);
     } else if (ftype == 0b11) {
-      // Half-precision (Armv8.2-FP16).
-      // Round-trip through float: load uint16 -> FpHalfToSingle -> op in
-      // float -> FpSingleToHalf back.  binary32 has 24 mantissa bits vs
-      // binary16's 11, so single-rounding back to half is correct.
+      // Half-precision (Armv8.2-FP16). Arithmetic is evaluated exactly and
+      // rounded once under the guest FPCR (HalfResult); min/max select an
+      // input, whose float value narrows exactly.
       uint16_t bits_n, bits_m;
       memcpy(&bits_n, &state_->cpu.v[args.rn], 2);
       memcpy(&bits_m, &state_->cpu.v[args.rm], 2);
       float src_n = FpHalfToSingle(bits_n);
       float src_m = FpHalfToSingle(bits_m);
-      float result;
+      const long double ln = src_n, lm = src_m;
+      const bool sn = std::signbit(src_n), sm = std::signbit(src_m);
+      uint16_t result_bits;
 
       switch (opcode) {
-        case 0b0000: result = src_n * src_m; break;       // FMUL
-        case 0b0001: result = src_n / src_m; break;       // FDIV
-        case 0b0010: result = src_n + src_m; break;       // FADD
-        case 0b0011: result = src_n - src_m; break;       // FSUB
+        case 0b0000: result_bits = HalfResult(ln * lm, sn != sm, src_n * src_m); break;  // FMUL
+        case 0b0001: result_bits = HalfResult(ln / lm, sn != sm, src_n / src_m); break;  // FDIV
+        case 0b0010:                                                                     // FADD
+          result_bits = HalfResult(ln + lm, ZeroSumIsNegative(sn, sm), src_n + src_m);
+          break;
+        case 0b0011:                                                                     // FSUB
+          result_bits = HalfResult(ln - lm, ZeroSumIsNegative(sn, !sm), src_n - src_m);
+          break;
         // FP16 round-trip through float; helpers handle NaN + +0/-0 corner.
-        case 0b0100: result = FmaxScalar<float>(src_n, src_m); break;    // FMAX
-        case 0b0101: result = FminScalar<float>(src_n, src_m); break;    // FMIN
-        case 0b0110: result = FmaxnmScalar<float>(src_n, src_m); break;  // FMAXNM
-        case 0b0111: result = FminnmScalar<float>(src_n, src_m); break;  // FMINNM
-        case 0b1000: result = -(src_n * src_m); break;    // FNMUL
+        case 0b0100: result_bits = FpSingleToHalf(FmaxScalar<float>(src_n, src_m)); break;    // FMAX
+        case 0b0101: result_bits = FpSingleToHalf(FminScalar<float>(src_n, src_m)); break;    // FMIN
+        case 0b0110: result_bits = FpSingleToHalf(FmaxnmScalar<float>(src_n, src_m)); break;  // FMAXNM
+        case 0b0111: result_bits = FpSingleToHalf(FminnmScalar<float>(src_n, src_m)); break;  // FMINNM
+        case 0b1000: result_bits = HalfResult(-(ln * lm), sn == sm, -(src_n * src_m)); break; // FNMUL
         default: Undefined(); return;
       }
 
-      uint16_t result_bits = FpSingleToHalf(result);
       state_->cpu.v[args.rd] = 0;
       memcpy(&state_->cpu.v[args.rd], &result_bits, 2);
     } else {
@@ -6945,17 +6950,9 @@ class Interpreter {
         const int64_t sd =
             static_cast<int64_t>(static_cast<uint64_t>(state_->cpu.v[args.rd])
                                  << shift_to_64) >> shift_to_64;
-        const __int128 round = static_cast<__int128>(1) << (bits_local - 1);
-        const __int128 product =
-            (static_cast<__int128>(2) * sa * sb) + round;
-        int64_t addend = static_cast<int64_t>(product >> bits_local);
-        const int64_t smax = (int64_t{1} << (bits_local - 1)) - 1;
-        const int64_t smin = -(int64_t{1} << (bits_local - 1));
-        addend = SatClampSigned(addend, smin, smax);
         const bool is_sub =
             (args.opcode == Decoder::AdvSimdScalarThreeSameOpcode::kSqrdmlshScalar);
-        int64_t res = is_sub ? sd - addend : sd + addend;
-        res = SatClampSigned(res, smin, smax);
+        const int64_t res = RoundingDoublingMulAcc(sd, sa, sb, bits_local, is_sub);
         const uint64_t mask = (uint64_t{1} << bits_local) - 1;
         state_->cpu.v[args.rd] =
             static_cast<__uint128_t>(static_cast<uint64_t>(res) & mask);
@@ -8592,9 +8589,6 @@ class Interpreter {
       uint8_t esize = (args.size == 0b01) ? 2 : 4;
       uint8_t num_elements = (args.q ? 16 : 8) / esize;
       uint8_t bits_local = esize * 8;
-      int64_t smax = (1LL << (bits_local - 1)) - 1;
-      int64_t smin = -(1LL << (bits_local - 1));
-      __int128 round = static_cast<__int128>(1) << (bits_local - 1);
       bool is_sub = (args.opcode == Decoder::AdvSimdVecXIdxOpcode::kSqrdmlshIdx);
 
       uint64_t indexed_u = 0;
@@ -8613,23 +8607,12 @@ class Interpreter {
         int64_t lane_s =
             static_cast<int64_t>(lane_u << shift) >> shift;
 
-        // Stage 1: SQRDMULH(lane_s, indexed_s).  The doubled product
-        // 2*lane_s*indexed_s fits int64_t for esize <= 4 (|product| <= 2^62).
-        __int128 product =
-            (static_cast<__int128>(2) * lane_s * indexed_s) + round;
-        int64_t addend = static_cast<int64_t>(product >> bits_local);
-        if (addend > smax) addend = smax;
-        if (addend < smin) addend = smin;
-
-        // Stage 2: signed-saturating add/sub of addend into Vd[i].
         uint64_t acc_u = 0;
         memcpy(&acc_u,
                reinterpret_cast<const uint8_t*>(&result) + i * esize,
                esize);
         int64_t acc = static_cast<int64_t>(acc_u << shift) >> shift;
-        int64_t out = is_sub ? acc - addend : acc + addend;
-        if (out > smax) out = smax;
-        if (out < smin) out = smin;
+        int64_t out = RoundingDoublingMulAcc(acc, lane_s, indexed_s, bits_local, is_sub);
         uint64_t out_u = static_cast<uint64_t>(out);
         memcpy(reinterpret_cast<uint8_t*>(&result) + i * esize, &out_u, esize);
       }
@@ -8991,15 +8974,8 @@ class Interpreter {
       const int64_t sa = static_cast<int64_t>(n_u << shift_to_64) >> shift_to_64;
       const int64_t sb = static_cast<int64_t>(m_u << shift_to_64) >> shift_to_64;
       const int64_t sd = static_cast<int64_t>(d_u << shift_to_64) >> shift_to_64;
-      const __int128 round = static_cast<__int128>(1) << (bits_local - 1);
-      const __int128 product = (static_cast<__int128>(2) * sa * sb) + round;
-      int64_t addend = static_cast<int64_t>(product >> bits_local);
-      const int64_t smax = (int64_t{1} << (bits_local - 1)) - 1;
-      const int64_t smin = -(int64_t{1} << (bits_local - 1));
-      addend = SatClampSigned(addend, smin, smax);
       const bool is_sub = (args.opcode == Op::kSqrdmlshScalarIdx);
-      int64_t res = is_sub ? sd - addend : sd + addend;
-      res = SatClampSigned(res, smin, smax);
+      const int64_t res = RoundingDoublingMulAcc(sd, sa, sb, bits_local, is_sub);
       const uint64_t mask = (uint64_t{1} << bits_local) - 1;
       state_->cpu.v[args.rd] =
           static_cast<__uint128_t>(static_cast<uint64_t>(res) & mask);
@@ -10446,35 +10422,159 @@ class Interpreter {
   //
 
   // Half-precision float conversion helpers (IEEE 754 binary16).
-  static uint16_t FpSingleToHalf(float f) {
-    uint32_t fbits;
-    memcpy(&fbits, &f, 4);
-    uint16_t sign = (fbits >> 16) & 0x8000;
-    int32_t exp = ((fbits >> 23) & 0xFF) - 127;
-    uint32_t frac = fbits & 0x7FFFFF;
-
-    if (exp == 128) {
-      // Inf or NaN.
-      return sign | 0x7C00 | (frac ? (frac >> 13) | 1 : 0);
+  // SQRDMLAH/SQRDMLSH (FEAT_RDM): (acc << bits) +/- 2*a*b plus the rounding
+  // constant, shifted right once and saturated once, as in the Arm ARM. This
+  // is not SQRDMULH followed by a saturating add: that rounds and saturates
+  // the product separately (a = b = INT_MIN, or a half-way product for SQRDMLSH).
+  int64_t RoundingDoublingMulAcc(int64_t acc, int64_t a, int64_t b, unsigned bits, bool sub) {
+    __int128 v = (static_cast<__int128>(acc) << bits) +
+                 (sub ? -2 : 2) * static_cast<__int128>(a) * b +
+                 (static_cast<__int128>(1) << (bits - 1));
+    v >>= bits;
+    const int64_t smax = (int64_t{1} << (bits - 1)) - 1;
+    const int64_t smin = -(int64_t{1} << (bits - 1));
+    if (v > smax || v < smin) {
+      state_->cpu.emulated_fpsr |= CPUState::kFpsrQcBit;
+      return v > smax ? smax : smin;
     }
-    if (exp > 15) {
-      // Overflow -> infinity.
-      return sign | 0x7C00;
-    }
-    if (exp < -24) {
-      // Underflow -> zero.
-      return sign;
-    }
-    if (exp < -14) {
-      // Denormalized half-precision.
-      frac = (frac | 0x800000) >> (-exp - 14 + 13);
-      return sign | static_cast<uint16_t>(frac);
-    }
-    return sign | static_cast<uint16_t>((exp + 15) << 10) | static_cast<uint16_t>(frac >> 13);
+    return static_cast<int64_t>(v);
   }
 
-  // FP32 -> FP16 round-to-nearest-even. Distinct from FpSingleToHalf above,
-  // which truncates (round-toward-zero). This matches x86 VCVTPS2PH imm=0 and
+  // Rounds sign * sig * 2^(exp - frac_bits) to binary16 under Arm rounding
+  // mode `rmode` (FPCR.RMode: 0 RN, 1 RP, 2 RM, 3 RZ). `sig` carries the
+  // implicit bit at `frac_bits` for normal inputs; frac_bits <= 52. Overflow
+  // gives infinity or the largest finite value as the mode directs.
+  // `tail` tells where the exact value lies if sig only approximates it from
+  // the nearest double: +1 beyond sig (larger magnitude), -1 below, 0 exact.
+  static uint16_t RoundToHalf(uint16_t sign,
+                              int32_t exp,
+                              uint64_t sig,
+                              int frac_bits,
+                              unsigned rmode,
+                              int tail = 0) {
+    if (!sig) return sign;
+    int32_t he = exp + 15;  // biased binary16 exponent
+    int shift = frac_bits - 10;
+    if (he < 1) {
+      shift += 1 - he;
+      he = 0;
+    }
+    uint64_t q;
+    bool exact, above_half, at_half;
+    if (shift >= 64) {
+      q = 0;
+      exact = false;  // sig != 0 and below half an ulp (sig < 2^53 <= 2^63)
+      above_half = at_half = false;
+    } else {
+      q = sig >> shift;
+      const uint64_t rem = sig & ((uint64_t{1} << shift) - 1);
+      const uint64_t half = uint64_t{1} << (shift - 1);
+      exact = rem == 0 && tail == 0;
+      above_half = rem > half || (rem == half && tail > 0);
+      at_half = rem == half && tail == 0;
+      if (rem == 0 && tail < 0) {
+        // Just below q units: the remainder is almost a whole unit. At the
+        // bottom of a binade the finer grid below applies.
+        if (he > 1 && q == 1024) {
+          --he;
+          q = 2047;
+        } else {
+          --q;
+        }
+        above_half = true;
+      }
+    }
+    bool up;
+    switch (rmode & 3) {
+      case 0:
+        up = above_half || (at_half && (q & 1));
+        break;
+      case 1:
+        up = !exact && !sign;
+        break;
+      case 2:
+        up = !exact && sign;
+        break;
+      default:
+        up = false;
+        break;
+    }
+    q += up;
+    if (he == 0) return sign | static_cast<uint16_t>(q);  // q == 1024 is the smallest normal
+    if (q == 2048) {
+      q = 1024;
+      ++he;
+    }
+    if (he >= 31) {
+      const bool to_infinity = (rmode & 3) == 0 || ((rmode & 3) == 1 && !sign) ||
+                               ((rmode & 3) == 2 && sign);
+      return sign | (to_infinity ? 0x7C00 : 0x7BFF);
+    }
+    return sign | static_cast<uint16_t>(he << 10) | static_cast<uint16_t>(q & 0x3FF);
+  }
+
+  // FP32 -> FP16 under the guest FPCR: its rounding mode, and DN for NaNs;
+  // other NaNs become quiet and keep their top payload bits.
+  uint16_t FpSingleToHalf(float f) const {
+    const uint32_t fpcr = state_->cpu.cached_fpcr;
+    uint32_t x;
+    memcpy(&x, &f, 4);
+    const uint16_t sign = (x >> 16) & 0x8000;
+    const uint32_t e = (x >> 23) & 0xFF, m = x & 0x7FFFFF;
+    if (e == 0xFF) {
+      if (!m) return sign | 0x7C00;
+      return (fpcr & (1u << 25)) ? 0x7E00 : static_cast<uint16_t>(sign | 0x7E00 | (m >> 13));
+    }
+    if (e == 0) return RoundToHalf(sign, -126, m, 23, (fpcr >> 22) & 3);
+    return RoundToHalf(sign, static_cast<int32_t>(e) - 127, m | 0x800000, 23, (fpcr >> 22) & 3);
+  }
+  // FP64 -> FP16 directly (no intermediate FP32 rounding).
+  uint16_t FpDoubleToHalf(double d) const {
+    const uint32_t fpcr = state_->cpu.cached_fpcr;
+    uint64_t x;
+    memcpy(&x, &d, 8);
+    const uint16_t sign = (x >> 48) & 0x8000;
+    const uint32_t e = (x >> 52) & 0x7FF;
+    const uint64_t m = x & 0xFFFFFFFFFFFFFULL;
+    if (e == 0x7FF) {
+      if (!m) return sign | 0x7C00;
+      return (fpcr & (1u << 25)) ? 0x7E00 : static_cast<uint16_t>(sign | 0x7E00 | (m >> 42));
+    }
+    if (e == 0) return RoundToHalf(sign, -1022, m, 52, (fpcr >> 22) & 3);
+    return RoundToHalf(sign, static_cast<int32_t>(e) - 1023, m | (uint64_t{1} << 52), 52,
+                       (fpcr >> 22) & 3);
+  }
+
+  // A binary16 arithmetic result rounded once under the guest FPCR. `exact`
+  // is the operation evaluated in long double (IEEE quad on LoongArch64):
+  // exact for +, -, * and fused multiply-add of binary16 values, and within
+  // 2^-113 for /, which never crosses a binary16 rounding boundary unless the
+  // quotient is exact. NaN results come from `nan_result` (quieted, DN);
+  // exact zeros take the sign IEEE 754 gives them in this rounding mode.
+  uint16_t HalfResult(long double exact, bool negative_zero, float nan_result) const {
+    if (std::isnan(exact) || std::isnan(nan_result)) return FpSingleToHalf(nan_result);
+    if (exact == 0) return negative_zero ? 0x8000 : 0;
+    if (std::isinf(exact)) return exact < 0 ? 0xFC00 : 0x7C00;
+    const double hi = static_cast<double>(exact);
+    const double lo = static_cast<double>(exact - static_cast<long double>(hi));
+    uint64_t bits;
+    memcpy(&bits, &hi, 8);
+    const uint16_t sign = (bits >> 48) & 0x8000;
+    const uint32_t e = (bits >> 52) & 0x7FF;
+    const uint64_t m = bits & 0xFFFFFFFFFFFFFULL;
+    const int tail = lo == 0 ? 0 : ((lo < 0) == (hi < 0) ? 1 : -1);
+    const unsigned rmode = (state_->cpu.cached_fpcr >> 22) & 3;
+    if (e == 0) return RoundToHalf(sign, -1022, m, 52, rmode, tail);
+    return RoundToHalf(sign, static_cast<int32_t>(e) - 1023, m | (uint64_t{1} << 52), 52, rmode, tail);
+  }
+  // Sign of an exact zero sum of addends with these signs (IEEE 754 6.3).
+  bool ZeroSumIsNegative(bool negative_a, bool negative_b) const {
+    if (negative_a == negative_b) return negative_a;
+    return ((state_->cpu.cached_fpcr >> 22) & 3) == 2;  // RM
+  }
+
+  // FP32 -> FP16 round-to-nearest-even, regardless of FPCR. FpSingleToHalf
+  // above follows the guest FPCR. This matches x86 VCVTPS2PH imm=0 and
   // ARM's default FPCR rounding, so int->fp16 conversions (SCVTF/UCVTF, ftype=11)
   // agree with the JIT lowering. Verified bit-identical to hardware F16C over the
   // entire 2^32 FP32 space. The rounding carry is allowed to propagate from the

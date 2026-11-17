@@ -113,5 +113,20 @@ TEST(GuestLinkerView, MapsAliasRetainsTheGuestAddressAndFileOffset) {
   munmap(mapping, size);
 }
 
+// The guest /proc/cpuinfo features equal the guest AT_HWCAP
+// (guest_loader_arch.cc): only features the translator executes correctly and
+// natively. FP16, RDM, LRCPC, DC CVAP and CPUID are not advertised
+// (tests/cpu-features-20261117 in the integration repository).
+TEST(GuestCpuinfoTest, FeaturesMatchTheTranslatedSurface) {
+  const std::string text = FormatGuestCpuinfo(2);
+  EXPECT_NE(text.find("Features\t: fp asimd evtstrm aes pmull sha1 sha2 crc32 atomics asimddp\n"),
+            std::string::npos)
+      << text;
+  for (const char* absent : {" fphp", " asimdhp", " cpuid", " asimdrdm", " lrcpc", " dcpop"})
+    EXPECT_EQ(text.find(absent), std::string::npos) << absent;
+  EXPECT_NE(text.find("processor\t: 1\n"), std::string::npos);
+  EXPECT_EQ(text.find("processor\t: 2\n"), std::string::npos);
+}
+
 }  // namespace
 }  // namespace berberis

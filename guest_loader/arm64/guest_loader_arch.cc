@@ -46,12 +46,14 @@ GuestAddr InitKernelArgs(GuestAddr guest_sp,
   static constexpr uint64_t kArm64ValueHwcap =
       (1UL << 0) |   // HWCAP_FP
       (1UL << 1) |   // HWCAP_ASIMD (NEON)
+      (1UL << 2) |   // HWCAP_EVTSTRM (WFE is a hint that never waits)
       (1UL << 3) |   // HWCAP_AES
       (1UL << 4) |   // HWCAP_PMULL
       (1UL << 5) |   // HWCAP_SHA1
       (1UL << 6) |   // HWCAP_SHA2
       (1UL << 7) |   // HWCAP_CRC32
-      (1UL << 8);    // HWCAP_ATOMICS (LSE)
+      (1UL << 8) |   // HWCAP_ATOMICS (LSE)
+      (1UL << 20);   // HWCAP_ASIMDDP (SDOT/UDOT, translated natively)
 
   // Bionic linker_main passes AT_EXECFN's string to __libc_shared_globals's
   // init_progname; the riscv64 path also doesn't set it, but providing the
