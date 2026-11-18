@@ -1735,10 +1735,13 @@ TEST(NativeFpTest, DisabledByDefaultAndKeyedSeparately) {
   EXPECT_FALSE(p.enable_native_fp_fixed);
   EXPECT_FALSE(p.enable_native_ucvtf64);
   EXPECT_FALSE(p.enable_native_fp_vconvert);
+  EXPECT_FALSE(p.enable_wide_hot_regions);
   // The second schema word keys the new exact conversion lowerings.
-  bool round_keyed = false, fixed_keyed = false, ucvtf_keyed = false, vconvert_keyed = false;
+  bool round_keyed = false, fixed_keyed = false, ucvtf_keyed = false, vconvert_keyed = false,
+       wide_keyed = false;
   for (auto member : kLiteCodegenOptions2) {
     vconvert_keyed |= member == &LiteTranslateParams::enable_native_fp_vconvert;
+    wide_keyed |= member == &LiteTranslateParams::enable_wide_hot_regions;
     round_keyed |= member == &LiteTranslateParams::enable_native_fp_round;
     fixed_keyed |= member == &LiteTranslateParams::enable_native_fp_fixed;
     ucvtf_keyed |= member == &LiteTranslateParams::enable_native_ucvtf64;
@@ -1747,6 +1750,7 @@ TEST(NativeFpTest, DisabledByDefaultAndKeyedSeparately) {
   EXPECT_TRUE(fixed_keyed);
   EXPECT_TRUE(ucvtf_keyed);
   EXPECT_TRUE(vconvert_keyed);
+  EXPECT_TRUE(wide_keyed);
   // The trampoline flag itself follows the process configuration (device
   // properties included) once any test initializes the runtime.
   EXPECT_FALSE(kChainedFpModeDefault);

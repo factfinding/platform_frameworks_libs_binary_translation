@@ -102,6 +102,7 @@ bool g_native_fp_round_enabled = false;
 bool g_native_fp_fixed_enabled = false;
 bool g_native_ucvtf64_enabled = false;
 bool g_native_fp_vconvert_enabled = false;
+bool g_wide_hot_regions_enabled = false;
 bool g_fast_estimate = false;
 bool g_memory_ir_enabled = true;
 bool g_address_folding_enabled = true;
@@ -521,6 +522,9 @@ void UpdateIntegerIRMode() {
   static ConfigStr vconvert_config("BERBERIS_NATIVE_FP_VCONVERT", "berberis.native_fp_vconvert");
   const char* vconvert = vconvert_config.get();
   g_native_fp_vconvert_enabled = g_native_fp_enabled && vconvert && strcmp(vconvert, "1") == 0;
+  static ConfigStr wide_config("BERBERIS_WIDE_HOT_REGIONS", "berberis.wide_hot_regions");
+  const char* wide = wide_config.get();
+  g_wide_hot_regions_enabled = wide && strcmp(wide, "1") == 0;
   // berberis.fast_estimate: inexact like fz_ignore and fast_nan, with the same
   // default (unset or empty means on) and per-app lookup.
   static ConfigStr estimate_config("BERBERIS_FAST_ESTIMATE", "berberis.fast_estimate");
@@ -608,6 +612,7 @@ LiteTranslateParams OptimizedCodegenParams() {
   params.enable_native_fp_fixed = g_native_fp_fixed_enabled;
   params.enable_native_ucvtf64 = g_native_ucvtf64_enabled;
   params.enable_native_fp_vconvert = g_native_fp_vconvert_enabled;
+  params.enable_wide_hot_regions = g_wide_hot_regions_enabled;
   params.enable_fast_estimate = g_fast_estimate;
   params.enable_memory_ir = g_memory_ir_enabled;
   params.enable_address_folding = g_address_folding_enabled;
@@ -682,6 +687,16 @@ void UpdateMaxRegionInsns() {
   g_max_region_insns = static_cast<uint32_t>(insns);
 }
 
+// Guest bytes a region may cover: g_max_region_insns, or 256 instructions for
+// a gear-up region with enable_wide_hot_regions (the persistent record
+// source limit is 1024 bytes).
+size_t HotRegionBytes(const LiteTranslateParams& params) {
+  size_t bytes = g_max_region_insns * sizeof(uint32_t);
+  if (params.enable_wide_hot_regions && !params.enable_self_profiling)
+    bytes = std::max(bytes, size_t{256 * sizeof(uint32_t)});
+  return bytes;
+}
+
 size_t GetExecutableRegionSize(GuestAddr pc) {
   auto [is_executable, size] =
       GuestMapShadow::GetInstance()->GetExecutableRegionSize(pc, config::kGuestPageSize);
@@ -706,7 +721,7 @@ std::tuple<bool, HostCodePiece, size_t> TryLiteTranslateAndInstallRegion(
   additional->clear();
   *optimized = false;
   size_t executable_size = GetExecutableRegionSize(pc);
-  size_t max_size = g_max_region_insns * sizeof(uint32_t);
+  size_t max_size = HotRegionBytes(params);
   params.end_pc = pc + (executable_size < max_size ? executable_size : max_size);
   params.allow_dispatch = true;
   params.enable_guest_memory = true;
@@ -960,7 +975,7 @@ void InitTranslatorArch() {
     LiteTranslateParams hot = OptimizedCodegenParams();
     hot.allow_dispatch = true;
     hot.enable_guest_memory = true;
-    cache->ConfigureRuntime(hot, g_max_region_insns * sizeof(uint32_t));
+    cache->ConfigureRuntime(hot, HotRegionBytes(hot));
   }
   if (g_runtime_diagnostics_enabled) {
     TRACE_AND_ALOGD(

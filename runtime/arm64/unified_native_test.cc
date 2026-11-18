@@ -6500,6 +6500,40 @@ TEST(UnifiedNativeTest, RegionTailsFallBackToTheClassicEnd) {
   EXPECT_EQ(end, ToGuestAddr(&words[3]));
 }
 
+// enable_wide_hot_regions: one unified region covers up to 256 words; the
+// classic window ends at 128.
+TEST(UnifiedNativeTest, WideHotRegionsCoverTwiceTheClassicWindow) {
+  std::vector<uint32_t> words(200, 0x91000421);  // add x1, x1, #1
+  words.push_back(0xd65f03c0);                   // ret
+  constexpr GuestAddr kReturn = 0x123450;
+  for (bool wide : {false, true}) {
+    SCOPED_TRACE(wide ? "wide" : "classic");
+    InitHostEntries();
+    LiteTranslateParams p;
+    p.allow_dispatch = false;
+    p.enable_integer_ir = true;
+    p.enable_unified_native = true;
+    p.enable_forward_links = true;
+    p.enable_wide_hot_regions = wide;
+    TranslationMetrics m;
+    p.metrics = &m;
+    p.end_pc = ToGuestAddr(words.data() + words.size());
+    MachineCode code;
+    auto [ok, end] = TryLiteTranslateRegion(ToGuestAddr(words.data()), &code, p);
+    ASSERT_TRUE(ok);
+    EXPECT_EQ(m.unified_native_regions, 1u);
+    const GuestAddr expected_end = wide ? p.end_pc : ToGuestAddr(&words[128]);
+    EXPECT_EQ(end, expected_end);
+    ScopedExecRegion exec(&code);
+    ThreadState state{};
+    state.cpu.x[1] = 5;
+    state.cpu.x[30] = kReturn;
+    ExecuteNative(exec.GetHostCodeAddr(), words, state);
+    EXPECT_EQ(state.cpu.x[1], wide ? 205u : 133u);
+    EXPECT_EQ(state.cpu.insn_addr, wide ? kReturn : expected_end);
+  }
+}
+
 TEST(UnifiedNativeTest, RegionTailsLeaveLoopNestsAlone) {
   // 1: subs x1, x1, #1; b.ne 1b; cbz x2, 2f; ret; 2: add x1, x1, #2; ret
   // The tail of a region with a loop stays outside: its exit block would

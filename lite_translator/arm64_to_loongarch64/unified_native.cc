@@ -5199,12 +5199,16 @@ std::tuple<bool, GuestAddr> TryUnifiedNative(GuestAddr start,
   std::vector<uint32_t> words;
   // Merge adjacent supported code into one allocation/recovery region. If a
   // larger candidate is unsuitable, preserve the established 64-word path.
-  constexpr unsigned kNativeRegionBudget = 128;
+  // enable_wide_hot_regions doubles the window; its fallback is the classic
+  // 128-word build, which keeps its own 64-word fallback.
+  const unsigned kNativeRegionBudget = p.enable_wide_hot_regions ? 256 : 128;
+  const unsigned fallback_words = p.enable_wide_hot_regions ? 128 : 64;
   const auto end = std::min<uint64_t>(p.end_pc, start + kNativeRegionBudget * 4);
   auto smaller = [&]() {
     decode.End();
     auto limited = p;
-    limited.end_pc = std::min<uint64_t>(p.end_pc, start + 64 * 4);
+    limited.end_pc = std::min<uint64_t>(p.end_pc, start + fallback_words * 4);
+    limited.enable_wide_hot_regions = false;
     return TryUnifiedNative(start, code, limited);
   };
   // enable_region_tails: a RET/BR/BLR or an unconditional branch out of the
@@ -5234,7 +5238,7 @@ std::tuple<bool, GuestAddr> TryUnifiedNative(GuestAddr start,
       auto read = p.source->ReadInstruction(pc);
       if (!read) {
         if (past_stop) break;
-        if (words.size() >= 64) return smaller();
+        if (words.size() >= fallback_words) return smaller();
         return {false, start};
       }
       word = *read;
@@ -5246,7 +5250,7 @@ std::tuple<bool, GuestAddr> TryUnifiedNative(GuestAddr start,
     // model that accounts for the added dispatch/state boundaries.
     if (!opt::SupportsArm64(word, pc)) {
       if (past_stop) break;
-      if (words.size() >= 64) return smaller();
+      if (words.size() >= fallback_words) return smaller();
       return {false, start};
     }
     words.push_back(word);
@@ -5301,7 +5305,7 @@ std::tuple<bool, GuestAddr> TryUnifiedNative(GuestAddr start,
     built = opt::BuildArm64Region(words, start, kNativeRegionBudget);
   }
   if (!built.region) {
-    if (words.size() > 64) return smaller();
+    if (words.size() > fallback_words) return smaller();
     return {false, start};
   }
   decode.End();
@@ -5379,7 +5383,7 @@ std::tuple<bool, GuestAddr> TryUnifiedNative(GuestAddr start,
       plain.enable_call_inlining = false;
       return TryUnifiedNative(start, code, plain);
     }
-    if (words.size() > 64) return smaller();
+    if (words.size() > fallback_words) return smaller();
     return {false, start};
   }
   allocate.End();

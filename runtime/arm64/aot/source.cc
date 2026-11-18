@@ -113,6 +113,8 @@ LiteTranslateParams SystemCompileParams() {
       p.enable_native_fp && enabled("BERBERIS_NATIVE_FP_FIXED", "berberis.native_fp_fixed", false);
   p.enable_native_ucvtf64 =
       p.enable_native_fp && enabled("BERBERIS_NATIVE_UCVTF64", "berberis.native_ucvtf64", false);
+  p.enable_wide_hot_regions =
+      enabled("BERBERIS_WIDE_HOT_REGIONS", "berberis.wide_hot_regions", false);
   p.enable_native_fp_vconvert =
       p.enable_native_fp &&
       enabled("BERBERIS_NATIVE_FP_VCONVERT", "berberis.native_fp_vconvert", false);

@@ -207,6 +207,11 @@ struct LiteTranslateParams {
   // D as vfcvtl/vfcvth.d.s and vfcvt.s.d (guest rounding, ARM's NaN results,
   // like the scalar FCVT lowering; UFC as documented for native FP).
   bool enable_native_fp_vconvert = false;
+  // berberis.wide_hot_regions (second-tier plan P0.5): gear-up regions span
+  // up to 256 guest instructions, and the unified native window 256 words,
+  // instead of 128; a failed wide build falls back to the classic window.
+  // First gear (self-profiling) is unchanged.
+  bool enable_wide_hot_regions = false;
   // Not serialized. Receives the [begin, end) guest ranges that were inlined;
   // the caller publishes them as code dependencies of the translation, so
   // invalidating them also invalidates it. Set only on the foreground JIT
