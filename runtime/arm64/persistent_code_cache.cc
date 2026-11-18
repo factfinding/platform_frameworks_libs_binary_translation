@@ -1764,6 +1764,7 @@ PersistentCodeTicket PersistentCodeCache::Prepare(GuestAddr pc, const LiteTransl
   U64(key, config::kGuestPageSize);
   U64(key, sizeof(ThreadState));
   for (auto option : kLiteCodegenOptions) key.push_back(params.*option);
+  for (auto option : kLiteCodegenOptions2) key.push_back(params.*option);
   U64(key, params.counter_threshold);
   if (params.enable_self_profiling) {
     auto callback = reinterpret_cast<uintptr_t>(params.counter_threshold_callback);

@@ -74,5 +74,14 @@ inline constexpr auto kLiteCodegenOptions = std::to_array<bool LiteTranslatePara
     &LiteTranslateParams::enable_fast_estimate,
 });
 static_assert(kLiteCodegenOptions.size() <= 64);
+// The second word of the schema (OptionWords::high), for switches added once
+// the first one was full. Append only.
+inline constexpr auto kLiteCodegenOptions2 = std::to_array<bool LiteTranslateParams::*>({
+    &LiteTranslateParams::enable_native_fp_round,
+    &LiteTranslateParams::enable_native_fp_fixed,
+    &LiteTranslateParams::enable_native_ucvtf64,
+    &LiteTranslateParams::enable_native_fp_vconvert,
+});
+static_assert(kLiteCodegenOptions2.size() <= 64);
 }  // namespace berberis
 #endif

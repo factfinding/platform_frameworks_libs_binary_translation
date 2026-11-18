@@ -117,16 +117,20 @@ LiteTranslateParams Normalize(LiteTranslateParams p) {
   p.enable_region_bundles = false;
   return p;
 }
-uint64_t OptionBits(const LiteTranslateParams& p) {
-  uint64_t bits = 0;
+OptionWords OptionBits(const LiteTranslateParams& p) {
+  OptionWords bits;
   for (size_t i = 0; i < kLiteCodegenOptions.size(); ++i)
-    bits |= uint64_t{p.*kLiteCodegenOptions[i]} << i;
+    bits.low |= uint64_t{p.*kLiteCodegenOptions[i]} << i;
+  for (size_t i = 0; i < kLiteCodegenOptions2.size(); ++i)
+    bits.high |= uint64_t{p.*kLiteCodegenOptions2[i]} << i;
   return bits;
 }
-LiteTranslateParams OptionsFromBits(uint64_t bits) {
+LiteTranslateParams OptionsFromBits(OptionWords bits) {
   LiteTranslateParams p;
   for (size_t i = 0; i < kLiteCodegenOptions.size(); ++i)
-    p.*kLiteCodegenOptions[i] = (bits >> i) & 1;
+    p.*kLiteCodegenOptions[i] = (bits.low >> i) & 1;
+  for (size_t i = 0; i < kLiteCodegenOptions2.size(); ++i)
+    p.*kLiteCodegenOptions2[i] = (bits.high >> i) & 1;
   return Normalize(p);
 }
 Hash Configuration(const LiteTranslateParams& params, const RuntimeIdentity& identity) {
@@ -137,7 +141,8 @@ Hash Configuration(const LiteTranslateParams& params, const RuntimeIdentity& ide
                          uint64_t(getpagesize()),
                          uint64_t(config::kGuestPageSize),
                          uint64_t(sizeof(ThreadState)),
-                         OptionBits(p)}) {
+                         OptionBits(p).low,
+                         OptionBits(p).high}) {
     for (unsigned i = 0; i < 8; ++i) bytes.push_back(value >> (i * 8));
   }
   return Digest(bytes);
@@ -174,7 +179,7 @@ namespace {
 // the normalized parameters. The consumer asks for it on every translation
 // in a file-backed module, so the digests are remembered per process.
 std::mutex g_file_keys_mutex;
-std::map<std::array<uint64_t, 11>, std::string> g_file_keys;
+std::map<std::array<uint64_t, 12>, std::string> g_file_keys;
 constexpr size_t kMaxRememberedFileKeys = 4096;
 }  // namespace
 std::string FileKey(int fd, const LiteTranslateParams& params, AotSourceRange range) {
@@ -190,10 +195,11 @@ std::string FileKey(int fd, const LiteTranslateParams& params, AotSourceRange ra
                                      uint64_t(st.st_ctim.tv_nsec),
                                      range.offset,
                                      range.size};
-  std::array<uint64_t, 11> memo{};
+  std::array<uint64_t, 12> memo{};
   std::copy(file.begin(), file.end(), memo.begin());
-  memo[9] = OptionBits(normalized);
-  memo[10] = *normalized.target_hwcap;
+  memo[9] = OptionBits(normalized).low;
+  memo[10] = OptionBits(normalized).high;
+  memo[11] = *normalized.target_hwcap;
   {
     std::lock_guard lock(g_file_keys_mutex);
     if (auto it = g_file_keys.find(memo); it != g_file_keys.end()) return it->second;

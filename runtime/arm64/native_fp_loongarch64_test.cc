@@ -197,6 +197,13 @@ uint64_t IntegerValue() {
   if ((r & 3) == 0) return kEdges[(r >> 2) % std::size(kEdges)];
   return Next() >> ((r >> 8) & 63);
 }
+// Extra switches for CompileWords (kLiteCodegenOptions2 and later), set
+// for the scope of one test.
+LiteTranslateParams* g_extra_switches = nullptr;
+struct ScopedSwitches {
+  explicit ScopedSwitches(LiteTranslateParams* p) { g_extra_switches = p; }
+  ~ScopedSwitches() { g_extra_switches = nullptr; }
+};
 size_t CompileWords(const std::vector<uint32_t>& body,
                     bool native_fp,
                     bool lazy_fpsr,
@@ -241,6 +248,9 @@ size_t CompileWords(const std::vector<uint32_t>& body,
   p.enable_fast_nan = fast_nan;
   p.enable_native_fp_step = native_fp_step;
   p.enable_fast_estimate = fast_estimate;
+  if (g_extra_switches) {
+    for (auto member : kLiteCodegenOptions2) p.*member = g_extra_switches->*member;
+  }
   // Shared-helper sharing depends on process history (first sighting stays
   // local), which would bias the size comparison by compile order.
   p.enable_shared_fp_helpers = false;
@@ -1198,6 +1208,171 @@ TEST(NativeFpTest, FastEstimateWithinArmEstimateError) {
          (unsigned long long)overflow, max_error);
 }
 
+// FRINT, fixed-point conversions and UCVTF from 64-bit integers
+// (enable_native_fp_round/fixed, enable_native_ucvtf64) match the exact path
+// bit for bit, FPSR included, with plain native FP and with the production
+// switch set. FPSR starts with IXC set on odd samples, clear on even ones:
+// FRINT other than FRINTX runs natively only in the first case.
+struct ConvertForm {
+  const char* name;
+  uint32_t word;
+  bool single;
+};
+constexpr ConvertForm kConvertForms[] = {
+    {"frintn s0, s1", 0x1e244020, true},
+    {"frintp s0, s1", 0x1e24c020, true},
+    {"frintm s0, s1", 0x1e254020, true},
+    {"frintz s0, s1", 0x1e25c020, true},
+    {"frinti s0, s1", 0x1e27c020, true},
+    {"frintx s0, s1", 0x1e274020, true},
+    {"frinta s0, s1", 0x1e264020, true},
+    {"frintn d0, d1", 0x1e644020, false},
+    {"frintp d0, d1", 0x1e64c020, false},
+    {"frintm d0, d1", 0x1e654020, false},
+    {"frintz d0, d1", 0x1e65c020, false},
+    {"frinti d0, d1", 0x1e67c020, false},
+    {"frintx d0, d1", 0x1e674020, false},
+    {"frintn v0.4s, v1.4s", 0x4e218820, true},
+    {"frintp v0.4s, v1.4s", 0x4ea18820, true},
+    {"frintm v0.4s, v1.4s", 0x4e219820, true},
+    {"frintz v0.4s, v1.4s", 0x4ea19820, true},
+    {"frinti v0.4s, v1.4s", 0x6ea19820, true},
+    {"frintx v0.4s, v1.4s", 0x6e219820, true},
+    {"frinta v0.4s, v1.4s", 0x6e218820, true},
+    {"frintm v0.2d, v1.2d", 0x4e619820, false},
+    {"frintp v0.2d, v1.2d", 0x4ee18820, false},
+    {"frintn v0.2d, v1.2d", 0x4e618820, false},
+    {"frintz v0.2s, v1.2s", 0x0ea19820, true},
+    {"frintm v0.2s, v1.2s", 0x0e219820, true},
+    {"frintx v0.2d, v1.2d", 0x6e619820, false},
+    {"scvtf s0, w1, #3", 0x1e02f420, true},
+    {"scvtf d0, x1, #20", 0x9e42b020, false},
+    {"ucvtf s0, w1, #16", 0x1e03c020, true},
+    {"ucvtf d0, x1, #64", 0x9e430020, false},
+    {"scvtf s0, x1, #32", 0x9e028020, true},
+    {"ucvtf d0, w1, #1", 0x1e43fc20, false},
+    {"fcvtzs w0, s1, #3", 0x1e18f420, true},
+    {"fcvtzs x0, d1, #20", 0x9e58b020, false},
+    {"fcvtzu w0, s1, #16", 0x1e19c020, true},
+    {"fcvtzu x0, d1, #64", 0x9e590020, false},
+    {"fcvtzs w0, d1, #31", 0x1e588420, false},
+    {"fcvtzs x0, s1, #40", 0x9e186020, true},
+    {"scvtf v0.4s, v1.4s, #8", 0x4f38e420, true},
+    {"ucvtf v0.2d, v1.2d, #33", 0x6f5fe420, false},
+    {"scvtf v0.2s, v1.2s, #1", 0x0f3fe420, true},
+    {"ucvtf s0, s1, #12", 0x7f34e420, true},
+    {"scvtf d0, d1, #63", 0x5f41e420, false},
+    {"fcvtzs v0.4s, v1.4s, #8", 0x4f38fc20, true},
+    {"fcvtzu v0.2d, v1.2d, #33", 0x6f5ffc20, false},
+    {"fcvtzs v0.2s, v1.2s, #31", 0x0f21fc20, true},
+    {"fcvtzu s0, s1, #12", 0x7f34fc20, true},
+    {"fcvtzs d0, d1, #52", 0x5f4cfc20, false},
+    {"ucvtf s0, x1", 0x9e230020, true},
+    {"ucvtf d0, x1", 0x9e630020, false},
+    {"ucvtf s0, x1, #7", 0x9e03e420, true},
+    {"ucvtf d0, x1, #50", 0x9e433820, false},
+    {"fcvtn v0.2s, v1.2d", 0x0e616820, false},
+    {"fcvtn2 v0.4s, v1.2d", 0x4e616820, false},
+    {"fcvtl v0.2d, v1.2s", 0x0e617820, true},
+    {"fcvtl2 v0.2d, v1.4s", 0x4e617820, true},
+};
+// Integers near the float/double rounding boundaries and >= 2^63.
+uint64_t ConvertInteger() {
+  const uint64_t r = Next();
+  switch (r & 3) {
+    case 0:
+      return (1ull << 63) | (Next() >> ((r >> 8) & 63));
+    case 1:
+      return (Next() | 1) >> ((r >> 8) & 63);
+    default:
+      return IntegerValue();
+  }
+}
+// Floats near integers and halfway points, and the generic edge values.
+__uint128_t RoundVector(bool single) {
+  __uint128_t v = 0;
+  for (unsigned lane = 0; lane < (single ? 4u : 2u); ++lane) {
+    const uint64_t r = Next();
+    uint64_t bits;
+    if ((r & 3) == 0) {
+      const double base = double(int64_t(Next() % 4001) - 2000) / 4.0;
+      bits = single ? FloatToBits(float(base)) + (r >> 8) % 3 - 1
+                    : DoubleToBits(base) + (r >> 8) % 3 - 1;
+      if (single) bits &= 0xffffffffu;
+    } else {
+      bits = Value(single);
+    }
+    v |= __uint128_t{bits} << (lane * (single ? 32 : 64));
+  }
+  return v;
+}
+void ConvertRoundMatchesExactPath(bool production) {
+  LiteTranslateParams switches;
+  switches.enable_native_fp_round = switches.enable_native_fp_fixed =
+      switches.enable_native_ucvtf64 = switches.enable_native_fp_vconvert = true;
+  constexpr uint32_t kFpcr[] = {0,          0x00400000, 0x00800000, 0x00c00000,
+                                0x01000000, 0x02000000, 0x03000000};
+  size_t native_bytes = 0, exact_bytes = 0;
+  for (const auto& form : kConvertForms) {
+    SCOPED_TRACE(form.name);
+    MachineCode native_code, exact_code;
+    std::vector<uint32_t> native_words, exact_words;
+    {
+      ScopedSwitches scoped(&switches);
+      if (production)
+        native_bytes += CompileWords({form.word}, true, true, native_code, native_words, true,
+                                     true, true, true, true, true, true, false, true, false, true,
+                                     true, true, true, true);
+      else
+        native_bytes += CompileWords({form.word}, true, false, native_code, native_words);
+    }
+    exact_bytes += CompileWords({form.word}, false, false, exact_code, exact_words);
+    ScopedExecRegion native(&native_code), exact(&exact_code);
+    g_rng = 0xC0417 ^ form.word ^ (production ? 0x1000 : 0);
+    for (uint32_t fpcr : kFpcr) {
+      for (unsigned i = 0; i < 2048; ++i) {
+        ThreadState expected{}, actual{};
+        for (unsigned reg = 0; reg < 4; ++reg) expected.cpu.v[reg] = RoundVector(form.single);
+        for (unsigned reg = 0; reg < 4; ++reg) expected.cpu.x[reg] = ConvertInteger();
+        expected.cpu.flags = 0xb;
+        expected.cpu.cached_fpcr = fpcr;
+        expected.cpu.emulated_fpsr = (i & 1) ? 0x08000010u : 0;
+        actual.cpu = expected.cpu;
+        {
+          ScopedTrampolineMode off(0);
+          Execute(exact.GetHostCodeAddr(), exact_words, expected);
+        }
+        {
+          ScopedTrampolineMode mode(production ? kChainedFpModeOn : 0);
+          Execute(native.GetHostCodeAddr(), native_words, actual);
+        }
+        for (unsigned reg = 0; reg < 4; ++reg)
+          ASSERT_TRUE(actual.cpu.v[reg] == expected.cpu.v[reg])
+              << "v" << reg << std::hex << " fpcr=" << fpcr << " v1=" << uint64_t(expected.cpu.v[1] >> 64)
+              << ":" << uint64_t(expected.cpu.v[1]) << " v0in=" << uint64_t(expected.cpu.v[0] >> 64)
+              << " x1=" << expected.cpu.x[1] << " got=" << uint64_t(actual.cpu.v[reg] >> 64) << ":"
+              << uint64_t(actual.cpu.v[reg]) << " want=" << uint64_t(expected.cpu.v[reg] >> 64) << ":"
+              << uint64_t(expected.cpu.v[reg]);
+        for (unsigned reg = 0; reg < 4; ++reg)
+          ASSERT_EQ(actual.cpu.x[reg], expected.cpu.x[reg])
+              << "x" << reg << std::hex << " fpcr=" << fpcr << " v1=" << uint64_t(expected.cpu.v[1]);
+        // Narrowing may round to a subnormal: the documented UFC deviation
+        // of native FP (tininess after rounding), never under FZ/DN/AH.
+        const bool fallback = (fpcr & 0x03000003) != 0;
+        const uint32_t allowed = !fallback && !strncmp(form.name, "fcvtn", 5) ? 0x8u : 0u;
+        ASSERT_EQ((actual.cpu.emulated_fpsr ^ expected.cpu.emulated_fpsr) & ~allowed, 0u)
+            << std::hex << "fpcr=" << fpcr << " v1=" << uint64_t(expected.cpu.v[1])
+            << " x1=" << expected.cpu.x[1] << " exact=" << expected.cpu.emulated_fpsr
+            << " native=" << actual.cpu.emulated_fpsr;
+      }
+    }
+  }
+  printf("NATIVE_FP_CONVERT production=%d bytes native=%zu exact=%zu forms=%zu\n", production,
+         native_bytes, exact_bytes, std::size(kConvertForms));
+}
+TEST(NativeFpTest, ConvertRoundMatchesExactPath) { ConvertRoundMatchesExactPath(false); }
+TEST(NativeFpTest, ConvertRoundProductionMatchesExactPath) { ConvertRoundMatchesExactPath(true); }
+
 // With enable_fz_ignore, MSR FPCR of an FZ value runs later FP code exactly as
 // with FZ clear (subnormal inputs and results kept, same FPSR), while MRS
 // FPCR and the stored bit return the written FZ. Unified and Lite code, and
@@ -1556,6 +1731,22 @@ TEST(NativeFpTest, DisabledByDefaultAndKeyedSeparately) {
   EXPECT_FALSE(p.enable_fast_nan);
   EXPECT_FALSE(p.enable_native_fp_step);
   EXPECT_FALSE(p.enable_fast_estimate);
+  EXPECT_FALSE(p.enable_native_fp_round);
+  EXPECT_FALSE(p.enable_native_fp_fixed);
+  EXPECT_FALSE(p.enable_native_ucvtf64);
+  EXPECT_FALSE(p.enable_native_fp_vconvert);
+  // The second schema word keys the new exact conversion lowerings.
+  bool round_keyed = false, fixed_keyed = false, ucvtf_keyed = false, vconvert_keyed = false;
+  for (auto member : kLiteCodegenOptions2) {
+    vconvert_keyed |= member == &LiteTranslateParams::enable_native_fp_vconvert;
+    round_keyed |= member == &LiteTranslateParams::enable_native_fp_round;
+    fixed_keyed |= member == &LiteTranslateParams::enable_native_fp_fixed;
+    ucvtf_keyed |= member == &LiteTranslateParams::enable_native_ucvtf64;
+  }
+  EXPECT_TRUE(round_keyed);
+  EXPECT_TRUE(fixed_keyed);
+  EXPECT_TRUE(ucvtf_keyed);
+  EXPECT_TRUE(vconvert_keyed);
   // The trampoline flag itself follows the process configuration (device
   // properties included) once any test initializes the runtime.
   EXPECT_FALSE(kChainedFpModeDefault);

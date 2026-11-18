@@ -147,7 +147,15 @@ TEST_F(MappedAotTest, SystemCompileProfileUsesUnifiedNativeFlagAndCacheIdentity)
   auto enabled = aot::SystemCompileParams();
   EXPECT_TRUE(enabled.enable_unified_native);
   EXPECT_TRUE(aot::OptionsFromBits(aot::OptionBits(enabled)).enable_unified_native);
-  EXPECT_NE(aot::OptionBits(enabled), aot::OptionBits(disabled));
+  EXPECT_FALSE(aot::OptionBits(enabled) == aot::OptionBits(disabled));
+  // The second schema word round-trips and is part of every key.
+  LiteTranslateParams high = disabled;
+  high.enable_native_fp_round = !disabled.enable_native_fp_round;
+  EXPECT_EQ(aot::OptionBits(high).low, aot::OptionBits(disabled).low);
+  EXPECT_NE(aot::OptionBits(high).high, aot::OptionBits(disabled).high);
+  EXPECT_EQ(aot::OptionsFromBits(aot::OptionBits(high)).enable_native_fp_round,
+            high.enable_native_fp_round);
+  EXPECT_NE(aot::FileKey(source_, high), aot::FileKey(source_, disabled));
   EXPECT_NE(aot::FileKey(source_, enabled), old_key);
   ASSERT_EQ(setenv(restore.key, "invalid", 1), 0);
   EXPECT_FALSE(aot::SystemCompileParams().enable_unified_native);

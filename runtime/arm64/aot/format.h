@@ -74,8 +74,14 @@ std::optional<uint64_t> ElfAddress(std::span<const ExecutableSegment> segments,
 std::vector<AotSourceRange> SourceRanges(int fd);
 LiteTranslateParams SystemCompileParams();
 LiteTranslateParams Normalize(LiteTranslateParams params);
-uint64_t OptionBits(const LiteTranslateParams& params);
-LiteTranslateParams OptionsFromBits(uint64_t bits);
+// Codegen switches: kLiteCodegenOptions in `low`, kLiteCodegenOptions2 in
+// `high`. Every request, worker argument and key carries both words.
+struct OptionWords {
+  uint64_t low = 0, high = 0;
+  bool operator==(const OptionWords&) const = default;
+};
+OptionWords OptionBits(const LiteTranslateParams& params);
+LiteTranslateParams OptionsFromBits(OptionWords bits);
 Hash Configuration(const LiteTranslateParams& params, const RuntimeIdentity& identity);
 // Finalize a recorded two-instruction PC-relative binding load.
 inline constexpr uint32_t kBindingCodeBytes = 8;
@@ -85,6 +91,8 @@ bool PatchBinding(std::span<uint8_t> code, uint32_t offset, uint64_t slot);
 // No client-controlled output path is used. Requests carry no process pointers.
 struct Request {
   uint64_t magic = kMagic, flags, hwcap, entry, source_offset = 0, source_size = 0;
+  uint64_t flags_high = 0;  // OptionWords::high.
+  OptionWords Options() const { return {flags, flags_high}; }
 };
 bool RequestCompilation(const std::string& directory,
                         int source_fd,

@@ -404,6 +404,13 @@ class Assembler : public AssemblerBase {
   void VfcmpCltS(SimdRegister vd, SimdRegister vj, SimdRegister vk) {
     Emit32(0x0c51'0000 | EncodeVk(vk) | EncodeVj(vj) | EncodeVd(vd));
   }
+  // Quiet ordered less-or-equal: invalid only for an sNaN operand.
+  void VfcmpCleS(SimdRegister vd, SimdRegister vj, SimdRegister vk) {
+    Emit32(0x0c53'0000 | EncodeVk(vk) | EncodeVj(vj) | EncodeVd(vd));
+  }
+  void VfcmpCleD(SimdRegister vd, SimdRegister vj, SimdRegister vk) {
+    Emit32(0x0c63'0000 | EncodeVk(vk) | EncodeVj(vj) | EncodeVd(vd));
+  }
   void VfcmpCunS(SimdRegister vd, SimdRegister vj, SimdRegister vk) {
     Emit32(0x0c54'0000 | EncodeVk(vk) | EncodeVj(vj) | EncodeVd(vd));
   }
@@ -628,6 +635,12 @@ class Assembler : public AssemblerBase {
   }
   void FcmpCeqS(SimdRegister fj, SimdRegister fk) {
     Emit32(0x0c12'0000 | EncodeVk(fk) | EncodeVj(fj));
+  }
+  void FcmpCleS(SimdRegister fj, SimdRegister fk) {
+    Emit32(0x0c13'0000 | EncodeVk(fk) | EncodeVj(fj));
+  }
+  void FcmpCleD(SimdRegister fj, SimdRegister fk) {
+    Emit32(0x0c23'0000 | EncodeVk(fk) | EncodeVj(fj));
   }
   void FcmpCltS(SimdRegister fj, SimdRegister fk) {
     Emit32(0x0c11'0000 | EncodeVk(fk) | EncodeVj(fj));
@@ -1296,6 +1309,40 @@ class Assembler : public AssemblerBase {
   }
   void VfrintD(SimdRegister vd, SimdRegister vj) {
     Emit32(0x729d3800 | EncodeVd(vd) | EncodeVj(vj));
+  }
+  // vfcvt{l,h}.d.s: widen the low/high two S lanes. vfcvt.s.d: narrow vk into
+  // the low and vj into the high two S lanes.
+  void VfcvtlDS(SimdRegister vd, SimdRegister vj) {
+    Emit32(0x729d'f000 | EncodeVd(vd) | EncodeVj(vj));
+  }
+  void VfcvthDS(SimdRegister vd, SimdRegister vj) {
+    Emit32(0x729d'f400 | EncodeVd(vd) | EncodeVj(vj));
+  }
+  void VfcvtSD(SimdRegister vd, SimdRegister vj, SimdRegister vk) {
+    Emit32(0x7146'8000 | EncodeVk(vk) | EncodeVj(vj) | EncodeVd(vd));
+  }
+  // vd.d[0] = vk.d[0], vd.d[1] = vj.d[0].
+  void VpackevD(SimdRegister vd, SimdRegister vj, SimdRegister vk) {
+    Emit32(0x7117'8000 | EncodeVk(vk) | EncodeVj(vj) | EncodeVd(vd));
+  }
+  // vfrintr{ne,p,m}.{s,d}: round to integral in a fixed mode (raise inexact).
+  void VfrintrneS(SimdRegister vd, SimdRegister vj) {
+    Emit32(0x729d7400 | EncodeVd(vd) | EncodeVj(vj));
+  }
+  void VfrintrneD(SimdRegister vd, SimdRegister vj) {
+    Emit32(0x729d7800 | EncodeVd(vd) | EncodeVj(vj));
+  }
+  void VfrintrpS(SimdRegister vd, SimdRegister vj) {
+    Emit32(0x729d5400 | EncodeVd(vd) | EncodeVj(vj));
+  }
+  void VfrintrpD(SimdRegister vd, SimdRegister vj) {
+    Emit32(0x729d5800 | EncodeVd(vd) | EncodeVj(vj));
+  }
+  void VfrintrmS(SimdRegister vd, SimdRegister vj) {
+    Emit32(0x729d4400 | EncodeVd(vd) | EncodeVj(vj));
+  }
+  void VfrintrmD(SimdRegister vd, SimdRegister vj) {
+    Emit32(0x729d4800 | EncodeVd(vd) | EncodeVj(vj));
   }
   void VfrintrzS(SimdRegister vd, SimdRegister vj) {
     Emit32(0x729d6400 | EncodeVd(vd) | EncodeVj(vj));

@@ -86,13 +86,15 @@ int LookupSystemArtifact(int source,
       (credentials.uid != 1000 && credentials.uid != 0))
     return -1;
   auto p = Normalize(params);
+  const auto bits = OptionBits(p);
   SystemRequest request{kSystemProtocol,
                         Operation::kLookup,
-                        OptionBits(p),
+                        bits.low,
                         *p.target_hwcap,
                         entry,
                         range.offset,
-                        range.size};
+                        range.size,
+                        bits.high};
   struct stat source_stat{};
   if (!fstat(source, &source_stat) && source_stat.st_uid == getuid() &&
       getuid() % 100000 >= 10000 && getuid() % 100000 <= 19999)

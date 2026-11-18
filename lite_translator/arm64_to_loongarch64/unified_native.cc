@@ -200,9 +200,11 @@ bool NativeReciprocalShape(const Node& n, bool step, bool estimate) {
 bool LaneShape(const FpDescriptor& f, unsigned width) {
   return f.lanes == 1 || f.lanes * width == 128 || f.lanes * width == 64;
 }
-bool NativeConvertShape(const Node& n) {
+// `fixed` (enable_native_fp_fixed) admits fixed-point forms, `ucvtf64`
+// (enable_native_ucvtf64) UCVTF from a 64-bit general register.
+bool NativeConvertShape(const Node& n, bool fixed = false, bool ucvtf64 = false) {
   const auto& f = n.fp;
-  if (f.fractional || f.high || f.pair || f.reduction || f.indexed || f.conditional ||
+  if ((f.fractional && !fixed) || f.high || f.pair || f.reduction || f.indexed || f.conditional ||
       f.absolute || f.zero || f.negate_addend || (n.width != 32 && n.width != 64))
     return false;
   switch (f.operation) {
@@ -219,7 +221,7 @@ bool NativeConvertShape(const Node& n) {
     case FpOperation::kFromInt:
       if (f.from_general)
         return f.lanes == 1 && !f.general && (f.int_width == 32 || f.int_width == 64) &&
-               (!f.uns || f.int_width == 32);
+               (!f.uns || f.int_width == 32 || ucvtf64);
       return !f.general && LaneShape(f, n.width);
     case FpOperation::kConvert:
       return f.lanes == 1 &&
@@ -227,6 +229,26 @@ bool NativeConvertShape(const Node& n) {
     default:
       return false;
   }
+}
+// FRINTN/P/M/Z/I/X lowered by NativeRound (enable_native_fp_round). FRINTA
+// has no LoongArch mode and stays exact.
+bool NativeRoundShape(const Node& n, bool enabled) {
+  const auto& f = n.fp;
+  if (!enabled || f.operation != FpOperation::kRound || (n.width != 32 && n.width != 64) ||
+      f.rounding == 4 || f.absolute || f.zero || f.pair || f.general || f.from_general ||
+      f.reduction || f.conditional || f.indexed || f.negate_addend || f.high || f.fractional ||
+      f.uns)
+    return false;
+  return LaneShape(f, n.width);
+}
+// FCVTL[2]/FCVTN[2] between S and D, lowered by NativeVectorConvert
+// (enable_native_fp_vconvert).
+bool NativeVectorConvertShape(const Node& n, bool enabled) {
+  const auto& f = n.fp;
+  return enabled && f.operation == FpOperation::kConvert && f.lanes == 2 &&
+         ((n.width == 32 && f.output_width == 64) || (n.width == 64 && f.output_width == 32)) &&
+         !f.absolute && !f.zero && !f.pair && !f.general && !f.from_general && !f.reduction &&
+         !f.conditional && !f.indexed && !f.negate_addend && !f.fractional && !f.uns;
 }
 // Pairwise (FADDP/FMAX[NM]P/FMIN[NM]P, vector or scalar) and the 4S tree
 // reductions (FMAX[NM]V/FMIN[NM]V): even/odd lanes in ARM operand order.
@@ -250,12 +272,15 @@ bool NativePairShape(const Node& n) {
 }
 // Lazy FPSR pays an FCSR save/restore around every exact leaf call, so it is
 // only profitable when no FP node in the region needs the leaf by shape.
-bool AllFloatNative(const Region& r, bool step, bool estimate) {
+bool AllFloatNative(const Region& r, const LiteTranslateParams& p) {
   for (const auto& b : r.blocks)
     for (const auto& n : b.nodes)
       if (n.op == Op::kFloat && !NativeFloatShape(n) && !NativeCompareShape(n) &&
-          !NativeConvertShape(n) && !NativePairShape(n) &&
-          !NativeReciprocalShape(n, step, estimate))
+          !NativeConvertShape(n, p.enable_native_fp_fixed, p.enable_native_ucvtf64) &&
+          !NativePairShape(n) &&
+          !NativeReciprocalShape(n, p.enable_native_fp_step, p.enable_fast_estimate) &&
+          !NativeRoundShape(n, p.enable_native_fp_round) &&
+          !NativeVectorConvertShape(n, p.enable_native_fp_vconvert))
         return false;
   return true;
 }
@@ -663,8 +688,7 @@ class Emitter {
     // the FPCR it ran with, whether to fold host Flags; that FPCR must stay
     // constant inside the region.
     lazy_fpsr_ = p.enable_native_fp && p.enable_lazy_fpsr && hardware_fp_ && !ObservesFpsr(r) &&
-                 AllFloatNative(r, p.enable_native_fp_step, p.enable_fast_estimate) &&
-                 !(special_fallback_ && WritesFpcr(r));
+                 AllFloatNative(r, p) && !(special_fallback_ && WritesFpcr(r));
     lazy_fpsr_enabled_ = p.enable_native_fp && p.enable_lazy_fpsr;
     deferred_fpsr_ = DeferredFpsrFlags(p);
     native_fz_ = NativeFz(p);
@@ -2561,6 +2585,8 @@ class Emitter {
         guard(1, FzGuard::kDivisor);
         return true;
       case FpOperation::kConvert:
+        // Vector FCVTL/FCVTN (enable_native_fp_vconvert) have no FZ lowering.
+        if (f.lanes != 1) return false;
         if (n.width == 64 && f.output_width == 32) {
           guard(0, FzGuard::kNarrow);
           return true;
@@ -3433,7 +3459,9 @@ class Emitter {
   // against the exact path by NativeFpTest. ftint saturates and returns 0 for
   // NaN exactly like ARM; Cause I/V match IXC/IOC.
   bool NativeConvert(const Node& n, A::Label* slow) {
-    if (!params_.enable_native_fp || !NativeConvertShape(n)) return false;
+    if (!params_.enable_native_fp ||
+        !NativeConvertShape(n, params_.enable_native_fp_fixed, params_.enable_native_ucvtf64))
+      return false;
     const auto& f = n.fp;
     BranchIfSpecialFpcr(n, slow);
     EnsureFpEnvironment(n.fpcr_in);
@@ -3448,6 +3476,55 @@ class Emitter {
     const bool simd = (f.operation == FpOperation::kToInt && !f.general) ||
                       (f.operation == FpOperation::kFromInt && !f.from_general);
     const bool half_vector = simd && f.lanes > 1 && f.lanes * n.width == 64;
+    // Non-lazy FPSR: Cause of the conversion itself, captured before an exact
+    // scaling or doubling (which would leave Cause empty) into t1.
+    bool cause_captured = false;
+    auto capture_cause = [&] {
+      if (status && !lazy_fpsr_ && !cause_captured) {
+        as_.Movfcsr2gr(A::t1);
+        cause_captured = true;
+      }
+    };
+    auto replicate = [&](V dst, uint64_t bits) {
+      as_.LiOptimized(A::t0, bits);
+      double_lanes ? as_.Vreplgr2vrD(dst, A::t0) : as_.Vreplgr2vrW(dst, A::t0);
+    };
+    // enable_native_fp_fixed, FCVTZS/FCVTZU #fbits: x * 2^fbits is exact
+    // unless it overflows, which needs |x| >= 2^64; such lanes take the exact
+    // path. NaN and infinity convert like ARM's (0 or saturated, IOC). The
+    // scaled value is returned in vr2 (vector ops on lanes that are zero or
+    // ignored raise nothing; `scalar` uses the low element only).
+    auto scale_to_fixed = [&](V in, bool scalar) -> V {
+      double_lanes ? as_.VbitclriD(A::vr1, in, 63) : as_.VbitclriW(A::vr1, in, 31);
+      replicate(A::vr2, double_lanes ? 0x43f0000000000000ull : 0x5f800000u);  // 2^64
+      if (scalar) {
+        double_lanes ? as_.FcmpCleD(A::vr2, A::vr1) : as_.FcmpCleS(A::vr2, A::vr1);
+        as_.Movcf2gr(A::t0);
+      } else {
+        double_lanes ? as_.VfcmpCleD(A::vr1, A::vr2, A::vr1)
+                     : as_.VfcmpCleS(A::vr1, A::vr2, A::vr1);
+        as_.VsetnezV(0, A::vr1);
+        as_.Movcf2gr(A::t0, 0);
+      }
+      as_.Bnez(A::t0, *slow);
+      replicate(
+          A::vr2,
+          double_lanes ? uint64_t(1023 + f.fractional) << 52 : uint64_t(127 + f.fractional) << 23);
+      scalar ? (double_lanes ? as_.FmulD(A::vr2, in, A::vr2) : as_.FmulS(A::vr2, in, A::vr2))
+             : (double_lanes ? as_.VfmulD(A::vr2, in, A::vr2) : as_.VfmulS(A::vr2, in, A::vr2));
+      return A::vr2;
+    };
+    // enable_native_fp_fixed, SCVTF/UCVTF #fbits: the converted (rounded)
+    // value times 2^-fbits is exact: a nonzero integer stays >= 2^-64.
+    auto scale_from_fixed = [&](bool scalar) {
+      if (!f.fractional) return;
+      capture_cause();
+      replicate(
+          A::vr1,
+          double_lanes ? uint64_t(1023 - f.fractional) << 52 : uint64_t(127 - f.fractional) << 23);
+      scalar ? (double_lanes ? as_.FmulD(d, d, A::vr1) : as_.FmulS(d, d, A::vr1))
+             : (double_lanes ? as_.VfmulD(d, d, A::vr1) : as_.VfmulS(d, d, A::vr1));
+    };
     if (simd) {
       V in = VectorInput(n.inputs[0], A::vr0);
       if (half_vector) {
@@ -3462,6 +3539,7 @@ class Emitter {
         in = A::vr0;
       }
       if (f.operation == FpOperation::kToInt) {
+        if (f.fractional) in = scale_to_fixed(in, false);
         if (f.uns) {
           // LSX raises invalid for (-1, 0); ARM gives 0 with only inexact.
           // Any negative lane (including -0) takes the exact path.
@@ -3473,14 +3551,17 @@ class Emitter {
         } else {
           as_.VftintRounded(kMode[f.rounding], double_lanes, d, in);
         }
-      } else if (f.uns) {
-        double_lanes ? as_.VffintDLu(d, in) : as_.VffintSWu(d, in);
       } else {
-        double_lanes ? as_.VffintDL(d, in) : as_.VffintSW(d, in);
+        if (f.uns)
+          double_lanes ? as_.VffintDLu(d, in) : as_.VffintSWu(d, in);
+        else
+          double_lanes ? as_.VffintDL(d, in) : as_.VffintSW(d, in);
+        scale_from_fixed(false);
       }
       result_width = f.lanes == 1 ? n.width : half_vector ? 1 : 128;
     } else if (f.operation == FpOperation::kToInt) {
-      const V in = VectorInput(n.inputs[0], A::vr0);
+      V in = VectorInput(n.inputs[0], A::vr0);
+      if (f.fractional) in = scale_to_fixed(in, true);
       if (f.uns) {
         // Negative inputs (including -0) take the exact path; see above.
         as_.Movfr2grD(A::t0, in);
@@ -3500,7 +3581,36 @@ class Emitter {
       // from_general operands are W/X values lifted into a V128 value.
       const V in = VectorInput(n.inputs[0], A::vr0);
       const bool single = n.width == 32;
-      if (f.uns) {
+      if (f.uns && f.int_width == 64) {
+        // enable_native_ucvtf64.
+        if (!single) {
+          as_.VbsllV(A::vr0, in, 8);
+          as_.VbsrlV(A::vr0, A::vr0, 8);
+          as_.VffintDLu(d, A::vr0);
+        } else {
+          // Values >= 2^63: (x >> 1 | x & 1) keeps the sticky bit, so its
+          // conversion rounds like x's, and doubling it back is exact.
+          auto* large = as_.MakeLabel();
+          auto* converted = as_.MakeLabel();
+          as_.Movfr2grD(A::t0, in);
+          as_.SrliD(A::t1, A::t0, 63);
+          as_.Bnez(A::t1, *large);
+          as_.Movgr2frD(A::vr0, A::t0);
+          as_.FfintSL(d, A::vr0);
+          if (status && !lazy_fpsr_) as_.Movfcsr2gr(A::t1);
+          as_.B(*converted);
+          as_.Bind(large);
+          as_.Andi(A::t1, A::t0, 1);
+          as_.SrliD(A::t0, A::t0, 1);
+          as_.Or(A::t0, A::t0, A::t1);
+          as_.Movgr2frD(A::vr0, A::t0);
+          as_.FfintSL(d, A::vr0);
+          if (status && !lazy_fpsr_) as_.Movfcsr2gr(A::t1);
+          as_.FaddS(d, d, d);
+          as_.Bind(converted);
+          cause_captured = status && !lazy_fpsr_;
+        }
+      } else if (f.uns) {
         as_.Movfr2grD(A::t0, in);
         as_.BstrpickD(A::t0, A::t0, 31, 0);
         as_.Movgr2frD(A::vr0, A::t0);
@@ -3510,6 +3620,7 @@ class Emitter {
       } else {
         single ? as_.FfintSW(d, in) : as_.FfintDW(d, in);
       }
+      scale_from_fixed(true);
       result_width = n.width;
     } else {
       const V in = VectorInput(n.inputs[0], A::vr0);
@@ -3523,7 +3634,7 @@ class Emitter {
       if (lazy_fpsr_) {
         Copy(*plan_.locations[n.fpsr_in], *plan_.locations[n.fpsr_out]);
       } else {
-        as_.Movfcsr2gr(A::t1);
+        if (!cause_captured) as_.Movfcsr2gr(A::t1);
         as_.BitrevW(A::t1, A::t1);
         as_.BstrpickD(A::t1, A::t1, 7, 3);
         const R previous = Input(n.fpsr_in, A::t0);
@@ -3955,6 +4066,96 @@ class Emitter {
     NativeFloatResult(n, d, vector, half_vector, false);
     return true;
   }
+  // enable_native_fp_round: FRINTN/P/M/Z (vfrintr{ne,p,m,z}), FRINTI and
+  // FRINTX (vfrint in the guest mode, which host FCSR holds here). The values
+  // and IOC (sNaN) match ARM, but LoongArch also raises inexact, which only
+  // FRINTX does on ARM. Every other form therefore runs natively only when
+  // the guest's IXC is already set: in the FPSR value, or, with lazy or
+  // deferred Flags, pending in host Flags (both are guest exceptions there).
+  // IXC is sticky, so one more inexact cannot change it; otherwise the exact
+  // path runs.
+  bool NativeRound(const Node& n, A::Label* slow) {
+    if (!params_.enable_native_fp || !NativeRoundShape(n, params_.enable_native_fp_round))
+      return false;
+    const auto& f = n.fp;
+    const bool single = n.width == 32;
+    const bool vector = f.lanes > 1;
+    const bool half_vector = vector && f.lanes * n.width == 64;
+    BranchIfSpecialFpcr(n, slow);
+    EnsureFpEnvironment(n.fpcr_in);
+    if (!f.exact) {
+      auto* inexact_known = as_.MakeLabel();
+      const R fpsr = Input(n.fpsr_in, A::t0);
+      as_.Andi(A::t0, fpsr, 0x10);  // IXC
+      if (lazy_fpsr_ || deferred_fpsr_) {
+        as_.Bnez(A::t0, *inexact_known);
+        as_.Movfcsr2gr(A::t0);
+        as_.BstrpickD(A::t0, A::t0, 16, 16);  // Host Flag I
+      }
+      as_.Beqz(A::t0, *slow);
+      as_.Bind(inexact_known);
+    }
+    V in = VectorInput(n.inputs[0], A::vr0);
+    if (!vector || half_vector) {
+      // Ignored lanes become +0, which rounds without exceptions.
+      const unsigned keep = vector ? 8 : n.width / 8;
+      as_.VbsllV(A::vr0, in, 16 - keep);
+      as_.VbsrlV(A::vr0, A::vr0, 16 - keep);
+      in = A::vr0;
+    }
+    const V d = vector && !half_vector ? VectorResult(n.output, A::vr3) : A::vr3;
+    switch (f.rounding) {
+      case 0:
+        single ? as_.VfrintrneS(d, in) : as_.VfrintrneD(d, in);
+        break;
+      case 1:
+        single ? as_.VfrintrpS(d, in) : as_.VfrintrpD(d, in);
+        break;
+      case 2:
+        single ? as_.VfrintrmS(d, in) : as_.VfrintrmD(d, in);
+        break;
+      case 3:
+        single ? as_.VfrintrzS(d, in) : as_.VfrintrzD(d, in);
+        break;
+      default:
+        single ? as_.VfrintS(d, in) : as_.VfrintD(d, in);
+        break;
+    }
+    if (!lazy_fpsr_ && plan_.locations[n.fpsr_out]) as_.Movfcsr2gr(A::t1);
+    NativeFloatResult(n, d, vector, half_vector, false);
+    return true;
+  }
+  // enable_native_fp_vconvert. FCVTN narrows its source into both halves
+  // (the same exceptions twice) and keeps the low one; FCVTN2 packs that half
+  // above the low half of the old destination (inputs[2]).
+  bool NativeVectorConvert(const Node& n, A::Label* slow) {
+    if (!params_.enable_native_fp ||
+        !NativeVectorConvertShape(n, params_.enable_native_fp_vconvert))
+      return false;
+    const auto& f = n.fp;
+    BranchIfSpecialFpcr(n, slow);
+    EnsureFpEnvironment(n.fpcr_in);
+    const V src = VectorInput(n.inputs[0], A::vr0);
+    const bool status = !lazy_fpsr_ && plan_.locations[n.fpsr_out];
+    if (n.width == 32) {
+      const V d = VectorResult(n.output, A::vr3);
+      f.high ? as_.VfcvthDS(d, src) : as_.VfcvtlDS(d, src);
+      if (status) as_.Movfcsr2gr(A::t1);
+      NativeFloatResult(n, d, true, false, false);
+    } else if (!f.high) {
+      as_.VfcvtSD(A::vr3, src, src);
+      if (status) as_.Movfcsr2gr(A::t1);
+      NativeFloatResult(n, A::vr3, true, true, false);  // Low half, upper cleared.
+    } else {
+      as_.VfcvtSD(A::vr2, src, src);
+      if (status) as_.Movfcsr2gr(A::t1);
+      const V old = VectorInput(n.inputs[2], A::vr1);
+      const V d = VectorResult(n.output, A::vr3);
+      as_.VpackevD(d, A::vr2, old);
+      NativeFloatResult(n, d, true, false, false);
+    }
+    return true;
+  }
   void Float(const Node& n, const Block& block) {
     auto* done = as_.MakeLabel();
     auto* slow = as_.MakeLabel();
@@ -3962,7 +4163,8 @@ class Emitter {
     special_fpcr_target_ = special;
     const bool native = NativeCompare(n, slow) || NativeConvert(n, slow) ||
                         NativePairwise(n, slow) || NativeFloat(n, slow) ||
-                        NativeReciprocal(n, slow);
+                        NativeReciprocal(n, slow) || NativeRound(n, slow) ||
+                        NativeVectorConvert(n, slow);
     special_fpcr_target_ = nullptr;
     if (native && special) {
       FpSpecialSite site{&n, special, slow, done};

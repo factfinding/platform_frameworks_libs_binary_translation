@@ -7,7 +7,7 @@
 namespace berberis::aot {
 // Fixed-width little-endian protocol; Android/LoongArch64 and the Java client
 // use the same layout. Every request carries exactly one read-only regular fd.
-constexpr uint64_t kSystemProtocol = 0x325359534f544142;  // B A T O S Y S 2
+constexpr uint64_t kSystemProtocol = 0x335359534f544142;  // B A T O S Y S 3
 constexpr const char* kSystemSocket = "/dev/socket/berberis_aot";
 // kControl carries a pipe with one command line (control.h) from root, system
 // or shell; the reply carries a memfd with a JSON document.
@@ -17,13 +17,15 @@ struct SystemRequest {
   uint64_t magic = kSystemProtocol;
   Operation operation = Operation::kLookup;
   uint64_t flags = 0, hwcap = 0, entry = 0, source_offset = 0, source_size = 0;
+  uint64_t flags_high = 0;  // OptionWords::high.
+  OptionWords Options() const { return {flags, flags_high}; }
 };
 struct SystemReply {
   uint64_t magic = kSystemProtocol;
   Status status = Status::kInvalid;
   uint64_t verity = 0, reserved = 0;
 };
-static_assert(sizeof(SystemRequest) == 56 && sizeof(SystemReply) == 32);
+static_assert(sizeof(SystemRequest) == 64 && sizeof(SystemReply) == 32);
 bool SendDescriptor(int socket, const void* data, size_t size, int fd);
 bool ReceiveDescriptor(int socket, void* data, size_t size, int* fd);
 // Returns a caller-owned read-only artifact fd, or -1 without delaying the JIT

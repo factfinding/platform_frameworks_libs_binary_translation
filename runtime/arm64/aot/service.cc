@@ -21,6 +21,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <optional>
 
 #include "berberis/base/scoped_fd.h"
 #include "berberis/runtime_primitives/runtime_library.h"
@@ -140,9 +141,9 @@ int Serve(const std::string& directory) {
     bool valid = n == sizeof(request) && !(message.msg_flags & (MSG_TRUNC | MSG_CTRUNC)) &&
                  descriptors.size() == 1 && request.magic == kMagic &&
                  !(request.hwcap & ~getauxval(AT_HWCAP));
-    auto params = OptionsFromBits(request.flags);
+    auto params = OptionsFromBits(request.Options());
     params.target_hwcap = request.hwcap;
-    valid = valid && OptionBits(params) == request.flags;
+    valid = valid && OptionBits(params) == request.Options();
     struct stat st{};
     if (valid) valid = !fstat(descriptors[0], &st) && S_ISREG(st.st_mode);
     if (valid) {
@@ -185,7 +186,8 @@ bool RequestCompilation(const std::string& directory,
   if (getsockopt(socket_fd.Get(), SOL_SOCKET, SO_PEERCRED, &cred, &size) || cred.uid != getuid())
     return false;
   auto p = Normalize(params);
-  Request request{kMagic, OptionBits(p), *p.target_hwcap, entry, range.offset, range.size};
+  const auto bits = OptionBits(p);
+  Request request{kMagic, bits.low, *p.target_hwcap, entry, range.offset, range.size, bits.high};
   iovec iov{&request, sizeof(request)};
   alignas(cmsghdr) char control[CMSG_SPACE(sizeof(int))]{};
   msghdr message{};
@@ -217,7 +219,8 @@ extern "C" int BerberisAotMain(int argc, char** argv) {
   if (argc < 3 || (strcmp(argv[1], "serve") && strcmp(argv[1], "compile"))) {
     fprintf(stderr,
             "usage: berberis_aot serve PRIVATE_STORE\n"
-            "       berberis_aot compile ELF PRIVATE_STORE [--flags=NUMBER] [ENTRY_VADDR ...]\n"
+            "       berberis_aot compile ELF PRIVATE_STORE [--flags=NUMBER] [--flags-high=NUMBER] "
+            "[ENTRY_VADDR ...]\n"
             "       berberis_aot selinux-status\n");
     return 2;
   }
@@ -237,18 +240,25 @@ extern "C" int BerberisAotMain(int argc, char** argv) {
   AotBuildOptions options;
   options.params.enable_integer_ir = true;
   options.params.enable_forward_links = true;
+  std::optional<aot::OptionWords> bits;
   for (int i = 4; i < argc; ++i) {
-    bool flags = !strncmp(argv[i], "--flags=", 8);
-    const char* value = argv[i] + (flags ? 8 : 0);
+    const bool low = !strncmp(argv[i], "--flags=", 8);
+    const bool high = !strncmp(argv[i], "--flags-high=", 13);
+    const char* value = argv[i] + (low ? 8 : high ? 13 : 0);
     char* end;
     errno = 0;
     uint64_t number = strtoull(value, &end, 0);
     if (errno || end == value || *end) return 2;
-    if (flags) {
-      options.params = aot::OptionsFromBits(number);
-      if (aot::OptionBits(options.params) != number) return 2;
-    } else
+    if (low || high) {
+      if (!bits) bits.emplace();
+      (low ? bits->low : bits->high) = number;
+    } else {
       options.entry_vaddrs.push_back(number);
+    }
+  }
+  if (bits) {
+    options.params = aot::OptionsFromBits(*bits);
+    if (aot::OptionBits(options.params) != *bits) return 2;
   }
   return aot::Publish(source.Get(), argv[3], options) ? 0 : 1;
 }

@@ -188,6 +188,25 @@ struct LiteTranslateParams {
   // instead of ARM's table estimate. Special inputs give ARM's results; FPSR
   // may also show IXC, and UFC for results in the subnormal range.
   bool enable_fast_estimate = false;
+  // berberis.native_fp_round: FRINTN/P/M/Z/I as vfrintrne/rp/rm/rz/vfrint and
+  // FRINTX as vfrint. LoongArch raises inexact where ARM's FRINT (other than
+  // FRINTX) does not, so those run natively only once the guest's IXC is
+  // already set (FPSR, or pending host Flags), where it cannot change.
+  // FRINTA (ties away) keeps the exact path. Exact.
+  bool enable_native_fp_round = false;
+  // berberis.native_fp_fixed: fixed-point SCVTF/UCVTF (convert, then an exact
+  // scaling by 2^-fbits) and FCVTZS/FCVTZU (exact scaling by 2^fbits, then
+  // truncation; lanes whose scaled value could overflow take the exact
+  // path). Exact.
+  bool enable_native_fp_fixed = false;
+  // berberis.native_ucvtf64: scalar UCVTF from a 64-bit integer (X register or
+  // D element). Values below 2^63 convert as signed; larger ones are halved
+  // with a sticky bit, converted and doubled, one rounding as on ARM. Exact.
+  bool enable_native_ucvtf64 = false;
+  // berberis.native_fp_vconvert: FCVTL/FCVTL2 and FCVTN/FCVTN2 between S and
+  // D as vfcvtl/vfcvth.d.s and vfcvt.s.d (guest rounding, ARM's NaN results,
+  // like the scalar FCVT lowering; UFC as documented for native FP).
+  bool enable_native_fp_vconvert = false;
   // Not serialized. Receives the [begin, end) guest ranges that were inlined;
   // the caller publishes them as code dependencies of the translation, so
   // invalidating them also invalidates it. Set only on the foreground JIT

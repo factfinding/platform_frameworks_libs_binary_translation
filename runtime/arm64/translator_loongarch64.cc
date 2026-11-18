@@ -95,6 +95,10 @@ bool g_call_inlining_enabled = false;
 bool g_native_fz_enabled = false;
 bool g_fz_guard_sharing_enabled = false;
 bool g_native_fp_step_enabled = false;
+bool g_native_fp_round_enabled = false;
+bool g_native_fp_fixed_enabled = false;
+bool g_native_ucvtf64_enabled = false;
+bool g_native_fp_vconvert_enabled = false;
 bool g_fast_estimate = false;
 bool g_memory_ir_enabled = true;
 bool g_address_folding_enabled = true;
@@ -436,6 +440,19 @@ void UpdateIntegerIRMode() {
   static ConfigStr step_config("BERBERIS_NATIVE_FP_STEP", "berberis.native_fp_step");
   const char* step = step_config.get();
   g_native_fp_step_enabled = g_native_fp_enabled && step && strcmp(step, "1") == 0;
+  // Exact conversion/rounding lowerings, off by default like native_fp_step.
+  static ConfigStr round_config("BERBERIS_NATIVE_FP_ROUND", "berberis.native_fp_round");
+  const char* round = round_config.get();
+  g_native_fp_round_enabled = g_native_fp_enabled && round && strcmp(round, "1") == 0;
+  static ConfigStr fixed_config("BERBERIS_NATIVE_FP_FIXED", "berberis.native_fp_fixed");
+  const char* fixed = fixed_config.get();
+  g_native_fp_fixed_enabled = g_native_fp_enabled && fixed && strcmp(fixed, "1") == 0;
+  static ConfigStr ucvtf_config("BERBERIS_NATIVE_UCVTF64", "berberis.native_ucvtf64");
+  const char* ucvtf = ucvtf_config.get();
+  g_native_ucvtf64_enabled = g_native_fp_enabled && ucvtf && strcmp(ucvtf, "1") == 0;
+  static ConfigStr vconvert_config("BERBERIS_NATIVE_FP_VCONVERT", "berberis.native_fp_vconvert");
+  const char* vconvert = vconvert_config.get();
+  g_native_fp_vconvert_enabled = g_native_fp_enabled && vconvert && strcmp(vconvert, "1") == 0;
   // berberis.fast_estimate: inexact like fz_ignore and fast_nan, with the same
   // default (unset or empty means on) and per-app lookup.
   static ConfigStr estimate_config("BERBERIS_FAST_ESTIMATE", "berberis.fast_estimate");
@@ -519,6 +536,10 @@ LiteTranslateParams OptimizedCodegenParams() {
   params.enable_fz_ignore = g_fz_ignore;
   params.enable_fast_nan = g_fast_nan;
   params.enable_native_fp_step = g_native_fp_step_enabled;
+  params.enable_native_fp_round = g_native_fp_round_enabled;
+  params.enable_native_fp_fixed = g_native_fp_fixed_enabled;
+  params.enable_native_ucvtf64 = g_native_ucvtf64_enabled;
+  params.enable_native_fp_vconvert = g_native_fp_vconvert_enabled;
   params.enable_fast_estimate = g_fast_estimate;
   params.enable_memory_ir = g_memory_ir_enabled;
   params.enable_address_folding = g_address_folding_enabled;

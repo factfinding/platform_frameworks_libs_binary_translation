@@ -249,7 +249,7 @@ class Broker {
     if (request.operation == Operation::kPrivateLookup) {
       if (!PrivateSourceAllowed(source, peer.uid)) return respond(Status::kDenied);
       const auto approved = SystemCompileParams();
-      if (request.flags != OptionBits(approved) || request.hwcap != *approved.target_hwcap)
+      if (request.Options() != OptionBits(approved) || request.hwcap != *approved.target_hwcap)
         return respond(Status::kMiss);
       bool verity = false;
       // Existing artifacts keep serving; the policy only governs new compiles.
@@ -274,14 +274,14 @@ class Broker {
           return r.offset == range.offset && r.size == range.size;
         }))
       return respond(Status::kInvalid);
-    auto params = OptionsFromBits(request.flags);
+    auto params = OptionsFromBits(request.Options());
     params.target_hwcap = request.hwcap;
-    if (OptionBits(params) != request.flags) return respond(Status::kInvalid);
+    if (OptionBits(params) != request.Options()) return respond(Status::kInvalid);
     // Applications cannot create arbitrarily many flag/HWCAP variants in the
     // shared repository. Process-local experimental profiles keep using JIT or
     // the same-UID private adapter; system policy owns the shared compile profile.
     const auto approved = SystemCompileParams();
-    if (request.flags != OptionBits(approved) || request.hwcap != *approved.target_hwcap)
+    if (request.Options() != OptionBits(approved) || request.hwcap != *approved.target_hwcap)
       return respond(Status::kMiss);
     const std::string key = FileKey(source, params, range);
     bool verity = false;
@@ -430,7 +430,8 @@ class Broker {
       slot.cancel.reset(cancel_pipe[1]);
       const auto& options = slot.job.options;
       const std::string in = std::to_string(source.get()), out = std::to_string(slot.output.get());
-      const std::string flags = std::to_string(OptionBits(options.params));
+      const std::string flags = std::to_string(OptionBits(options.params).low);
+      const std::string flags_high = std::to_string(OptionBits(options.params).high);
       const std::string hwcap = std::to_string(*options.params.target_hwcap);
       const std::string offset = std::to_string(options.source_range.offset);
       const std::string size = std::to_string(options.source_range.size);
@@ -465,6 +466,7 @@ class Broker {
               entry.c_str(),
               cpu.c_str(),
               cancel.c_str(),
+              flags_high.c_str(),
               nullptr);
         _exit(127);
       }
@@ -930,10 +932,11 @@ class Broker {
 };
 
 int Worker(int argc, char** argv) {
-  if (argc != 11 || getuid() != kWorkerUid) return 2;
+  if (argc != 12 || getuid() != kWorkerUid) return 2;
   LogSelinuxStatus("worker", true);
-  uint64_t values[9];
-  for (int i = 0; i < 9; ++i)
+  // in out flags hwcap offset size entry cpu cancel flags_high
+  uint64_t values[10];
+  for (int i = 0; i < 10; ++i)
     if (!Number(argv[i + 2], &values[i])) return 2;
   if (values[0] > INT_MAX || values[1] > INT_MAX || values[7] < kMinCompileCpuSeconds ||
       values[7] > kMaxCompileCpuSeconds || values[8] > INT_MAX)
@@ -945,7 +948,7 @@ int Worker(int argc, char** argv) {
     return 1;
   EnterIdleScheduling();
   AotBuildOptions options;
-  options.params = OptionsFromBits(values[2]);
+  options.params = OptionsFromBits({values[2], values[9]});
   options.params.target_hwcap = values[3];
   options.source_range = {values[4], values[5]};
   options.entry_vaddrs = {values[6]};

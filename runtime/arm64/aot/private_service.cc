@@ -339,13 +339,14 @@ struct PrivateAotRepository::Impl {
                                        "worker",
                                        {uint64_t(snapshot.get()),
                                         uint64_t(output.get()),
-                                        OptionBits(active.params),
+                                        OptionBits(active.params).low,
                                         *active.params.target_hwcap,
                                         0,
                                         0,
                                         active.entry,
                                         budget,
-                                        uint64_t(cancel_reader.get())},
+                                        uint64_t(cancel_reader.get()),
+                                        OptionBits(active.params).high},
                                        2,
                                        cancel_reader.get());
         compiling = true;
@@ -506,7 +507,7 @@ int PrivateAotRepository::Lookup(int source,
   if (!PrivateSourceAllowed(source, uid) || generation == p.generations.end() || r.source_offset ||
       r.source_size)
     return -1;
-  auto params = OptionsFromBits(r.flags);
+  auto params = OptionsFromBits(r.Options());
   params.target_hwcap = r.hwcap;
   const std::string version = FileKey(source, params);
   const std::string directory = p.Directory(uid, generation->second);

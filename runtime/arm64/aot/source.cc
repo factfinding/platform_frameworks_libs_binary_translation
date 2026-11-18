@@ -107,6 +107,15 @@ LiteTranslateParams SystemCompileParams() {
   }
   p.enable_native_fp_step =
       p.enable_native_fp && enabled("BERBERIS_NATIVE_FP_STEP", "berberis.native_fp_step", false);
+  p.enable_native_fp_round =
+      p.enable_native_fp && enabled("BERBERIS_NATIVE_FP_ROUND", "berberis.native_fp_round", false);
+  p.enable_native_fp_fixed =
+      p.enable_native_fp && enabled("BERBERIS_NATIVE_FP_FIXED", "berberis.native_fp_fixed", false);
+  p.enable_native_ucvtf64 =
+      p.enable_native_fp && enabled("BERBERIS_NATIVE_UCVTF64", "berberis.native_ucvtf64", false);
+  p.enable_native_fp_vconvert =
+      p.enable_native_fp &&
+      enabled("BERBERIS_NATIVE_FP_VCONVERT", "berberis.native_fp_vconvert", false);
   {
     ConfigStr config("BERBERIS_FAST_ESTIMATE", "berberis.fast_estimate");
     const char* value = config.get();
