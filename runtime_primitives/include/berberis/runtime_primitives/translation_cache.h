@@ -119,6 +119,18 @@ class TranslationCache {
   }
   void NotifyGuestMappingChange();
 
+  // Host code that no entry reaches any more but the code pool still holds:
+  // translations superseded by a gear-up or cached upgrade, and invalidated
+  // ones. Diagnostics only.
+  struct CodeStats {
+    uint64_t superseded_bytes = 0;
+    uint64_t invalidated_bytes = 0;
+  };
+  CodeStats code_stats() {
+    std::lock_guard<std::mutex> lock(mutex_);
+    return code_stats_;
+  }
+
   // Pair around a non-CLONE_VM clone, with signals blocked. The cloning thread
   // must not itself be translating or wrapping a function. Locking before clone
   // preserves the maps' invariants; resetting an inherited mutex alone cannot.
@@ -274,6 +286,7 @@ class TranslationCache {
 
   // Guest code entries for all guest PCs ever looked up.
   ForeverMap<GuestAddr, GuestCodeEntry> guest_entries_;
+  CodeStats code_stats_;  // Protected by mutex_.
 
   // Maps guest code addresses to the host address of the translated code.
   TableOfTables<GuestAddr, HostCodeAddr> address_map_{kEntryNotTranslated};

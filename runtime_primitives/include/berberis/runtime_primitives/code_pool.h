@@ -181,6 +181,11 @@ class CodePool {
   // endregion
 
   size_t GetTotalSize() const { return detached_size_ + (current_address_ - exec_.begin()); }
+  // GetTotalSize() for a thread that does not hold the pool lock (diagnostics).
+  size_t GetTotalSizeLocked() {
+    std::lock_guard<std::mutex> lock(mutex_);
+    return GetTotalSize();
+  }
 
  private:
   ExecRegion exec_;

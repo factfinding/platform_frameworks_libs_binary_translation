@@ -17,11 +17,13 @@
 #include "translator.h"
 
 #include <unistd.h>
+#include <algorithm>
 #include <array>
 #include <atomic>
 #include <cerrno>
 #include <chrono>
 #include <cinttypes>
+#include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <string>
@@ -39,6 +41,7 @@
 #include "berberis/interpreter/arm64/interpreter.h"
 #include "berberis/kernel_api/run_guest_syscall.h"
 #include "berberis/lite_translator/lite_translate_region.h"
+#include "berberis/runtime_primitives/code_pool.h"
 #include "berberis/runtime_primitives/fallback_monitor.h"
 #include "berberis/runtime_primitives/hot_profile.h"
 #include "berberis/runtime_primitives/mapped_aot.h"
@@ -248,6 +251,21 @@ void UpdateRuntimeDiagnostics() {
       profiling && (strcmp(profiling, "1") == 0 || (package && strcmp(profiling, package) == 0));
 }
 
+// Where the code installed by the last TryLiteTranslateAndInstallRegion on
+// this thread came from; compile-time statistics count only compilations.
+enum class InstallSource { kCompiled, kPersistentCache, kMappedAot };
+thread_local InstallSource g_install_source = InstallSource::kCompiled;
+
+// Compile-time histogram buckets by guest bytes: <=64, <=128, <=256, <=512,
+// <=1024 and larger.
+constexpr unsigned kCompileSizeBuckets = 6;
+unsigned CompileSizeBucket(size_t guest_bytes) {
+  unsigned bucket = 0;
+  for (size_t limit = 64; bucket + 1 < kCompileSizeBuckets && guest_bytes > limit; limit *= 2)
+    ++bucket;
+  return bucket;
+}
+
 // Metrics are disabled with the existing profiling switch. Counts and wall
 // times are per host thread and tier; no atomics or clocks on region execution.
 class RuntimeCompilationSample {
@@ -261,10 +279,15 @@ class RuntimeCompilationSample {
     if (!enabled_) return;
     const uint64_t end = TranslationClockNanos();
     metrics.total_ns = start_ && end >= start_ ? end - start_ : 0;
+    struct Bucket {
+      uint64_t count = 0, ns = 0, max_ns = 0;
+    };
     struct Totals {
       TranslationMetrics stages;
       uint64_t attempts = 0;
       uint64_t installs = 0;
+      uint64_t cache_hits = 0, aot_hits = 0;
+      Bucket compiled[kCompileSizeBuckets];
     };
     static thread_local Totals totals[2];
     static thread_local pid_t owner_pid = 0;
@@ -279,6 +302,18 @@ class RuntimeCompilationSample {
     auto& sum = totals[gear_up_];
     ++sum.attempts;
     sum.installs += installed;
+    if (installed) {
+      if (source == InstallSource::kPersistentCache) {
+        ++sum.cache_hits;
+      } else if (source == InstallSource::kMappedAot) {
+        ++sum.aot_hits;
+      } else {
+        auto& bucket = sum.compiled[CompileSizeBucket(guest_bytes)];
+        ++bucket.count;
+        bucket.ns += metrics.total_ns;
+        bucket.max_ns = std::max(bucket.max_ns, metrics.total_ns);
+      }
+    }
 #define ADD_STAGE(field) sum.stages.field += metrics.field
     ADD_STAGE(decode_ns);
     ADD_STAGE(optimize_ns);
@@ -329,9 +364,42 @@ class RuntimeCompilationSample {
         m.unified_native_regions,
         m.unified_native_instructions,
         m.unified_native_spills);
+    // Compiled regions by guest size as count/avg_us/max_us, cache and AOT
+    // hits, and host code the pools keep: total, and superseded or
+    // invalidated translations no entry reaches any more.
+    char buckets[kCompileSizeBuckets][48];
+    for (unsigned i = 0; i < kCompileSizeBuckets; ++i) {
+      const auto& b = sum.compiled[i];
+      snprintf(buckets[i],
+               sizeof(buckets[i]),
+               "%" PRIu64 "/%" PRIu64 "/%" PRIu64,
+               b.count,
+               b.count ? b.ns / b.count / 1000 : 0,
+               b.max_ns / 1000);
+    }
+    const auto code = TranslationCache::GetInstance()->code_stats();
+    TRACE_AND_ALOGD(
+        "berberis-la64: compile-hist tier=%u cache_hits=%" PRIu64 " aot_hits=%" PRIu64
+        " le64=%s le128=%s le256=%s le512=%s le1k=%s gt1k=%s pool_bytes=%zu cold_pool_bytes=%zu"
+        " superseded_bytes=%" PRIu64 " invalidated_bytes=%" PRIu64,
+        gear_up_ ? 2u : 1u,
+        sum.cache_hits,
+        sum.aot_hits,
+        buckets[0],
+        buckets[1],
+        buckets[2],
+        buckets[3],
+        buckets[4],
+        buckets[5],
+        GetDefaultCodePoolInstance()->GetTotalSizeLocked(),
+        GetColdCodePoolInstance()->GetTotalSizeLocked(),
+        code.superseded_bytes,
+        code.invalidated_bytes);
   }
   TranslationMetrics metrics;
   bool installed = false;
+  size_t guest_bytes = 0;
+  InstallSource source = InstallSource::kCompiled;
 
  private:
   bool enabled_;
@@ -684,8 +752,10 @@ std::tuple<bool, HostCodePiece, size_t> TryLiteTranslateAndInstallRegion(
   }
   HostCodePiece aot_piece{};
   size_t aot_coverage = 0;
+  g_install_source = InstallSource::kCompiled;
   if (TryMappedAot(pc, cache_params, &aot_piece, &aot_coverage)) {
     *optimized = true;
+    g_install_source = InstallSource::kMappedAot;
     return {true, aot_piece, aot_coverage};
   }
   PersistentCodeTicket cached_ticket;
@@ -702,6 +772,7 @@ std::tuple<bool, HostCodePiece, size_t> TryLiteTranslateAndInstallRegion(
                         static_cast<unsigned long>(pc),
                         static_cast<unsigned long>(cached_size / 4));
     }
+    g_install_source = InstallSource::kPersistentCache;
     return install_code(&cached_code, cached_size, "cached_la64", true, cached_ticket.pc);
   }
   // Reuse the already validated foreground ticket on ordinary misses. Only an
@@ -717,7 +788,8 @@ std::tuple<bool, HostCodePiece, size_t> TryLiteTranslateAndInstallRegion(
     TranslationStageTimer install(params.metrics ? &params.metrics->install_ns : nullptr);
     if (ticket && !params.enable_self_profiling && !Inlined(params))
       persistent->Store(ticket, machine_code, size);
-    return install_code(&machine_code, size, "lite_la64");
+    return install_code(
+        &machine_code, size, params.enable_self_profiling ? "lite_la64" : "hot_la64");
   }
   RecordJitRejection(stop_pc);
   if (size == 0) {
@@ -736,7 +808,8 @@ std::tuple<bool, HostCodePiece, size_t> TryLiteTranslateAndInstallRegion(
   TranslationStageTimer install(params.metrics ? &params.metrics->install_ns : nullptr);
   if (ticket && !params.enable_self_profiling && !Inlined(params))
     persistent->Store(ticket, prefix_code, size);
-  return install_code(&prefix_code, size, "lite_la64_prefix");
+  return install_code(
+      &prefix_code, size, params.enable_self_profiling ? "lite_la64_prefix" : "hot_la64_prefix");
 }
 
 bool TranslateRegion(GuestAddr pc, bool gear_up = false) {
@@ -839,6 +912,8 @@ bool TranslateRegion(GuestAddr pc, bool gear_up = false) {
         }
       }
       sample.installed = true;
+      sample.guest_bytes = size;
+      sample.source = g_install_source;
       if (gear_up) {
         TranslationStageTimer profile(metrics ? &metrics->profile_ns : nullptr);
         RecordHotRegionForProfiling(pc, size);

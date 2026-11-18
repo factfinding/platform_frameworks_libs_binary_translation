@@ -107,6 +107,8 @@ GuestCodeEntry* TranslationCache::LockForGearUpTranslation(GuestAddr pc) {
     return nullptr;
   }
 
+  // The first-gear code stays in the code pool after the gear-up.
+  code_stats_.superseded_bytes += entry->host_size;
   LockForTranslationUnsafe(entry);
   return entry;
 }
@@ -146,6 +148,7 @@ size_t TranslationCache::PublishCachedRegions(uint64_t epoch,
     auto* entry = LookupGuestCodeEntryUnsafe(region.pc);
     if (slot->load() != kEntryNotTranslated) {
       if (!entry || entry->kind != GuestCodeEntry::Kind::kLiteTranslated) continue;
+      code_stats_.superseded_bytes += entry->host_size;
     } else {
       bool added;
       entry = AddUnsafe(
@@ -200,6 +203,7 @@ size_t TranslationCache::SetTranslatedRegionsAndUnlock(GuestAddr pc,
       if (kind != GuestCodeEntry::Kind::kLiteOptimized || !secondary ||
           secondary->kind != GuestCodeEntry::Kind::kLiteTranslated)
         continue;
+      code_stats_.superseded_bytes += secondary->host_size;
     } else {
       bool added;
       secondary = AddUnsafe(
@@ -268,6 +272,10 @@ bool TranslationCache::InvalidateEntryUnsafe(ForeverMap<GuestAddr, GuestCodeEntr
     return true;
   }
   ForgetDependenciesUnsafe(it->first);
+  using Kind = GuestCodeEntry::Kind;
+  if (entry->kind == Kind::kLiteTranslated || entry->kind == Kind::kLiteOptimized ||
+      entry->kind == Kind::kHeavyOptimized)
+    code_stats_.invalidated_bytes += entry->host_size;
   entry->host_code->store(kEntryNotTranslated);
   guest_entries_.erase(it);
   return true;
