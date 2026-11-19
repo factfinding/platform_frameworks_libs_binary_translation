@@ -232,6 +232,18 @@ const char* GetProfilingConfig() {
   return var.get();
 }
 
+bool ProfilingConfigSelects(const char* config, const char* name) {
+  if (!config || !name) return false;
+  const size_t length = strlen(name);
+  for (const char* entry = config;;) {
+    const char* comma = strchr(entry, ',');
+    const size_t n = comma ? size_t(comma - entry) : strlen(entry);
+    if (n == length && !strncmp(entry, name, n)) return true;
+    if (!comma) return false;
+    entry = comma + 1;
+  }
+}
+
 uintptr_t GetEntryPointOverride() {
   static ConfigStr var("BERBERIS_ENTRY_POINT", "berberis.entry_point");
   static uintptr_t entry_point = ParseAddr(var.get());

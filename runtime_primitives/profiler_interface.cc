@@ -46,8 +46,8 @@ int ProfilerOpenLogFile() {
   if (strcmp(env, "1") == 0) {
     // Special case - profile everything.
   } else if (app) {
-    // Running an app - must match package name.
-    if (strcmp(app, env) != 0) {
+    // Running an app - must be one of the comma-separated package names.
+    if (!ProfilingConfigSelects(env, app)) {
       TRACE("Profiling: Skipping: app %s doesn't match filter %s", app, env);
       return -1;
     }

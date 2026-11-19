@@ -2231,7 +2231,7 @@ PersistentCodeCache* GetPersistentCodeCache() {
   const char* profiling = GetProfilingConfig();
   const char* package = GetAppPackageName();
   options.diagnostics =
-      profiling && (!strcmp(profiling, "1") || (package && !strcmp(profiling, package)));
+      profiling && (!strcmp(profiling, "1") || ProfilingConfigSelects(profiling, package));
   options.disk_bytes = ConfigMiB(
       "BERBERIS_CODE_CACHE_DISK_MB", "berberis.code_cache_disk_mb", options.disk_bytes, 1024);
   options.memory_bytes = ConfigMiB(

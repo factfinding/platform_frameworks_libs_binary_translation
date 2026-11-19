@@ -6,6 +6,7 @@
 // invalidated translations.
 #include "gtest/gtest.h"
 
+#include "berberis/base/config_globals.h"
 #include "berberis/guest_state/guest_addr.h"
 #include "berberis/runtime_primitives/runtime_library.h"
 #include "berberis/runtime_primitives/translation_cache.h"
@@ -46,6 +47,18 @@ TEST(TranslationCodeStatsTest, CountsSupersededAndInvalidatedHostCode) {
   EXPECT_FALSE(tc.InvalidateGuestRange(kPc, kOther + 16));
   EXPECT_EQ(tc.code_stats().invalidated_bytes, 340u);
   EXPECT_EQ(tc.code_stats().superseded_bytes, 100u);
+}
+
+// berberis.profiling selects apps by a comma-separated package list.
+TEST(TranslationCodeStatsTest, ProfilingConfigSelectsListedPackages) {
+  EXPECT_TRUE(ProfilingConfigSelects("com.a.b", "com.a.b"));
+  EXPECT_TRUE(ProfilingConfigSelects("com.a.b,tv.c.d", "tv.c.d"));
+  EXPECT_TRUE(ProfilingConfigSelects("com.a.b,tv.c.d", "com.a.b"));
+  EXPECT_FALSE(ProfilingConfigSelects("com.a.b,tv.c.d", "com.a"));
+  EXPECT_FALSE(ProfilingConfigSelects("com.a.bc", "com.a.b"));
+  EXPECT_FALSE(ProfilingConfigSelects("com.a.b,", "com.a"));
+  EXPECT_FALSE(ProfilingConfigSelects(nullptr, "com.a.b"));
+  EXPECT_FALSE(ProfilingConfigSelects("com.a.b", nullptr));
 }
 
 }  // namespace

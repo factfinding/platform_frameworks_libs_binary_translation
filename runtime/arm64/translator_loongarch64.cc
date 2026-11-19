@@ -249,7 +249,7 @@ void UpdateRuntimeDiagnostics() {
   const char* profiling = GetProfilingConfig();
   const char* package = GetAppPackageName();
   g_runtime_diagnostics_enabled =
-      profiling && (strcmp(profiling, "1") == 0 || (package && strcmp(profiling, package) == 0));
+      profiling && (strcmp(profiling, "1") == 0 || ProfilingConfigSelects(profiling, package));
 }
 
 // Where the code installed by the last TryLiteTranslateAndInstallRegion on

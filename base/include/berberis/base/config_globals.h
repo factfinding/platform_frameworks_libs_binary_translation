@@ -48,6 +48,9 @@ const char* GetTranslationModeConfig();
 const char* GetJitThresholdConfig();
 
 const char* GetProfilingConfig();
+// True when `name` is one of the comma-separated entries of a
+// berberis.profiling value (e.g. "com.a.b,com.c.d"). "1" is not special here.
+bool ProfilingConfigSelects(const char* config, const char* name);
 
 uintptr_t GetEntryPointOverride();
 
