@@ -45,6 +45,9 @@ struct PersistentCodeStats {
 enum class PersistentCodeLoadResult { kHit, kPending, kMissing, kInvalid, kContended };
 
 struct PersistentCodeCacheOptions {
+  // Per-process cache directory quota. Zero means no quota: shards grow to the
+  // corruption bound (kMaxShardBytes) and nothing is evicted for space; the
+  // runtime uses that unless berberis.code_cache_disk_mb sets a quota.
   size_t disk_bytes = 128 * 1024 * 1024;
   // Decoded record allocations and conservative container accounting. The
   // executable code pool and bounded worker scratch space are separate.
@@ -65,6 +68,10 @@ struct PersistentCodeCacheOptions {
   // Compact worker-only disk locations, separate from decoded records. Zero
   // disables reuse; no file descriptors or decoded code are retained here.
   size_t read_index_bytes = 8 * 1024 * 1024;
+  // Raise the read-index budget to the locations of every record on disk
+  // (counted at startup, at most 64 MiB), so that a large cache does not
+  // reparse shard catalogs on every miss. Off for fixed-budget tests.
+  bool scale_read_index = false;
   // Deterministic race tests only. Called by the worker outside all cache locks,
   // after sorting and before source/epoch revalidation. Runtime leaves this null.
   void (*preinstall_sorted_for_testing)(void*) = nullptr;

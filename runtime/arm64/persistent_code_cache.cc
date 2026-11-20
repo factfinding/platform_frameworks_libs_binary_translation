@@ -89,15 +89,20 @@ constexpr size_t kMaxSource = 1024;
 constexpr size_t kMaxCode = 64 * 1024;
 constexpr size_t kMaxRecord = 96 * 1024;
 constexpr size_t kShardCount = 64;
-constexpr size_t kMaxShardBytes = 16 * 1024 * 1024;
-constexpr size_t kMaxShardEntries = 8192;
+// Corruption bounds of one shard file, not a quota: with disk_bytes == 0
+// (the runtime default) shards grow up to these, 16 GiB in all.
+constexpr size_t kMaxShardBytes = 256 * 1024 * 1024;
+constexpr size_t kMaxShardEntries = 65536;
 constexpr size_t kShardHeaderBytes = 88;
 // Fixed catalog metadata indexes all entries without decompressing machine code.
 constexpr size_t kCatalogEntryBytes = 272;
 constexpr size_t kMaxIndexRecords = 131072;
 constexpr size_t kMaxModuleInstallBytes = 16 * 1024 * 1024;
 constexpr size_t kMaxHistory = 16384;
-constexpr size_t kBloomWords = 512;  // 256 KiB total, independent of disk quota.
+// Minimum Bloom filter per shard (256 KiB in all). Each shard's filter grows
+// to keep at least 16 bits per record (see BloomWordsFor).
+constexpr size_t kBloomWords = 512;
+constexpr size_t kMaxReadIndexBytes = 64 * 1024 * 1024;
 constexpr size_t kMaxQueueBytes = 2 * 1024 * 1024;
 constexpr uint64_t kFormat = 0x33434a3436414c42;  // BLA64JC3, little endian.
 constexpr uint64_t kShardFormat = 0x3348533436414c42;
@@ -655,8 +660,9 @@ Bytes EncodeHistory(const History& history, const std::string& space) {
   return bytes;
 }
 PersistentCodeCacheOptions NormalizeOptions(PersistentCodeCacheOptions options) {
-  options.disk_bytes =
-      std::clamp(options.disk_bytes, size_t{2 * 1024 * 1024}, kShardCount * kMaxShardBytes);
+  if (options.disk_bytes)  // Zero: no quota.
+    options.disk_bytes =
+        std::clamp(options.disk_bytes, size_t{2 * 1024 * 1024}, kShardCount * kMaxShardBytes);
   options.memory_bytes = std::min(options.memory_bytes, size_t{64 * 1024 * 1024});
   options.install_bytes = std::min(options.install_bytes, size_t{128 * 1024 * 1024});
   options.demand_wait_ms = std::min(options.demand_wait_ms, uint32_t{50});
@@ -664,7 +670,12 @@ PersistentCodeCacheOptions NormalizeOptions(PersistentCodeCacheOptions options) 
   options.read_index_bytes = std::min(options.read_index_bytes, size_t{8 * 1024 * 1024});
   return options;
 }
-size_t ConfigMiB(const char* env, const char* property, size_t fallback, size_t maximum) {
+// `zero` admits "0" (no quota) as a value.
+size_t ConfigMiB(const char* env,
+                 const char* property,
+                 size_t fallback,
+                 size_t maximum,
+                 bool zero = false) {
   ConfigStr value(env, property);
   if (!value.get() || !value.get()[0]) return fallback;
   size_t n = 0;
@@ -672,7 +683,7 @@ size_t ConfigMiB(const char* env, const char* property, size_t fallback, size_t 
     if (*p < '0' || *p > '9' || n > maximum) return fallback;
     n = n * 10 + (*p - '0');
   }
-  return n && n <= maximum ? n * 1024 * 1024 : fallback;
+  return (n || zero) && n <= maximum ? n * 1024 * 1024 : fallback;
 }
 }  // namespace
 
@@ -682,8 +693,10 @@ struct PersistentCodeCache::Impl {
         directory(std::move(path)),
         pid(GetpidSyscall()),
         options(NormalizeOptions(requested)),
-        shard_bytes((options.disk_bytes - (2 * (80 + kMaxHistory * SHA256_DIGEST_LENGTH))) /
-                    kShardCount),
+        shard_bytes(options.disk_bytes
+                        ? (options.disk_bytes - (2 * (80 + kMaxHistory * SHA256_DIGEST_LENGTH))) /
+                              kShardCount
+                        : kMaxShardBytes),
         space(Digest(host.build_id)) {
     RegisterForkHandlers();
     if (g_cache_fork_handlers_registered && !host.build_id.empty()) {
@@ -759,7 +772,13 @@ struct PersistentCodeCache::Impl {
   std::unordered_map<std::string, Resident> resident;
   std::map<uint64_t, std::string> recency;
   uint64_t clock = kMaxHistory + 1024;
-  std::array<std::array<uint64_t, kBloomWords>, kShardCount> bloom{};
+  // Per-shard Bloom filters (power-of-two words) and the records added since
+  // each was sized; mutex held.
+  std::array<std::vector<uint64_t>, kShardCount> bloom;
+  std::array<size_t, kShardCount> bloom_count{};
+  // Read-index budget raised by scale_read_index after the startup scan;
+  // g_cache_io_mutex held, like the read indexes.
+  size_t read_index_limit = 0;
   std::deque<std::string> reads;
   std::unordered_set<std::string> pending_reads;
   LiteTranslateParams runtime_params;
@@ -818,23 +837,43 @@ struct PersistentCodeCache::Impl {
     }
     return fd;
   }
-  static std::array<size_t, 3> BloomBits(const std::string& key) {
+  // At least 16 bits per record (3 probes: under 0.5% false positives).
+  static size_t BloomWordsFor(size_t records) {
+    size_t words = kBloomWords;
+    while (words * 64 < records * 16) words *= 2;
+    return words;
+  }
+  static std::array<size_t, 3> BloomBits(const std::string& key, size_t words) {
     std::array<size_t, 3> bits;
     for (unsigned i = 0; i < bits.size(); ++i) {
-      uint16_t n;
-      memcpy(&n, key.data() + 2 + i * 2, 2);
-      bits[i] = n % (kBloomWords * 64);
+      uint32_t n;
+      memcpy(&n, key.data() + 2 + i * 4, 4);
+      bits[i] = n & (words * 64 - 1);
     }
     return bits;
   }
   void AddBloom(const std::string& key) {  // mutex held.
-    auto& words = bloom[ShardFor(key)];
-    for (size_t bit : BloomBits(key)) words[bit / 64] |= uint64_t{1} << (bit % 64);
+    const unsigned shard = ShardFor(key);
+    auto& words = bloom[shard];
+    if (words.empty()) words.assign(kBloomWords, 0);
+    for (size_t bit : BloomBits(key, words.size())) words[bit / 64] |= uint64_t{1} << (bit % 64);
+    ++bloom_count[shard];
+  }
+  // Rebuild one shard's filter for `keys`, with room to double; mutex held.
+  template <typename Keys>
+  void ResetBloom(unsigned shard, const Keys& keys, size_t count) {
+    bloom[shard].assign(BloomWordsFor(2 * count), 0);
+    bloom_count[shard] = 0;
+    for (const auto& key : keys) AddBloom(key);
+  }
+  bool BloomOverloaded(unsigned shard) const {  // mutex held.
+    return bloom_count[shard] * 16 > bloom[shard].size() * 64;
   }
   bool MaybeOnDisk(const std::string& key) const {  // mutex held.
     if (!ready) return true;
     const auto& words = bloom[ShardFor(key)];
-    for (size_t bit : BloomBits(key))
+    if (words.empty()) return false;
+    for (size_t bit : BloomBits(key, words.size()))
       if (!(words[bit / 64] & (uint64_t{1} << (bit % 64)))) return false;
     return true;
   }
@@ -1334,6 +1373,23 @@ struct PersistentCodeCache::Impl {
         touches.Touch(item.entry.key);
         ++written;
       }
+      // A growing shard resizes its filter from every key it now holds: the
+      // surviving old entries (an append keeps them all) and this batch. Only
+      // this worker adds keys, so they are gathered outside the lock.
+      bool overloaded;
+      {
+        std::lock_guard guard(mutex);
+        overloaded = BloomOverloaded(shard);
+      }
+      if (overloaded) {
+        std::vector<std::string> keys;
+        keys.reserve(old.size() + items.size());
+        if (appending)
+          for (const auto& entry : old) keys.push_back(entry.key);
+        for (const auto& item : items) keys.push_back(item.entry.key);
+        std::lock_guard guard(mutex);
+        ResetBloom(shard, keys, keys.size());
+      }
     }
     return ok;
   }
@@ -1420,8 +1476,9 @@ struct PersistentCodeCache::Impl {
     std::sort(
         scratch.begin(), scratch.end(), [](const auto& a, const auto& b) { return a.key < b.key; });
     size_t charge = scratch.capacity() * sizeof(RecordLocation);
-    if (!options.read_index_bytes || charge > options.read_index_bytes) return scratch;
-    while (read_index_bytes + charge > options.read_index_bytes) {
+    const size_t limit = std::max(options.read_index_bytes, read_index_limit);
+    if (!options.read_index_bytes || charge > limit) return scratch;
+    while (read_index_bytes + charge > limit) {
       unsigned oldest = kShardCount;
       for (unsigned i = 0; i < kShardCount; ++i)
         if (!read_indexes[i].entries.empty() &&
@@ -1522,6 +1579,7 @@ struct PersistentCodeCache::Impl {
       }
     }
     std::vector<WarmEntry> candidates;
+    size_t disk_records = 0;
     for (unsigned shard = 0; shard < kShardCount; ++shard) {
       std::lock_guard io(g_cache_io_mutex);
       int dir = OpenDirectory();
@@ -1536,9 +1594,12 @@ struct PersistentCodeCache::Impl {
       ScopedFd close_file(fd);
       auto entries = ReadCatalog(fd, shard, space);
       {
+        std::vector<std::string> keys;
+        keys.reserve(entries.size());
+        for (const auto& entry : entries) keys.push_back(entry.key);
+        disk_records += entries.size();
         std::lock_guard lock(mutex);
-        bloom[shard].fill(0);
-        for (const auto& entry : entries) AddBloom(entry.key);
+        ResetBloom(shard, keys, keys.size());
       }
       {
         for (const auto& entry : entries) {
@@ -1583,6 +1644,11 @@ struct PersistentCodeCache::Impl {
       budget -= estimate;
       selected.push_back(entry.key);
       selected_ranks.emplace(entry.key, warm_base + entry.rank);
+    }
+    if (options.scale_read_index) {
+      std::lock_guard io(g_cache_io_mutex);
+      read_index_limit =
+          std::min(kMaxReadIndexBytes, disk_records * sizeof(RecordLocation) * 5 / 4);
     }
     ReadBatch(selected, true, &selected_ranks);
     {
@@ -2232,8 +2298,11 @@ PersistentCodeCache* GetPersistentCodeCache() {
   const char* package = GetAppPackageName();
   options.diagnostics =
       profiling && (!strcmp(profiling, "1") || ProfilingConfigSelects(profiling, package));
-  options.disk_bytes = ConfigMiB(
-      "BERBERIS_CODE_CACHE_DISK_MB", "berberis.code_cache_disk_mb", options.disk_bytes, 1024);
+  // No disk quota unless berberis.code_cache_disk_mb sets one; 0 also means
+  // none. Users clear caches through berberis_aot ctl or waydroid-desktop.
+  options.disk_bytes =
+      ConfigMiB("BERBERIS_CODE_CACHE_DISK_MB", "berberis.code_cache_disk_mb", 0, 16384, true);
+  options.scale_read_index = true;
   options.memory_bytes = ConfigMiB(
       "BERBERIS_CODE_CACHE_MEMORY_MB", "berberis.code_cache_memory_mb", options.memory_bytes, 64);
   ConfigStr prewarm("BERBERIS_CODE_CACHE_PREWARM", "berberis.code_cache_prewarm");

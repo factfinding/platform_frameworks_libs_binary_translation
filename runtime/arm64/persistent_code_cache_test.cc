@@ -2136,6 +2136,71 @@ TEST_F(PersistentCodeCacheTest, SmallDiskQuotaEvictsOldRecordsAndCountsHistory) 
   EXPECT_TRUE(LoadVariant(reader, variants.back()));
 }
 
+TEST_F(PersistentCodeCacheTest, UnlimitedDiskQuotaKeepsRecordsAndGrowsBloomFilter) {
+  Source({0x11000400});
+  auto params = Params();
+  MachineCode code;
+  code.RecordCodeReferences(true);
+  auto [ok, end] = TryLiteTranslateRegion(Pc(), &code, params);
+  ASSERT_TRUE(ok);
+  PersistentCodeCacheOptions options;
+  options.disk_bytes = 0;
+  options.scale_read_index = true;
+  // Smaller than this shard's locations: only the scaled budget keeps them.
+  options.read_index_bytes = 64 * 1024;
+  // More records than the minimum Bloom filter covers at 16 bits per record.
+  constexpr size_t kRecords = 2600;
+  constexpr size_t kAbsent = 1024;
+  std::vector<unsigned> variants, absent;
+  auto probe_absent = [&](PersistentCodeCache& cache) {
+    // Never-stored keys of the same shard: a filter sized for its records
+    // queues almost no disk reads (an unresized one about ten).
+    const auto before = cache.stats();
+    for (unsigned n : absent) {
+      auto p = Params(1);
+      p.counter_threshold += n;
+      MachineCode unused;
+      size_t size;
+      EXPECT_FALSE(cache.Load(cache.Prepare(Pc(1), p), p, &unused, &size));
+      if (cache.stats().read_requests != before.read_requests) cache.WaitForIdle();
+    }
+    return cache.stats().read_requests - before.read_requests;
+  };
+  {
+    PersistentCodeCache writer(cache_dir_, options);
+    writer.WaitForIdle();
+    unsigned shard = static_cast<unsigned char>(writer.Prepare(Pc(), params).key[0]) % 64;
+    for (unsigned i = 0; variants.size() + absent.size() < kRecords + kAbsent && i < 400000; ++i) {
+      auto p = params;
+      p.counter_threshold += i;
+      if (static_cast<unsigned char>(writer.Prepare(Pc(), p).key[0]) % 64 != shard) continue;
+      (variants.size() < kRecords ? variants : absent).push_back(i);
+    }
+    ASSERT_EQ(variants.size(), kRecords);
+    ASSERT_EQ(absent.size(), kAbsent);
+    for (size_t i = 0; i < variants.size(); ++i) {
+      auto p = params;
+      p.counter_threshold += variants[i];
+      ASSERT_NO_FATAL_FAILURE(QueueTicket(writer, writer.Prepare(Pc(), p), code, end - Pc()));
+      if ((i + 1) % 64 == 0) writer.WaitForIdle();
+    }
+    writer.WaitForIdle();
+    EXPECT_EQ(writer.stats().written, kRecords);
+    EXPECT_LE(probe_absent(writer), 3u);  // Grown while persisting.
+  }
+  options.prewarm = false;
+  PersistentCodeCache reader(cache_dir_, options);
+  reader.WaitForIdle();
+  for (unsigned n : {variants.front(), variants[kRecords / 2], variants.back()}) {
+    EXPECT_FALSE(LoadVariant(reader, n));
+    reader.WaitForIdle();
+    EXPECT_TRUE(LoadVariant(reader, n));
+  }
+  EXPECT_LE(probe_absent(reader), 3u);  // Sized by the startup scan.
+  // Every record's location fits the scaled read index.
+  EXPECT_EQ(reader.stats().read_catalog_parses, 1u);
+}
+
 TEST_F(PersistentCodeCacheTest, RawEncodingAndCompressedEncodingExecuteIdentically) {
   Source({0x11000400});
   {
