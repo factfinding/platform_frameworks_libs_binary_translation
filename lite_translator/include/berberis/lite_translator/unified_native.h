@@ -8,5 +8,11 @@ namespace berberis {
 std::tuple<bool, GuestAddr> TryUnifiedNative(GuestAddr start,
                                              MachineCode* code,
                                              const LiteTranslateParams& params);
+// Whether the unified backend translates `word` at `pc`.
+bool UnifiedNativeSupports(uint32_t word, GuestAddr pc);
+// Whether `word` (a system call, counter read or instruction cache operation)
+// leaves the region for the runtime, so that execution resumes after it only
+// through dispatch.
+bool UnifiedNativeRuntimeBoundary(uint32_t word);
 }  // namespace berberis
 #endif

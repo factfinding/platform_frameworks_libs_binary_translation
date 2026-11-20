@@ -10,6 +10,9 @@
 // list, lines of "hex-file-offset size" (for example the gear-up regions of
 // an app's persistent JIT cache), evenly sampled.
 //   BERBERIS_COMPILE_BENCH_SAMPLES  windows per file (default 2000)
+//   BERBERIS_COMPILE_BENCH_UNITS=1   each listed window is a function (up to
+//                                   128 KiB), compiled as second-tier P1
+//                                   function-level units instead
 //   BERBERIS_COMPILE_BENCH_VARIANTS comma-separated variants (default "0,1"):
 //                                   0 = baseline allocator, 1 = scalable
 #include <elf.h>
@@ -28,6 +31,7 @@
 #include <string>
 #include <vector>
 #include "aot/format.h"
+#include "aot/function_units.h"
 #include "berberis/assembler/machine_code.h"
 #include "berberis/lite_translator/guest_code_view.h"
 #include "berberis/lite_translator/lite_translate_region.h"
@@ -87,7 +91,8 @@ std::vector<Elf64_Phdr> ExecutableSegments(const uint8_t* data, size_t size) {
 std::vector<Window> ListedWindows(const uint8_t* data,
                                   size_t size,
                                   const std::string& list,
-                                  size_t samples) {
+                                  size_t samples,
+                                  uint64_t max_bytes = 1024) {
   std::vector<Window> all;
   const auto segments = ExecutableSegments(data, size);
   FILE* f = fopen(list.c_str(), "r");
@@ -96,8 +101,8 @@ std::vector<Window> ListedWindows(const uint8_t* data,
   while (fscanf(f, "%llx %llu", &offset, &bytes) == 2) {
     for (const auto& p : segments)
       if (offset >= p.p_offset && offset < p.p_offset + p.p_filesz && !(offset & 3)) {
-        const uint32_t window =
-            std::min<uint64_t>({bytes, 1024, (p.p_offset + p.p_filesz - offset) & ~uint64_t{3}});
+        const uint32_t window = std::min<uint64_t>(
+            {bytes, max_bytes, (p.p_offset + p.p_filesz - offset) & ~uint64_t{3}});
         if (window) all.push_back({p.p_vaddr + (offset - p.p_offset), data + offset, window});
         break;
       }
@@ -186,6 +191,42 @@ Result Compile(const std::vector<Window>& windows, LiteTranslateParams base) {
   return result;
 }
 
+// Function-level units: each window is one function.
+struct UnitResult {
+  aot::FunctionUnitStats stats;
+  uint64_t whole = 0, units_guest_bytes = 0, host_bytes = 0, cpu_ns = 0, max_ns = 0;
+  std::vector<uint64_t> per_function_ns;
+  TranslationMetrics metrics;
+  uint64_t hash = 0xcbf29ce484222325;
+};
+
+UnitResult CompileUnits(const std::vector<Window>& windows, LiteTranslateParams base) {
+  UnitResult result;
+  FpHelperSharingContext fp_sharing;
+  base.fp_helper_sharing_context = &fp_sharing;
+  base.symbolic_references = true;
+  for (const auto& w : windows) {
+    auto local = base;
+    local.source = GuestCodeView{w.pc, std::span<const uint8_t>(w.bytes, w.size)};
+    local.metrics = &result.metrics;
+    const uint64_t begin = ThreadCpuNs();
+    auto units = aot::CompileFunctionUnits(w.pc, w.pc + w.size, local, &result.stats);
+    const uint64_t ns = ThreadCpuNs() - begin;
+    result.cpu_ns += ns;
+    result.max_ns = std::max(result.max_ns, ns);
+    result.per_function_ns.push_back(ns);
+    if (units.size() == 1 && units[0].start == w.pc && units[0].end == w.pc + w.size)
+      ++result.whole;
+    for (const auto& unit : units) {
+      result.units_guest_bytes += unit.end - unit.start;
+      result.host_bytes += unit.code->install_size();
+      for (uint32_t i = 0; i < unit.code->install_size(); ++i)
+        result.hash = (result.hash ^ *unit.code->AddrAs<uint8_t>(i)) * 1099511628211;
+    }
+  }
+  return result;
+}
+
 uint64_t Percentile(std::vector<uint64_t> values, double fraction) {
   if (values.empty()) return 0;
   std::sort(values.begin(), values.end());
@@ -229,13 +270,53 @@ TEST(CompileTimeBenchmark, RealLibraries) {
     close(fd);
     ASSERT_NE(map, MAP_FAILED);
     const auto* bytes = static_cast<const uint8_t*>(map);
-    auto windows = windows_list.empty() ? SampleWindows(bytes, st.st_size, samples)
-                                        : ListedWindows(bytes, st.st_size, windows_list, samples);
+    const bool units = getenv("BERBERIS_COMPILE_BENCH_UNITS") != nullptr;
+    auto windows =
+        windows_list.empty()
+            ? SampleWindows(bytes, st.st_size, samples)
+            : ListedWindows(bytes, st.st_size, windows_list, samples, units ? 32768 * 4 : 1024);
     ASSERT_FALSE(windows.empty()) << path;
     // Fault the sampled pages in before timing.
     volatile uint64_t touch = 0;
     for (const auto& w : windows)
       for (uint32_t i = 0; i < w.size; i += 4) touch = touch + w.bytes[i];
+    if (units) {
+      uint64_t function_bytes = 0;
+      for (const auto& w : windows) function_bytes += w.size;
+      const auto r = CompileUnits(windows, base);
+      const auto& s = r.stats;
+      printf("{\"file\":\"%s\",\"mode\":\"units\",\"functions\":%zu,\"function_bytes\":%" PRIu64
+             ",\"whole\":%" PRIu64 ",\"units\":%" PRIu64 ",\"windows\":%" PRIu64
+             ",\"entries\":%" PRIu64 ",\"unsupported_words\":%" PRIu64 ",\"splits\":%" PRIu64
+             ",\"dropped_words\":%" PRIu64 ",\"unit_guest_bytes\":%" PRIu64
+             ",\"host_bytes\":%" PRIu64 ",\"spills\":%" PRIu64
+             ",\"cpu_ms\":%.1f,\"decode_ms\":%.1f,\"allocate_ms\":%.1f,\"emit_ms\":%.1f"
+             ",\"p50_us\":%.1f,\"p99_us\":%.1f,\"max_us\":%.1f,\"hash\":\"%016" PRIx64 "\"}\n",
+             path.c_str(),
+             windows.size(),
+             function_bytes,
+             r.whole,
+             s.units,
+             s.windows,
+             s.entries,
+             s.unsupported,
+             s.splits,
+             s.dropped,
+             r.units_guest_bytes,
+             r.host_bytes,
+             r.metrics.unified_native_spills,
+             r.cpu_ns / 1e6,
+             r.metrics.decode_ns / 1e6,
+             r.metrics.optimize_ns / 1e6,
+             r.metrics.emit_ns / 1e6,
+             Percentile(r.per_function_ns, 0.5) / 1e3,
+             Percentile(r.per_function_ns, 0.99) / 1e3,
+             r.max_ns / 1e3,
+             r.hash);
+      fflush(stdout);
+      munmap(map, st.st_size);
+      continue;
+    }
     std::vector<Result> results;
     for (int variant : variants) {
       auto params = base;

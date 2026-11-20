@@ -39,6 +39,7 @@ cc_library_static {
                 "aot/control.cc",
                 "aot/format.cc",
                 "aot/compiler.cc",
+                "aot/function_units.cc",
                 "aot/loader.cc",
                 "aot/runtime.cc",
                 "aot/selinux.cc",

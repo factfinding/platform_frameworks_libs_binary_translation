@@ -5260,6 +5260,14 @@ std::optional<opt::InlineCallee> InlinableCallee(uint32_t word,
   return std::nullopt;
 }
 
+bool UnifiedNativeSupports(uint32_t word, GuestAddr pc) {
+  return opt::SupportsArm64(word, pc);
+}
+
+bool UnifiedNativeRuntimeBoundary(uint32_t word) {
+  return opt::IsArm64RuntimeBoundary(word);
+}
+
 std::tuple<bool, GuestAddr> TryUnifiedNative(GuestAddr start,
                                              MachineCode* code,
                                              const LiteTranslateParams& p) {
