@@ -1195,6 +1195,93 @@ void Differential(const std::vector<uint32_t>& words,
     EXPECT_EQ(reference.pc, expected.cpu.insn_addr);
   }
 }
+// A function-level unit (LiteTranslateParams::unit_entries) entered at each
+// of its entries runs exactly like the interpreter and the reference IR from
+// that PC: a loop back to an earlier block, code after a RET reachable only
+// through an entry, and an entry whose path loops back before it.
+TEST(UnifiedNativeTest, FunctionUnitEntriesMatchInterpreterAndReference) {
+  InitHostEntries();
+  const uint32_t kCbzX4Minus3 = 0xb4000000u | ((uint32_t(-3) & 0x7ffff) << 5) | 4;
+  const std::vector<uint32_t> words = {
+      0x91000400,    // 0: add x0, x0, #1
+      0xf1000442,    // 1: subs x2, x2, #1
+      0x54ffffc1,    // 2: b.ne 0
+      0x8b020003,    // 3: add x3, x0, x2
+      0xd65f03c0,    // 4: ret
+      0x91000884,    // 5: add x4, x4, #2 (entry; follows a RET)
+      kCbzX4Minus3,  // 6: cbz x4, 3
+      0x9b007c85,    // 7: mul x5, x4, x0 (entry)
+      0xd65f03c0,    // 8: ret
+  };
+  const GuestAddr pc = ToGuestAddr(words.data());
+  const std::vector<GuestAddr> entries = {pc + 5 * 4, pc + 7 * 4};
+  MachineCode code;
+  TranslationMetrics m;
+  LiteTranslateParams p;
+  p.allow_dispatch = false;
+  p.enable_integer_ir = true;
+  p.enable_unified_native = true;
+  p.enable_forward_links = true;
+  p.metrics = &m;
+  p.end_pc = pc + words.size() * 4;
+  p.unit_entries = &entries;
+  auto [ok, end] = TryLiteTranslateRegion(pc, &code, p);
+  ASSERT_TRUE(ok);
+  ASSERT_EQ(end, p.end_pc);
+  ASSERT_EQ(m.unified_native_regions, 1u);
+  ASSERT_EQ(code.entry_points().size(), 3u);
+  EXPECT_EQ(code.entry_points()[0].guest_offset, 0u);
+  EXPECT_EQ(code.entry_points()[0].host_offset, 0u);
+  EXPECT_EQ(code.entry_points()[1].guest_offset, 5u * 4);
+  EXPECT_EQ(code.entry_points()[2].guest_offset, 7u * 4);
+  EXPECT_EQ(code.entry_points()[2].guest_size, 2u * 4);
+  ScopedExecRegion exec(&code);
+  auto ir = opt::BuildArm64Region(words, pc, 256, {}, entries);
+  ASSERT_TRUE(ir.region);
+  ASSERT_EQ(ir.region->entry_count, 3u);
+  ASSERT_FALSE(opt::Verify(*ir.region));
+  NoMemory memory;
+  uint64_t seed = 0x5eed1234;
+  for (unsigned trial = 0; trial < 96; ++trial) {
+    SCOPED_TRACE(trial);
+    const unsigned e = trial % 3;
+    const GuestAddr entry = e ? entries[e - 1] : pc;
+    ThreadState actual{}, expected{};
+    for (auto& x : actual.cpu.x) x = Rand(seed);
+    actual.cpu.x[2] = trial % 5 + 1;                                     // Loop count.
+    actual.cpu.x[4] = (trial / 3) % 4 == 0 ? uint64_t(-2) : Rand(seed);  // cbz taken or not.
+    actual.cpu.sp = Rand(seed);
+    actual.cpu.flags = trial & 15;
+    actual.cpu.cached_fpcr = 0x1000000;
+    for (auto& v : actual.cpu.v) v = (__uint128_t{Rand(seed)} << 64) | Rand(seed);
+    opt::GuestState reference;
+    for (unsigned r = 0; r < 31; ++r) reference.slots[r].low = actual.cpu.x[r];
+    for (unsigned r = 0; r < 32; ++r)
+      reference.slots[32 + r] = {uint64_t(actual.cpu.v[r]), uint64_t(actual.cpu.v[r] >> 64)};
+    reference.slots[31].low = actual.cpu.sp;
+    reference.slots[opt::kNzcvSlot].low = actual.cpu.flags;
+    reference.slots[opt::kFpcrSlot].low = actual.cpu.cached_fpcr;
+    reference.slots[opt::kFpsrSlot].low = actual.cpu.emulated_fpsr;
+    ASSERT_EQ(opt::Execute(*ir.region, reference, memory, 10000, e).status,
+              opt::ExecuteStatus::kExit);
+    expected.cpu = actual.cpu;
+    expected.cpu.insn_addr = entry;
+    for (unsigned steps = 0; expected.cpu.insn_addr >= pc && expected.cpu.insn_addr < p.end_pc;
+         ++steps) {
+      ASSERT_LT(steps, 10000u);
+      InterpretInsn(&expected);
+    }
+    actual.cpu.insn_addr = entry;
+    SetResidence(actual, kOutsideGeneratedCode);
+    berberis_RunGeneratedCode(
+        &actual, AsHostCode(exec.GetHostCodeAddr() + code.entry_points()[e].host_offset));
+    Compare(actual.cpu, expected.cpu);
+    for (unsigned r = 0; r < 31; ++r) EXPECT_EQ(reference.slots[r].low, expected.cpu.x[r]) << r;
+    EXPECT_EQ(reference.slots[opt::kNzcvSlot].low, expected.cpu.flags);
+    EXPECT_EQ(reference.pc, expected.cpu.insn_addr);
+  }
+}
+
 TEST(UnifiedNativeTest, DivideAndWideMultiplyExtremeInputsAndAliases) {
   for (uint32_t opcode :
        {0x1ac00800u, 0x1ac00c00u, 0x9ac00800u, 0x9ac00c00u, 0x9b407c00u, 0x9bc07c00u})

@@ -257,7 +257,8 @@ bool Analyze(const Region& r, const OptimizationOptions& options, OptimizationSt
   a.reachable.resize(r.blocks.size());
   a.edges.resize(r.blocks.size());
   a.reachable[0] = true;
-  for (auto v : r.blocks[0].parameters) a.facts[v] = Fact::Any();
+  for (BlockId b = 0; b < r.entry_count; ++b)
+    for (auto v : r.blocks[b].parameters) a.facts[v] = Fact::Any();
   bool changed = true;
   auto merge = [&](ValueId id, Fact fact) {
     auto next = Join(a.facts[id], fact);

@@ -141,7 +141,8 @@ std::optional<FpClassFacts> AnalyzeFpClasses(const Region& region, unsigned max_
   std::vector<Known> values(region.values.size());
   std::vector<bool> reachable(region.blocks.size());
   reachable[0] = true;
-  for (auto id : region.blocks[0].parameters) values[id] = Known::Any();
+  for (BlockId b = 0; b < region.entry_count; ++b)
+    for (auto id : region.blocks[b].parameters) values[id] = Known::Any();
   bool changed = true;
   unsigned visits = 0;
   auto merge = [&](ValueId id, Known value) {

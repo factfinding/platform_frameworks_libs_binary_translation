@@ -668,7 +668,12 @@ struct Region {
   uint64_t source_begin = 0, source_end = 0;
   std::vector<uint32_t> source;  // Own immutable dependencies; no caller buffer lifetime.
   std::vector<Value> values;
-  std::vector<Block> blocks;  // Synthetic entry block 0 handles loop backedges to the root.
+  // Blocks [0, entry_count) are synthetic entries: no nodes, external
+  // parameters (the guest state at entry), and one edge to the code block at
+  // their pc. Block 0 enters at source_begin; this also handles loop
+  // backedges to the root. No edge targets an entry block.
+  std::vector<Block> blocks;
+  uint32_t entry_count = 1;
   std::vector<Snapshot> snapshots;
   // Guest code of inlined callees, [begin, end), outside the source window.
   // Their nodes carry the callee's own guest addresses. Not in `source`.
@@ -702,10 +707,14 @@ bool IsArm64RuntimeBoundary(uint32_t word);
 bool SupportsArm64(uint32_t word, uint64_t pc);
 // `callees` are inlined at their call sites; together with `words` they count
 // against `max_instructions`. An ineligible callee fails the whole build.
+// `entries` are further entry PCs inside the window (sorted, unique, aligned,
+// not `pc`), for example the return points of calls: each gets a synthetic
+// entry block. Entries and callees exclude each other.
 BuildResult BuildArm64Region(std::span<const uint32_t> words,
                              uint64_t pc,
                              unsigned max_instructions = 256,
-                             std::span<const InlineCallee> callees = {});
+                             std::span<const InlineCallee> callees = {},
+                             std::span<const uint64_t> entries = {});
 std::optional<std::string> Verify(const Region& region);
 
 class Memory {
@@ -762,9 +771,11 @@ struct ExecuteResult {
 // FP arithmetic is validated with external ARM/QEMU oracle data in native tests.
 // This integer/bit reference rejects FP regions BEFORE executing any effects;
 // it must never silently approximate FP flags/NaNs using host C++ arithmetic.
+// Enters at entry block `entry` (< region.entry_count).
 ExecuteResult Execute(const Region& region,
                       GuestState& state,
                       Memory& memory,
-                      uint64_t max_blocks = 10000);
+                      uint64_t max_blocks = 10000,
+                      unsigned entry = 0);
 }  // namespace berberis::opt
 #endif

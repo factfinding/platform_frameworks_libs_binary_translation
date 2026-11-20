@@ -11096,7 +11096,10 @@ std::tuple<bool, GuestAddr> TryLiteTranslateRegion(GuestAddr start_pc,
     return {false, start_pc};
   if (params.enable_unified_native) {
     auto result = TryUnifiedNative(start_pc, machine_code, params);
-    if (std::get<0>(result)) return result;
+    // A function-level unit has no Lite form: Lite code would ignore its entries.
+    if (std::get<0>(result) || params.unit_entries) return result;
+  } else if (params.unit_entries) {
+    return {false, start_pc};
   }
   using arm64::IntegerIROp;
   std::vector<arm64::IntegerIRInsn> integer_ir;

@@ -1208,9 +1208,15 @@ bool MayInlineCalleeWord(uint32_t word) {
 BuildResult BuildArm64Region(std::span<const uint32_t> words,
                              uint64_t pc,
                              unsigned budget,
-                             std::span<const InlineCallee> callees) {
+                             std::span<const InlineCallee> callees,
+                             std::span<const uint64_t> entries) {
   if (words.empty() || pc % 4 || words.size() > (UINT64_MAX - pc) / 4)
     return {std::nullopt, BuildFailure::kInvalidRange, pc};
+  if (!entries.empty() && !callees.empty()) return {std::nullopt, BuildFailure::kInvalidRange, pc};
+  for (size_t i = 0; i < entries.size(); ++i)
+    if (entries[i] % 4 || entries[i] <= pc || entries[i] >= pc + words.size() * 4 ||
+        (i && entries[i] <= entries[i - 1]))
+      return {std::nullopt, BuildFailure::kInvalidRange, entries[i]};
   size_t total = words.size();
   for (const auto& callee : callees) total += callee.words.size();
   if (total > budget) return {std::nullopt, BuildFailure::kBudget, pc};
@@ -1264,6 +1270,7 @@ BuildResult BuildArm64Region(std::span<const uint32_t> words,
       segment.leaders.insert(at + 4);
     }
   }
+  for (uint64_t entry : entries) segments[0].leaders.insert(entry);
   for (const auto& [call_pc, index] : sites) {
     const auto& d = segments[0].decoded[(call_pc - pc) / 4];
     if (d.kind != Kind::kBranch || !d.link || d.target != segments[index].pc)
@@ -1275,9 +1282,11 @@ BuildResult BuildArm64Region(std::span<const uint32_t> words,
   r.source.assign(words.begin(), words.end());
   for (unsigned i = 1; i < segments.size(); ++i)
     r.inlined.push_back({segments[i].pc, segments[i].end});
-  r.blocks.emplace_back();
+  r.entry_count = 1 + entries.size();
+  r.blocks.resize(r.entry_count);
   r.blocks[0].pc = pc;
-  std::vector<unsigned> segment_of{0};
+  for (size_t i = 0; i < entries.size(); ++i) r.blocks[1 + i].pc = entries[i];
+  std::vector<unsigned> segment_of(r.entry_count, 0);
   auto add_blocks = [&](unsigned index, uint64_t leader) {
     auto& segment = segments[index];
     segment.ids[leader] = r.blocks.size();
@@ -1310,8 +1319,9 @@ BuildResult BuildArm64Region(std::span<const uint32_t> words,
     auto it = segment.ids.find(target);
     return Edge{it == segment.ids.end() ? kInvalid : it->second, target, state};
   };
-  r.blocks[0].successors.push_back(edge_in(segments[0], pc, r.blocks[0].parameters));
-  for (BlockId b = 1; b < r.blocks.size(); ++b) {
+  for (BlockId b = 0; b < r.entry_count; ++b)
+    r.blocks[b].successors.push_back(edge_in(segments[0], r.blocks[b].pc, r.blocks[b].parameters));
+  for (BlockId b = r.entry_count; b < r.blocks.size(); ++b) {
     auto& block = r.blocks[b];
     const Segment& segment = segments[segment_of[b]];
     auto edge = [&](uint64_t target, const StateValues& state) {
@@ -2132,6 +2142,17 @@ std::optional<std::string> Verify(const Region& r) {
       r.source.size() > (UINT64_MAX - r.source_begin) / 4 ||
       r.source_end != r.source_begin + r.source.size() * 4)
     return "invalid source/entry";
+  if (!r.entry_count || r.entry_count > r.blocks.size() || r.blocks[0].pc != r.source_begin)
+    return "invalid entry blocks";
+  for (BlockId b = 0; b < r.entry_count; ++b) {
+    const auto& entry = r.blocks[b];
+    if (!entry.nodes.empty() || entry.successors.size() != 1 || entry.condition != kInvalid ||
+        entry.dynamic_target != kInvalid || entry.runtime != RuntimeOperation::kNone ||
+        entry.successors[0].target == kInvalid || entry.successors[0].exit_pc != entry.pc ||
+        entry.successors[0].arguments != entry.parameters || entry.pc < r.source_begin ||
+        entry.pc >= r.source_end || (b && entry.pc <= r.blocks[b - 1].pc))
+      return "invalid entry block";
+  }
   std::vector<bool> definitions(r.values.size());
   auto define = [&](ValueId id, Type type, BlockId b, int i) {
     if (id >= r.values.size() || definitions[id]) return false;
@@ -2436,7 +2457,8 @@ std::optional<std::string> Verify(const Region& r) {
          (block.condition_width != 32 && block.condition_width != 64)))
       return "invalid condition";
     for (const auto& edge : block.successors) {
-      if (edge.target != kInvalid && (edge.target == 0 || edge.target >= r.blocks.size()))
+      if (edge.target != kInvalid &&
+          (edge.target < r.entry_count || edge.target >= r.blocks.size()))
         return "invalid successor";
       if (edge.exit_pc % 4) return "unaligned successor";
       if (edge.target != kInvalid && r.blocks[edge.target].pc != edge.exit_pc)
@@ -2453,8 +2475,12 @@ std::optional<std::string> Verify(const Region& r) {
   return std::nullopt;
 }
 
-ExecuteResult Execute(const Region& r, GuestState& state, Memory& memory, uint64_t budget) {
-  if (Verify(r)) return {ExecuteStatus::kInvalidIR};
+ExecuteResult Execute(const Region& r,
+                      GuestState& state,
+                      Memory& memory,
+                      uint64_t budget,
+                      unsigned entry) {
+  if (Verify(r) || entry >= r.entry_count) return {ExecuteStatus::kInvalidIR};
   for (const auto& b : r.blocks)
     for (const auto& n : b.nodes)
       if (n.op == Op::kFloat) return {ExecuteStatus::kUnsupportedFloatingPoint};
@@ -2463,8 +2489,8 @@ ExecuteResult Execute(const Region& r, GuestState& state, Memory& memory, uint64
     for (unsigned s = 0; s < kStateSlots; ++s) state.slots[s] = values[snapshot[s]];
     state.pc = pc;
   };
-  for (unsigned s = 0; s < kStateSlots; ++s) values[r.blocks[0].parameters[s]] = state.slots[s];
-  BlockId current = 0;
+  for (unsigned s = 0; s < kStateSlots; ++s) values[r.blocks[entry].parameters[s]] = state.slots[s];
+  BlockId current = entry;
   for (uint64_t steps = 0; steps < budget; ++steps) {
     const auto& block = r.blocks[current];
     for (const auto& n : block.nodes) {

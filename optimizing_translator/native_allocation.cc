@@ -158,7 +158,8 @@ std::optional<NativeAllocation> AllocateNative(const Region& r,
       // Only parameters actually used by computations merit a location. Merely
       // forwarding an untouched architectural register keeps its existing home.
       // There is no fixed half-bank reservation; pressure decides which values spill.
-      if (bi && scores[s] && out.last_use[id] >= 0) {
+      // Entry blocks receive the guest state from outside, in its homes.
+      if (bi >= r.entry_count && scores[s] && out.last_use[id] >= 0) {
         candidate[id] = true;
         ordered.push_back(id);
       }
@@ -359,7 +360,7 @@ std::optional<NativeAllocation> AllocateNative(const Region& r,
       for (auto z : affinity[v])
         if (v < z) prefer(v, z, 1);
   }
-  for (unsigned bi = 1; bi < r.blocks.size(); ++bi)
+  for (unsigned bi = r.entry_count; bi < r.blocks.size(); ++bi)
     for (const auto& e : r.blocks[bi].successors)
       if (e.target != kInvalid) {
         // An edge runs about as often as the colder of its two blocks: a

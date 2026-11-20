@@ -332,12 +332,13 @@ std::vector<bool> FzNormalValues(const Region& r) {
       }
     }
   // Block parameters: optimistic, then refuted by any incoming argument. The
-  // entry block's parameters come from outside the region.
-  for (unsigned b = 1; b < r.blocks.size(); ++b)
+  // entry blocks' parameters come from outside the region.
+  for (unsigned b = r.entry_count; b < r.blocks.size(); ++b)
     for (ValueId p : r.blocks[b].parameters)
       if (p != kInvalid && p < normal.size() && r.values[p].definition < 0) normal[p] = true;
-  for (ValueId p : r.blocks[0].parameters)
-    if (p != kInvalid && p < normal.size()) normal[p] = false;
+  for (unsigned b = 0; b < r.entry_count; ++b)
+    for (ValueId p : r.blocks[b].parameters)
+      if (p != kInvalid && p < normal.size()) normal[p] = false;
   for (bool changed = true; changed;) {
     changed = false;
     for (const auto& b : r.blocks)
@@ -705,6 +706,20 @@ class Emitter {
   }
   void Run() {
     for (unsigned i = 0; i < region_.blocks.size(); ++i) labels_.push_back(as_.MakeLabel());
+    EmitPrologue();
+    costs_.Area(CodeArea::kBody);
+    // Only an external entry imports homes. Internal edges pass the block
+    // arguments directly into their assigned locations, including root loops.
+    // The root entry falls through into the first code block, its target.
+    const BlockId first = region_.entry_count;
+    CHECK_EQ(region_.blocks[0].successors[0].target, first);
+    Transfer(Locations(region_.blocks[0].successors[0].arguments), first);
+    EmitBlocks();
+    EmitColdPaths();
+  }
+
+ private:
+  void EmitPrologue() {
     if (frame_) as_.AddiD(A::sp, A::sp, -int(frame_));
     // Homes are still in ThreadState: an external entry imports them below.
     if (settle_at_entry_) SettleHostFpFlags();
@@ -724,11 +739,9 @@ class Emitter {
       else
         SetFpEnvironment(true);
     }
-    costs_.Area(CodeArea::kBody);
-    // Only an external entry imports homes. Internal edges pass the block
-    // arguments directly into their assigned locations, including root loops.
-    Transfer(Locations(region_.blocks[0].successors[0].arguments), 1);
-    for (unsigned b = 1; b < region_.blocks.size(); ++b) {
+  }
+  void EmitBlocks() {
+    for (unsigned b = region_.entry_count; b < region_.blocks.size(); ++b) {
       const auto& block = region_.blocks[b];
       as_.Bind(labels_[b]);
       hardware_flags_ = kInvalid;  // No flag-state assumption at a CFG join.
@@ -803,9 +816,29 @@ class Emitter {
       } else
         EdgeExit(block, block.successors[0], block.successors[0].target == b + 1);
     }
+  }
+  void EmitColdPaths() {
     // Keep normal fallthrough contiguous. Side edges retain their own parallel
     // copies, while pending-signal materialization is always out of the hot path.
     costs_.Area(CodeArea::kControl);
+    // Further entries of a function-level unit. The dispatcher enters with s7
+    // holding the entry's guest PC, while the region addresses guest PCs
+    // relative to source_begin: rebase it, then run the same prologue.
+    std::vector<uint32_t> entry_hosts{0};
+    for (BlockId e = 1; e < region_.entry_count; ++e) {
+      const auto& entry = region_.blocks[e];
+      entry_hosts.push_back(as_.pc());
+      const int64_t delta = static_cast<int64_t>(entry.pc - region_.source_begin);
+      if (delta <= 2048) {
+        as_.AddiD(A::s7, A::s7, -delta);
+      } else {
+        as_.LiOptimized(A::t0, delta);
+        as_.SubD(A::s7, A::s7, A::t0);
+      }
+      EmitPrologue();
+      Transfer(Locations(entry.successors[0].arguments), entry.successors[0].target);
+      as_.B(*labels_[entry.successors[0].target]);
+    }
     for (const auto& side : side_exits_) {
       as_.Bind(side.label);
       const auto& block = region_.blocks[side.block];
@@ -834,9 +867,18 @@ class Emitter {
     for (const auto& body : fp_bodies_) EmitFpBody(body);
     as_.Finalize();
     costs_.Finish();
+    if (region_.entry_count > 1) {
+      // Each entry covers the rest of the window. Code entered there can also
+      // reach blocks before it: an installer must make the whole window
+      // [source_begin, source_end) a dependency of every entry.
+      for (BlockId e = 0; e < region_.entry_count; ++e)
+        code_->AddEntryPoint({.guest_offset = uint32_t(region_.blocks[e].pc - region_.source_begin),
+                              .guest_size = uint32_t(region_.source_end - region_.blocks[e].pc),
+                              .host_offset = entry_hosts[e],
+                              .host_size = code_->install_size() - entry_hosts[e]});
+    }
   }
 
- private:
   struct Recovery {
     A::Label* label;
     RecoveryRecord record;
@@ -5203,7 +5245,26 @@ std::tuple<bool, GuestAddr> TryUnifiedNative(GuestAddr start,
   // 128-word build, which keeps its own 64-word fallback.
   const unsigned kNativeRegionBudget = p.enable_wide_hot_regions ? 256 : 128;
   const unsigned fallback_words = p.enable_wide_hot_regions ? 128 : 64;
-  const auto end = std::min<uint64_t>(p.end_pc, start + kNativeRegionBudget * 4);
+  // A function-level unit takes the caller's whole window and entries; the
+  // window loop below does not run. Its safety bound is box64's block limit.
+  constexpr uint64_t kMaxUnitWords = 32768;
+  const bool unit = p.unit_entries != nullptr;
+  if (unit) {
+    if (p.inlined_code || p.end_pc - start > kMaxUnitWords * 4) return {false, start};
+    for (auto pc = start; pc + 4 <= p.end_pc; pc += 4) {
+      uint32_t word;
+      if (p.source) {
+        auto read = p.source->ReadInstruction(pc);
+        if (!read) return {false, start};
+        word = *read;
+      } else {
+        word = *ToHostAddr<const uint32_t>(pc);
+      }
+      if (!opt::SupportsArm64(word, pc)) return {false, pc};
+      words.push_back(word);
+    }
+  }
+  const auto end = unit ? start : std::min<uint64_t>(p.end_pc, start + kNativeRegionBudget * 4);
   auto smaller = [&]() {
     decode.End();
     auto limited = p;
@@ -5292,7 +5353,9 @@ std::tuple<bool, GuestAddr> TryUnifiedNative(GuestAddr start,
   if (words.empty()) return {false, start};
   // Callees past a shrunken end are gone with their calls.
   std::erase_if(callees, [&](const auto& c) { return c.call_pc >= start + words.size() * 4; });
-  auto built = opt::BuildArm64Region(words, start, kNativeRegionBudget, callees);
+  auto built = unit ? opt::BuildArm64Region(words, start, words.size(), {}, *p.unit_entries)
+                    : opt::BuildArm64Region(words, start, kNativeRegionBudget, callees);
+  if (unit && !built.region) return {false, start};
   if (!built.region && !callees.empty()) {
     // Keep the region that ended at the first call before inlining.
     words.resize(std::min(words.size(), first_call));
@@ -5378,6 +5441,7 @@ std::tuple<bool, GuestAddr> TryUnifiedNative(GuestAddr start,
   }
   if (!allocation || FrameBytes(*built.region, *allocation) > 2032) {
     allocate.End();
+    if (unit) return {false, start};
     if (!callees.empty()) {
       // The larger inlined region did not fit; the plain one may.
       auto plain = p;

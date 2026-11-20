@@ -223,6 +223,14 @@ struct LiteTranslateParams {
   // path, never for AOT or the persistent cache, whose records would carry
   // code from outside their validated source window.
   std::vector<std::pair<GuestAddr, GuestAddr>>* inlined_code = nullptr;
+  // A function-level unit (second-tier P1, offline AOT): when set, the unified
+  // backend compiles the whole window [start, end_pc) as one region, without
+  // the hot-region window policy (it does not stop at returns or branches out),
+  // entered also at these PCs (sorted, unique, inside the window, not start).
+  // Its MachineCode gets one entry point per entry, the first at start. Every
+  // failure returns false; an unsupported instruction returns its PC so the
+  // caller can split the window there.
+  const std::vector<GuestAddr>* unit_entries = nullptr;
   // Not serialized. Whether guest code at [pc, pc + size) may be read now.
   bool (*code_readable)(GuestAddr pc, size_t size) = nullptr;
   // Per-artifact planning state, not serialized. Null uses bounded JIT history;
