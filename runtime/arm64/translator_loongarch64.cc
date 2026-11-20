@@ -16,6 +16,11 @@
 
 #include "translator.h"
 
+#include <pthread.h>
+#include <signal.h>
+#include <sys/resource.h>
+#include <sys/syscall.h>
+#include <sys/uio.h>
 #include <unistd.h>
 #include <algorithm>
 #include <array>
@@ -23,16 +28,23 @@
 #include <cerrno>
 #include <chrono>
 #include <cinttypes>
+#include <condition_variable>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <deque>
+#include <mutex>
+#include <new>
+#include <span>
 #include <string>
 #include <tuple>
+#include <unordered_set>
 #include <vector>
 
 #include "berberis/base/checks.h"
 #include "berberis/base/config.h"
 #include "berberis/base/config_globals.h"
+#include "berberis/base/gettid.h"
 #include "berberis/base/logging.h"
 #include "berberis/base/tracing.h"
 #include "berberis/guest_os_primitives/guest_map_shadow.h"
@@ -40,6 +52,7 @@
 #include "berberis/guest_state/guest_state.h"
 #include "berberis/interpreter/arm64/interpreter.h"
 #include "berberis/kernel_api/run_guest_syscall.h"
+#include "berberis/lite_translator/guest_code_view.h"
 #include "berberis/lite_translator/lite_translate_region.h"
 #include "berberis/runtime_primitives/code_pool.h"
 #include "berberis/runtime_primitives/fallback_monitor.h"
@@ -118,6 +131,10 @@ bool g_branchless_select_enabled = true;
 bool g_return_cache_enabled = false;
 std::atomic<uint64_t> g_jit_successes;
 std::atomic<uint64_t> g_jit_gear_ups;
+// Background gear-up workers (berberis.background_gear_up); 0 compiles on the
+// executing thread.
+constexpr unsigned kMaxGearUpWorkers = 4;
+unsigned g_background_gear_up_workers = 0;
 std::atomic<uint64_t> g_jit_fallbacks;
 std::atomic<uint64_t> g_jit_cold_interpretations;
 std::atomic<uint64_t> g_jit_guest_insns;
@@ -676,6 +693,15 @@ void UpdateGearSwitchThreshold() {
   g_gear_switch_threshold = static_cast<uint32_t>(threshold);
 }
 
+void UpdateBackgroundGearUp() {
+  static ConfigStr config("BERBERIS_BACKGROUND_GEAR_UP", "berberis.background_gear_up");
+  const char* value = config.get();
+  g_background_gear_up_workers =
+      value && value[0] >= '1' && value[0] <= char('0' + kMaxGearUpWorkers) && !value[1]
+          ? value[0] - '0'
+          : 0;
+}
+
 void UpdateMaxRegionInsns() {
   static ConfigStr config("BERBERIS_MAX_REGION_INSNS", "berberis.max_region_insns");
   const char* value = config.get();
@@ -719,16 +745,25 @@ bool IsGuestCodeReadable(GuestAddr pc, size_t size) {
   return GuestMapShadow::GetInstance()->IsExecutable(pc, size);
 }
 
+// With a snapshot (background gear-up), compiles that copy of the guest code
+// at pc, read at invalidation epoch snapshot_epoch, instead of live memory.
 std::tuple<bool, HostCodePiece, size_t> TryLiteTranslateAndInstallRegion(
     GuestAddr pc,
     LiteTranslateParams params,
     std::vector<TranslationCache::AdditionalRegion>* additional,
-    bool* optimized) {
+    bool* optimized,
+    std::span<const uint8_t> snapshot = {},
+    uint64_t snapshot_epoch = 0) {
   additional->clear();
   *optimized = false;
-  size_t executable_size = GetExecutableRegionSize(pc);
-  size_t max_size = HotRegionBytes(params);
-  params.end_pc = pc + (executable_size < max_size ? executable_size : max_size);
+  if (snapshot.empty()) {
+    size_t executable_size = GetExecutableRegionSize(pc);
+    size_t max_size = HotRegionBytes(params);
+    params.end_pc = pc + (executable_size < max_size ? executable_size : max_size);
+  } else {
+    params.source = GuestCodeView{pc, snapshot};
+    params.end_pc = pc + snapshot.size();
+  }
   params.allow_dispatch = true;
   params.enable_guest_memory = true;
 
@@ -801,6 +836,12 @@ std::tuple<bool, HostCodePiece, size_t> TryLiteTranslateAndInstallRegion(
   auto ticket = cached_ticket.pc == pc
                     ? std::move(cached_ticket)
                     : (persistent ? persistent->Prepare(pc, cache_params) : PersistentCodeTicket{});
+  // The cache keys a record by its own copy of the source. Store only when
+  // that copy is the snapshot compiled here.
+  if (ticket && !snapshot.empty() &&
+      (ticket.epoch != snapshot_epoch ||
+       !std::equal(ticket.source.begin(), ticket.source.end(), snapshot.begin(), snapshot.end())))
+    ticket = {};
   MachineCode machine_code;
   machine_code.RecordCodeReferences(ticket && !params.enable_self_profiling);
   auto [success, stop_pc] = TryLiteTranslateRegionBundle(pc, &machine_code, params);
@@ -812,7 +853,8 @@ std::tuple<bool, HostCodePiece, size_t> TryLiteTranslateAndInstallRegion(
     return install_code(
         &machine_code, size, params.enable_self_profiling ? "lite_la64" : "hot_la64");
   }
-  RecordJitRejection(stop_pc);
+  // The fallback monitor reads the instruction from live guest memory.
+  if (snapshot.empty()) RecordJitRejection(stop_pc);
   if (size == 0) {
     return {false, {}, 0};
   }
@@ -961,7 +1003,242 @@ bool TranslateRegion(GuestAddr pc, bool gear_up = false) {
   return false;
 }
 
+bool ReadGuestCode(GuestAddr pc, std::span<uint8_t> bytes) {
+  iovec local{bytes.data(), bytes.size()}, remote{reinterpret_cast<void*>(pc), bytes.size()};
+  return syscall(__NR_process_vm_readv, GetpidSyscall(), &local, 1, &remote, 1, 0) ==
+         static_cast<long>(bytes.size());
+}
+
+// Background gear-up (berberis.background_gear_up=N, N workers from 1 to 4).
+// A thread whose first-gear region reaches the gear-up threshold only queues
+// it and keeps running the first-gear code. A worker compiles from a copy of
+// the guest code read with process_vm_readv, so an unmap meanwhile cannot
+// fault it, and publishes like the persistent cache preloader: only if no
+// executable mapping changed and no code was invalidated since the copy, and
+// only over first-gear or untranslated entries. Threads still running the
+// first-gear code keep its invalidation coverage.
+class BackgroundGearUp;
+std::atomic<BackgroundGearUp*> g_background_gear_up{nullptr};
+thread_local BackgroundGearUp* t_forking_gear_up = nullptr;
+
+class BackgroundGearUp {
+ public:
+  static BackgroundGearUp* Get() {
+    // Never destroyed: workers can outlive static destructors at exit().
+    static BackgroundGearUp* instance = [] {
+      auto* created = new BackgroundGearUp;
+      g_background_gear_up.store(created, std::memory_order_release);
+      return created;
+    }();
+    return instance;
+  }
+
+  void Request(GuestAddr pc) {
+    const uint64_t now = TranslationClockNanos();
+    std::lock_guard lock(mutex_);
+    ++requests_;
+    if (stopping_ || failed_.contains(pc)) return;
+    if (pending_.contains(pc)) {
+      ++repeats_;
+      return;
+    }
+    if (queue_.size() >= kMaxQueue) {
+      ++dropped_;
+      return;
+    }
+    pending_.insert(pc);
+    queue_.push_back({pc, now});
+    max_queue_ = std::max<uint64_t>(max_queue_, queue_.size());
+    StartWorkersLocked();
+    wake_.notify_one();
+  }
+
+  void PrepareForFork() {
+    for (auto& busy : busy_) busy.lock();
+    mutex_.lock();
+  }
+
+  void FinishFork(bool child) {
+    if (child) {
+      // The workers did not survive. Abandon the copied containers and the
+      // condition variable without freeing anything in the fork child.
+      new (&queue_) std::deque<Item>();
+      new (&pending_) std::unordered_set<GuestAddr>();
+      new (&wake_) std::condition_variable();
+      started_ = 0;
+      stopping_ = false;
+    }
+    mutex_.unlock();
+    for (auto& busy : busy_) busy.unlock();
+  }
+
+  void Stop() {
+    unsigned started;
+    {
+      std::lock_guard lock(mutex_);
+      stopping_ = true;
+      started = started_;
+    }
+    wake_.notify_all();
+    // Each worker finishes at most the region it is compiling.
+    for (unsigned i = 0; i < started; ++i) pthread_join(threads_[i], nullptr);
+  }
+
+ private:
+  static constexpr size_t kMaxQueue = 4096;
+  static constexpr size_t kMaxFailed = 65536;
+  struct Item {
+    GuestAddr pc;
+    uint64_t queued_ns;
+  };
+  enum class Outcome { kPublished, kStale, kRejected, kFailed };
+
+  void StartWorkersLocked() {
+    while (started_ < g_background_gear_up_workers) {
+      // Guest signals must never be delivered to a worker.
+      sigset_t all, old;
+      sigfillset(&all);
+      pthread_sigmask(SIG_SETMASK, &all, &old);
+      const int error = pthread_create(
+          &threads_[started_], nullptr, Main, reinterpret_cast<void*>(uintptr_t{started_}));
+      pthread_sigmask(SIG_SETMASK, &old, nullptr);
+      if (error) break;
+      ++started_;
+    }
+  }
+
+  static void* Main(void* arg) {
+    g_background_gear_up.load(std::memory_order_acquire)
+        ->Run(static_cast<unsigned>(reinterpret_cast<uintptr_t>(arg)));
+    return nullptr;
+  }
+
+  void Run(unsigned worker) {
+    pthread_setname_np(pthread_self(), "berberis-gearup");
+    // Not above ordinary app threads, whichever thread started the worker.
+    errno = 0;
+    const int nice = getpriority(PRIO_PROCESS, 0);
+    if (!errno && nice < 0) setpriority(PRIO_PROCESS, 0, 0);
+    std::unique_lock lock(mutex_);
+    for (;;) {
+      wake_.wait(lock, [&] { return stopping_ || !queue_.empty(); });
+      if (stopping_) return;
+      const Item item = queue_.front();
+      queue_.pop_front();
+      const uint64_t wait = TranslationClockNanos() - item.queued_ns;
+      wait_ns_ += wait;
+      max_wait_ns_ = std::max(max_wait_ns_, wait);
+      lock.unlock();
+      Outcome outcome;
+      {
+        std::lock_guard busy(busy_[worker]);
+        outcome = Compile(item.pc);
+      }
+      lock.lock();
+      pending_.erase(item.pc);
+      switch (outcome) {
+        case Outcome::kPublished:
+          ++published_;
+          break;
+        case Outcome::kStale:
+          ++stale_;
+          break;
+        case Outcome::kRejected:
+          ++rejected_;
+          break;
+        case Outcome::kFailed:
+          ++failed_count_;
+          if (failed_.size() < kMaxFailed) failed_.insert(item.pc);
+          break;
+      }
+      const uint64_t done = published_ + stale_ + rejected_ + failed_count_;
+      if (g_runtime_diagnostics_enabled && (done & (done - 1)) == 0) {
+        TRACE_AND_ALOGD(
+            "berberis-la64: gear-up-queue done=%lu published=%lu stale=%lu rejected=%lu "
+            "failed=%lu requests=%lu repeats=%lu dropped=%lu queued=%zu max_queue=%lu "
+            "wait_avg_us=%lu wait_max_us=%lu",
+            static_cast<unsigned long>(done),
+            static_cast<unsigned long>(published_),
+            static_cast<unsigned long>(stale_),
+            static_cast<unsigned long>(rejected_),
+            static_cast<unsigned long>(failed_count_),
+            static_cast<unsigned long>(requests_),
+            static_cast<unsigned long>(repeats_),
+            static_cast<unsigned long>(dropped_),
+            queue_.size(),
+            static_cast<unsigned long>(max_queue_),
+            static_cast<unsigned long>(wait_ns_ / done / 1000),
+            static_cast<unsigned long>(max_wait_ns_ / 1000));
+      }
+    }
+  }
+
+  Outcome Compile(GuestAddr pc) {
+    RuntimeCompilationSample sample(true);
+    TranslationCache* cache = TranslationCache::GetInstance();
+    // Before the copy: publication requires that nothing changed since.
+    const uint64_t epoch = cache->invalidation_epoch();
+    if (!cache->IsLiteTranslated(pc)) return Outcome::kStale;
+    auto [executable, executable_size] =
+        GuestMapShadow::GetInstance()->GetExecutableRegionSize(pc, config::kGuestPageSize);
+    if (!executable) return Outcome::kStale;
+    LiteTranslateParams params = OptimizedCodegenParams();
+    params.metrics = sample.get();
+    std::vector<uint8_t> snapshot(std::min(executable_size, HotRegionBytes(params)) & ~size_t{3});
+    if (snapshot.empty() || !ReadGuestCode(pc, snapshot)) return Outcome::kStale;
+    std::vector<TranslationCache::AdditionalRegion> regions;
+    bool optimized;
+    auto [success, piece, size] =
+        TryLiteTranslateAndInstallRegion(pc, params, &regions, &optimized, snapshot, epoch);
+    if (!success) {
+      // The same single-pass fallback as a synchronous gear-up.
+      params.enable_reg_mapping = false;
+      params.enable_integer_ir = false;
+      std::tie(success, piece, size) =
+          TryLiteTranslateAndInstallRegion(pc, params, &regions, &optimized, snapshot, epoch);
+    }
+    if (!success) return Outcome::kFailed;
+    regions.insert(regions.begin(),
+                   TranslationCache::AdditionalRegion{pc, static_cast<uint32_t>(size), piece});
+    if (!cache->PublishCachedRegions(epoch, regions)) return Outcome::kRejected;
+    g_jit_gear_ups.fetch_add(1, std::memory_order_relaxed);
+    sample.installed = true;
+    sample.guest_bytes = size;
+    sample.source = g_install_source;
+    RecordHotRegionForProfiling(pc, size);
+    return Outcome::kPublished;
+  }
+
+  std::mutex mutex_;  // Guards everything below except busy_.
+  std::condition_variable wake_;
+  std::deque<Item> queue_;
+  std::unordered_set<GuestAddr> pending_;  // Queued or being compiled.
+  std::unordered_set<GuestAddr> failed_;   // Not compilable: never queued again.
+  pthread_t threads_[kMaxGearUpWorkers];
+  unsigned started_ = 0;
+  bool stopping_ = false;
+  uint64_t requests_ = 0, repeats_ = 0, dropped_ = 0, max_queue_ = 0;
+  uint64_t published_ = 0, stale_ = 0, rejected_ = 0, failed_count_ = 0;
+  uint64_t wait_ns_ = 0, max_wait_ns_ = 0;
+  // Held by a worker while it compiles one region; fork waits for them.
+  std::mutex busy_[kMaxGearUpWorkers];
+};
+
 }  // namespace
+
+void PrepareBackgroundGearUpForFork() {
+  t_forking_gear_up = g_background_gear_up.load(std::memory_order_acquire);
+  if (t_forking_gear_up) t_forking_gear_up->PrepareForFork();
+}
+
+void FinishBackgroundGearUpFork(bool child) {
+  if (t_forking_gear_up) t_forking_gear_up->FinishFork(child);
+  t_forking_gear_up = nullptr;
+}
+
+void StopBackgroundGearUpForGuestExit() {
+  if (auto* gear_up = g_background_gear_up.load(std::memory_order_acquire)) gear_up->Stop();
+}
 
 void InitTranslatorArch() {
   InitFallbackMonitor();
@@ -969,6 +1246,7 @@ void InitTranslatorArch() {
   UpdateTranslationMode();
   UpdateJitThreshold();
   UpdateGearSwitchThreshold();
+  UpdateBackgroundGearUp();
   UpdateMaxRegionInsns();
   UpdateRuntimeDiagnostics();
   UpdateIntegerIRMode();
@@ -986,10 +1264,11 @@ void InitTranslatorArch() {
   if (g_runtime_diagnostics_enabled) {
     TRACE_AND_ALOGD(
         "berberis-la64: JIT cold threshold=%u gear-switch threshold=%u "
-        "max-region-insns=%u",
+        "max-region-insns=%u background-gear-up=%u",
         g_jit_threshold,
         g_gear_switch_threshold,
-        g_max_region_insns);
+        g_max_region_insns,
+        g_background_gear_up_workers);
   }
 }
 
@@ -1108,7 +1387,15 @@ berberis_HandleLiteRuntime(ThreadState* state, uint64_t operand, LiteRuntimeOper
 
 extern "C" __attribute__((used, __visibility__("hidden"))) void
 berberis_HandleLiteCounterThresholdReached(ThreadState* state) {
-  TranslateRegion(state->cpu.insn_addr, true);
+  const GuestAddr pc = state->cpu.insn_addr;
+  if (g_background_gear_up_workers) {
+    // Keep running the first-gear code while a worker compiles the gear-up.
+    // Anything else at pc has nothing to upgrade, as for TranslateRegion.
+    if (TranslationCache::GetInstance()->RestartInvocationCount(pc))
+      BackgroundGearUp::Get()->Request(pc);
+    return;
+  }
+  TranslateRegion(pc, true);
 }
 
 }  // namespace berberis

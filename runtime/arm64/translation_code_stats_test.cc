@@ -49,6 +49,46 @@ TEST(TranslationCodeStatsTest, CountsSupersededAndInvalidatedHostCode) {
   EXPECT_EQ(tc.code_stats().superseded_bytes, 100u);
 }
 
+// Background gear-up compiles without locking the first-gear entry and
+// publishes with PublishCachedRegions, only over first-gear code and only if
+// nothing was invalidated since its snapshot.
+TEST(TranslationCodeStatsTest, BackgroundGearUpReplacesOnlyCurrentFirstGearCode) {
+  InitHostEntries();
+  TranslationCache tc;
+  constexpr GuestAddr kPc = 0x1000, kOther = 0x2000;
+  GuestCodeEntry* entry = tc.AddAndLockForTranslation(kPc, 0);
+  ASSERT_TRUE(entry);
+  tc.SetTranslatedAndUnlock(
+      kPc, entry, 16, GuestCodeEntry::Kind::kLiteTranslated, {kEntryNoExec, 100});
+  EXPECT_TRUE(tc.IsLiteTranslated(kPc));
+  EXPECT_FALSE(tc.IsLiteTranslated(kOther));
+  entry->invocation_counter = 1234;
+  EXPECT_TRUE(tc.RestartInvocationCount(kPc));
+  EXPECT_EQ(entry->invocation_counter, 0u);
+  EXPECT_FALSE(tc.RestartInvocationCount(kOther));
+
+  // Any invalidation after the snapshot discards the result.
+  const uint64_t stale = tc.invalidation_epoch();
+  EXPECT_FALSE(tc.InvalidateGuestRange(0x8000, 0x8004));
+  std::vector<TranslationCache::AdditionalRegion> optimized{{kPc, 8, {kEntryNoExec, 300}}};
+  EXPECT_EQ(tc.PublishCachedRegions(stale, optimized), 0u);
+  EXPECT_TRUE(tc.IsLiteTranslated(kPc));
+
+  // Replaces the first-gear code, which keeps its 16-byte coverage for threads
+  // still running it.
+  EXPECT_EQ(tc.PublishCachedRegions(tc.invalidation_epoch(), optimized), 1u);
+  EXPECT_FALSE(tc.IsLiteTranslated(kPc));
+  EXPECT_FALSE(tc.RestartInvocationCount(kPc));
+  EXPECT_EQ(entry->kind, GuestCodeEntry::Kind::kLiteOptimized);
+  EXPECT_EQ(entry->guest_size, 16u);
+  EXPECT_EQ(entry->host_size, 300u);
+  EXPECT_EQ(tc.code_stats().superseded_bytes, 100u);
+  // Optimized code is never replaced again.
+  optimized[0].code.size = 500;
+  EXPECT_EQ(tc.PublishCachedRegions(tc.invalidation_epoch(), optimized), 0u);
+  EXPECT_EQ(entry->host_size, 300u);
+}
+
 // berberis.profiling selects apps by a comma-separated package list.
 TEST(TranslationCodeStatsTest, ProfilingConfigSelectsListedPackages) {
   EXPECT_TRUE(ProfilingConfigSelects("com.a.b", "com.a.b"));

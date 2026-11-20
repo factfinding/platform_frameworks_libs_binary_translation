@@ -2245,6 +2245,8 @@ void PersistentCodeCache::StopAndJoin() {
   }
 }
 void PreparePersistentCodeCacheForFork() {
+  // First: a compiling gear-up worker may still need the locks taken below.
+  PrepareBackgroundGearUpForFork();
   g_cache_io_mutex.lock();
   PrepareMappedAotForFork();
   PrepareCodeSourcesForFork();
@@ -2260,10 +2262,12 @@ void FinishPersistentCodeCacheFork(bool child) {
     g_runtime_cache.store(nullptr, std::memory_order_release);
   }
   g_cache_io_mutex.unlock();
+  FinishBackgroundGearUpFork(child);
 }
 void StopPersistentCodeCacheForGuestExit() {
   // A worker exiting after the final guest thread would both keep the process
   // alive and replace its SYS_exit status with pthread's zero exit status.
+  StopBackgroundGearUpForGuestExit();
   if (auto* cache = g_runtime_cache.load(std::memory_order_acquire)) cache->StopAndJoin();
 }
 

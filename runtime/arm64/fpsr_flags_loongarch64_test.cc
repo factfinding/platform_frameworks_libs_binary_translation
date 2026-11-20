@@ -83,7 +83,9 @@ TEST(FpsrFlagsTest, SurviveRegionTransitions) {
   };
   unsigned checked[3] = {}, baseline_mismatches = 0;
   // Enough runs for the cold JIT and then the gear-up translation of each block.
-  for (unsigned i = 0; i < 3000; ++i) {
+  // A background gear-up (berberis.background_gear_up) publishes later: keep
+  // running, for at most about a second, until optimized runs were checked.
+  for (unsigned i = 0; i < 3000 || (checked[2] < 64 && i < 3000000); ++i) {
     const int current = tier();
     ++checked[current];
     auto& cpu = state->cpu;

@@ -37,6 +37,14 @@ std::tuple<bool, uint8_t> IsPcExecutable(GuestAddr pc, GuestMapShadow* guest_map
 
 void InitTranslatorArch();
 
+// Background gear-up workers (berberis.background_gear_up). Fork waits until
+// no worker is compiling, so that the child inherits no lock held by one; the
+// child starts without workers or queued regions. The last guest thread stops
+// the workers before it exits.
+void PrepareBackgroundGearUpForFork();
+void FinishBackgroundGearUpFork(bool child);
+void StopBackgroundGearUpForGuestExit();
+
 }  // namespace berberis
 
 #endif  // BERBERIS_RUNTIME_ARM64_TRANSLATOR_H_

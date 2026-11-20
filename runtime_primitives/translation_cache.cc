@@ -113,6 +113,22 @@ GuestCodeEntry* TranslationCache::LockForGearUpTranslation(GuestAddr pc) {
   return entry;
 }
 
+bool TranslationCache::IsLiteTranslated(GuestAddr pc) {
+  std::lock_guard<std::mutex> lock(mutex_);
+  auto* entry = LookupGuestCodeEntryUnsafe(pc);
+  return entry && entry->kind == GuestCodeEntry::Kind::kLiteTranslated;
+}
+
+bool TranslationCache::RestartInvocationCount(GuestAddr pc) {
+  std::lock_guard<std::mutex> lock(mutex_);
+  auto* entry = LookupGuestCodeEntryUnsafe(pc);
+  if (!entry || entry->kind != GuestCodeEntry::Kind::kLiteTranslated) return false;
+  // First-gear code increments this without the lock; losing one of its
+  // increments only delays the next request.
+  entry->invocation_counter = 0;
+  return true;
+}
+
 void TranslationCache::LockForTranslationUnsafe(GuestCodeEntry* entry) {
   entry->host_code->store(kEntryTranslating);
   entry->kind = GuestCodeEntry::Kind::kUnderProcessing;

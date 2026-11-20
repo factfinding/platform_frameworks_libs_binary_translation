@@ -164,6 +164,14 @@ class TranslationCache {
   // If successful returns the locked entry, otherwise returns nullptr.
   [[nodiscard]] GuestCodeEntry* LockForGearUpTranslation(GuestAddr pc);
 
+  // Background gear-up compiles without locking the entry and publishes with
+  // PublishCachedRegions. Whether pc has first-gear (LiteTranslated) code:
+  bool IsLiteTranslated(GuestAddr pc);
+  // For first-gear code at pc, restarts its invocation counter, so that it
+  // reaches the gear-up threshold again only after as many executions.
+  // Returns false and changes nothing for any other entry.
+  bool RestartInvocationCount(GuestAddr pc);
+
   // Guest code outside an entry's own [pc, pc + guest_size) that its
   // translation also embeds, such as an inlined callee.
   struct CodeRange {
