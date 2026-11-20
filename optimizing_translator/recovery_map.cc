@@ -38,8 +38,9 @@ std::optional<RecoveryRecord> LowerRecovery(
     uint64_t code_version,
     uint32_t begin,
     uint32_t end,
-    RecoveryLayout layout) {
-  if (Verify(r) || snapshot >= r.snapshots.size()) return std::nullopt;
+    RecoveryLayout layout,
+    bool verified) {
+  if ((!verified && Verify(r)) || snapshot >= r.snapshots.size()) return std::nullopt;
   RecoveryRecord result;
   result.code_version = code_version;
   result.host_begin = begin;

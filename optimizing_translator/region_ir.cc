@@ -2163,16 +2163,19 @@ std::optional<std::string> Verify(const Region& r) {
   };
   // Block-argument SSA requires all cross-block values to travel through an
   // edge. Local availability is therefore sufficient to establish dominance.
+  // A value is available in block b when its stamp is b + 1: one array for the
+  // whole region, since clearing one per block is quadratic in a large unit.
+  std::vector<uint32_t> available(r.values.size());
   for (BlockId b = 0; b < r.blocks.size(); ++b) {
     const auto& block = r.blocks[b];
-    std::vector<bool> available(r.values.size());
+    const uint32_t here = b + 1;
     auto use = [&](ValueId id, Type type) {
-      return id < r.values.size() && available[id] && r.values[id].type == type;
+      return id < r.values.size() && available[id] == here && r.values[id].type == type;
     };
     for (unsigned slot = 0; slot < kSlots; ++slot) {
       auto id = block.parameters[slot];
       if (!define(id, SlotType(slot), b, -1)) return "invalid block parameter";
-      available[id] = true;
+      available[id] = here;
     }
     ValueId effect = block.parameters[kMemorySlot];
     ValueId fp_effect = block.parameters[kFpsrSlot];
@@ -2390,14 +2393,14 @@ std::optional<std::string> Verify(const Region& r) {
         if (!use(n.fpcr_in, Type::kI64) || !use(n.fpsr_in, Type::kI64))
           return "unavailable FP environment";
         if (!define(n.fpsr_out, Type::kI64, b, i)) return "invalid FP status result";
-        available[n.fpsr_out] = true;
+        available[n.fpsr_out] = here;
         fp_effect = n.fpsr_out;
       } else if (n.op == Op::kVectorAlu && VectorSaturates(n.vector_op)) {
         if (n.fp != FpDescriptor{} || n.fpcr_in != kInvalid) return "FP control on saturation";
         if (n.fpsr_in != fp_effect || !use(n.fpsr_in, Type::kI64))
           return "broken saturation status order";
         if (!define(n.fpsr_out, Type::kI64, b, i)) return "invalid saturation status result";
-        available[n.fpsr_out] = true;
+        available[n.fpsr_out] = here;
         fp_effect = n.fpsr_out;
       } else if (n.fp != FpDescriptor{} || n.fpcr_in != kInvalid || n.fpsr_in != kInvalid ||
                  n.fpsr_out != kInvalid)
@@ -2422,14 +2425,14 @@ std::optional<std::string> Verify(const Region& r) {
             if (!use(snap.values[slot], SlotType(slot))) return "unavailable recovery value";
         }
         if (!define(n.memory_out, Type::kMemory, b, i)) return "invalid effect definition";
-        available[n.memory_out] = true;
+        available[n.memory_out] = here;
         effect = n.memory_out;
       } else if (n.memory_in != kInvalid || n.memory_out != kInvalid || n.snapshot != kInvalid)
         return "effect on pure operation";
       if (HasResult(n.op)) {
         if (!define(n.output, vector_result ? Type::kV128 : Type::kI64, b, i))
           return "invalid result definition";
-        available[n.output] = true;
+        available[n.output] = here;
         if (n.op == Op::kWriteFpcr) fp_control = n.output;
         if (n.op == Op::kWriteFpsr) fp_effect = n.output;
       } else if (n.output != kInvalid)

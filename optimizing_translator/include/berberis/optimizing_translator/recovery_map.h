@@ -38,6 +38,9 @@ enum class RecoveryStatus { kOk, kWrongVersion, kWrongPC, kInvalidLocation };
 
 // Allocation-to-recovery bridge. Missing live values reject code publication.
 // This is an in-memory model, not a persistent-cache serialization format.
+// `verified`: the caller has verified the region (AllocateNative does), so the
+// whole-region Verify is skipped; an emitter lowers one record per memory
+// access, and verifying each time makes emission quadratic in the region.
 std::optional<RecoveryRecord> LowerRecovery(
     const Region& region,
     uint32_t snapshot,
@@ -45,7 +48,8 @@ std::optional<RecoveryRecord> LowerRecovery(
     uint64_t code_version,
     uint32_t host_begin,
     uint32_t host_end,
-    RecoveryLayout layout);
+    RecoveryLayout layout,
+    bool verified = false);
 bool ValidateRecovery(const RecoveryRecord& record, RecoveryLayout layout) noexcept;
 // Stack-only reconstruction; every source is read before publishing any state.
 // The caller owns/pins the code object and immutable record for the entire call.

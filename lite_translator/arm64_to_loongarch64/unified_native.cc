@@ -1329,8 +1329,14 @@ class Emitter {
     as_.Or(dst, A::t0, A::t1);
   }
   void RecoveryPoint(const Node& n) {
-    auto record = LowerRecovery(
-        region_, n.snapshot, plan_.locations, 1, as_.pc(), as_.pc() + 4, {32, 32, frame_});
+    auto record = LowerRecovery(region_,
+                                n.snapshot,
+                                plan_.locations,
+                                1,
+                                as_.pc(),
+                                as_.pc() + 4,
+                                {32, 32, frame_},
+                                /*verified=*/true);
     CHECK(record);
     auto* label = as_.MakeLabel();
     recoveries_.push_back({label, *record});
@@ -4357,8 +4363,14 @@ class Emitter {
         if (loc && loc->kind == LocationKind::kGpr && loc->index == reg.GetPhysicalIndex())
           *loc = {LocationKind::kSpill, Type::kI64, base + 8 * i, {}};
     }
-    auto record =
-        LowerRecovery(region_, n.snapshot, locations, 1, as_.pc(), as_.pc() + 4, {32, 32, frame_});
+    auto record = LowerRecovery(region_,
+                                n.snapshot,
+                                locations,
+                                1,
+                                as_.pc(),
+                                as_.pc() + 4,
+                                {32, 32, frame_},
+                                /*verified=*/true);
     CHECK(record);
     auto* recover = as_.MakeLabel();
     recoveries_.push_back({recover, *record});
@@ -4486,8 +4498,14 @@ class Emitter {
         if (loc && loc->kind == LocationKind::kGpr && loc->index == reg.GetPhysicalIndex())
           *loc = {LocationKind::kSpill, Type::kI64, base + 8 * i, {}};
     }
-    auto record =
-        LowerRecovery(region_, n.snapshot, locations, 1, as_.pc(), as_.pc() + 4, {32, 32, frame_});
+    auto record = LowerRecovery(region_,
+                                n.snapshot,
+                                locations,
+                                1,
+                                as_.pc(),
+                                as_.pc() + 4,
+                                {32, 32, frame_},
+                                /*verified=*/true);
     CHECK(record);
     auto* recover = as_.MakeLabel();
     recoveries_.push_back({recover, *record});
@@ -4645,8 +4663,14 @@ class Emitter {
     if (n.op == Op::kAlignmentCheck) {
       Read(*plan_.locations[n.inputs[0]], A::t0);
       as_.Andi(A::t0, A::t0, n.access_bytes - 1);
-      auto record = LowerRecovery(
-          region_, n.snapshot, plan_.locations, 1, as_.pc(), as_.pc() + 4, {32, 32, frame_});
+      auto record = LowerRecovery(region_,
+                                  n.snapshot,
+                                  plan_.locations,
+                                  1,
+                                  as_.pc(),
+                                  as_.pc() + 4,
+                                  {32, 32, frame_},
+                                  /*verified=*/true);
       CHECK(record);
       auto* label = as_.MakeLabel();
       recoveries_.push_back({label, *record});
@@ -4721,8 +4745,14 @@ class Emitter {
       // Parameters may be dirty after direct internal edge transfer. Their
       // allocated locations, kept live through the snapshot, are authoritative.
       const auto& allocation = plan_.locations;
-      auto record = LowerRecovery(
-          region_, n.snapshot, allocation, 1, as_.pc(), as_.pc() + 4, {32, 32, frame_});
+      auto record = LowerRecovery(region_,
+                                  n.snapshot,
+                                  allocation,
+                                  1,
+                                  as_.pc(),
+                                  as_.pc() + 4,
+                                  {32, 32, frame_},
+                                  /*verified=*/true);
       CHECK(record);
       auto* label = as_.MakeLabel();
       recoveries_.push_back({label, *record});
