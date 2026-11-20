@@ -199,7 +199,11 @@ class TranslationCache {
   // optimized code, wrapper or stop. Baseline coverage must remain valid for
   // threads still running the old code.
   bool NeedsCachedRegion(GuestAddr pc);
-  size_t PublishCachedRegions(uint64_t epoch, std::span<const AdditionalRegion> regions);
+  // `dependencies` become those of every published region, as in
+  // SetTranslatedRegionsAndUnlock (for example a function-level AOT unit).
+  size_t PublishCachedRegions(uint64_t epoch,
+                              std::span<const AdditionalRegion> regions,
+                              std::span<const CodeRange> dependencies = {});
   // Publish a bundle under the same invalidation lock as its root. Secondary
   // entries are installed while untranslated, or upgraded from the baseline
   // Lite tier when publishing kLiteOptimized. Never replace stops, wrappers,

@@ -12,6 +12,7 @@
 
 #include "berberis/lite_translator/shared_fp_helper.h"
 #include "format.h"
+#include "function_units.h"
 
 namespace berberis {
 namespace {
@@ -19,10 +20,15 @@ using namespace aot;
 constexpr uint32_t kAarch64Relative = 1027;  // R_AARCH64_RELATIVE
 // Bounds for loader tables read from untrusted input.
 constexpr uint64_t kMaxDynamicRoots = 1 << 22;
+// Version 2: a library whose executable segments are at most this large gets
+// every .eh_frame_hdr function as a root (complete AOT); a larger one only
+// the roots found from its entry points.
+constexpr uint64_t kMaxCompleteFunctionBytes = 32 * 1024 * 1024;
 struct ElfInput {
   const Bytes& bytes;
   std::vector<Elf64_Phdr> executable, loads;
   std::set<uint64_t> pending;
+  std::optional<Elf64_Phdr> eh_frame_hdr;
   // File bytes [vaddr, vaddr + size) of any PT_LOAD segment.
   template <typename T>
   bool Read(uint64_t vaddr, T* value) const {
@@ -139,6 +145,8 @@ struct ElfInput {
       Elf64_Phdr p;
       memcpy(&p, bytes.data() + h.e_phoff + i * sizeof(p), sizeof(p));
       if (p.p_type == PT_DYNAMIC && Range(p.p_offset, p.p_filesz, bytes.size())) dynamic = p;
+      if (p.p_type == PT_GNU_EH_FRAME && Range(p.p_offset, p.p_filesz, bytes.size()))
+        eh_frame_hdr = p;
       if (p.p_type != PT_LOAD) continue;
       if (p.p_filesz > p.p_memsz || !Range(p.p_offset, p.p_filesz, bytes.size()) ||
           p.p_vaddr > UINT64_MAX - p.p_memsz || (p.p_vaddr % 4096 != p.p_offset % 4096))
@@ -167,6 +175,33 @@ struct ElfInput {
       }
     }
     return true;
+  }
+  // Function starts from the .eh_frame_hdr search table (one per function
+  // with unwind information; stripping keeps it), sorted and inside
+  // executable segments. Only the common encoding is read: a datarel|sdata4
+  // table with a udata4 count. Anything else yields no functions.
+  std::vector<uint64_t> FunctionStarts() const {
+    std::vector<uint64_t> starts;
+    if (!eh_frame_hdr || eh_frame_hdr->p_filesz < 12) return starts;
+    const uint8_t* h = bytes.data() + eh_frame_hdr->p_offset;
+    const uint8_t version = h[0], pointer = h[1], count_encoding = h[2], table = h[3];
+    if (version != 1 || count_encoding != 0x03 || table != 0x3b) return starts;
+    const uint64_t pointer_bytes = (pointer & 0x0f) == 0x03 || (pointer & 0x0f) == 0x0b ? 4 : 8;
+    if (pointer == 0xff || eh_frame_hdr->p_filesz < 4 + pointer_bytes + 4) return starts;
+    uint32_t count;
+    memcpy(&count, h + 4 + pointer_bytes, 4);
+    const uint64_t at = 4 + pointer_bytes + 4;
+    if (count > (eh_frame_hdr->p_filesz - at) / 8) return starts;
+    for (uint64_t i = 0; i < count; ++i) {
+      int32_t initial;
+      memcpy(&initial, h + at + i * 8, 4);
+      const uint64_t pc = eh_frame_hdr->p_vaddr + int64_t{initial};
+      uint64_t offset, remaining;
+      if (!(pc & 3) && Locate(pc, &offset, &remaining)) starts.push_back(pc);
+    }
+    std::sort(starts.begin(), starts.end());
+    starts.erase(std::unique(starts.begin(), starts.end()), starts.end());
+    return starts;
   }
   void Successors(uint64_t pc, uint64_t stop) {
     for (uint64_t at = pc; at < stop; at += 4) {
@@ -200,6 +235,8 @@ struct PendingUnit {
   Bytes source;
   std::vector<Reference> refs;
   std::vector<Recovery> recovery;
+  // Version 2: (guest offset, host offset) of each entry, the first at 0.
+  std::vector<std::pair<uint32_t, uint32_t>> entries;
 };
 }  // namespace
 
@@ -229,6 +266,7 @@ bool BuildMappedAot(int source_fd,
   for (uint64_t pc : options.entry_vaddrs)
     if (pc) elf.Seed(pc);
   auto params = Normalize(options.params);
+  const bool function_units = params.enable_aot_function_units;
   FpHelperSharingContext fp_sharing;
   params.fp_helper_sharing_context = &fp_sharing;
   Header header;
@@ -280,38 +318,15 @@ bool BuildMappedAot(int source_fd,
     bindings = 0;
     return true;
   };
-  std::set<uint64_t> visited;
-  uint64_t polled = 0;
-  while (!elf.pending.empty()) {
-    // A unit takes about a millisecond; checking every 16 bounds the delay.
-    if (options.cancel_fd >= 0 && ++polled % 16 == 0) {
-      pollfd cancel{options.cancel_fd, POLLIN, 0};
-      if (poll(&cancel, 1, 0) > 0) return fail("cancelled");
-    }
-    uint64_t pc = *elf.pending.begin();
-    elf.pending.erase(elf.pending.begin());
-    if (!visited.insert(pc).second) continue;
-    uint64_t offset, remaining;
-    if (!elf.Locate(pc, &offset, &remaining)) continue;
-    uint32_t window = std::min<uint64_t>(remaining & ~uint64_t{3}, options.region_bytes);
-    if (!window) continue;
-    auto local = params;
-    local.source = GuestCodeView{pc, std::span(input).subspan(offset, window)};
-    local.end_pc = pc + window;
-    local.symbolic_references = true;
-    auto machine = std::make_unique<MachineCode>();
-    machine->RecordCodeReferences(true);
-    auto [ok, stop] = TryLiteTranslateRegion(pc, machine.get(), local);
-    if (!ok && stop > pc) {
-      local.end_pc = stop;
-      machine = std::make_unique<MachineCode>();
-      machine->RecordCodeReferences(true);
-      std::tie(ok, stop) = TryLiteTranslateRegion(pc, machine.get(), local);
-    }
-    if (!ok || stop <= pc || !machine->install_size()) {
-      ++stats->rejected;
-      continue;
-    }
+  // Version 2 entries, by unit file offset (units never share one).
+  std::map<uint64_t, std::vector<std::pair<uint32_t, uint32_t>>> unit_entries;
+  // Appends the compiled unit at `pc` (file `offset`, `window` source bytes,
+  // executed up to `stop`). Returns false only for an emission failure.
+  auto add_unit = [&](uint64_t pc,
+                      uint64_t offset,
+                      uint32_t window,
+                      uint64_t stop,
+                      MachineCode* machine) -> bool {
     // Store the complete snapshot consulted by analysis, not just the executed
     // prefix. Load and invalidation must cover every byte affecting codegen.
     PendingUnit p;
@@ -341,11 +356,17 @@ bool BuildMappedAot(int source_fd,
     }
     if (!valid) {
       ++stats->rejected;
-      continue;
+      return true;
+    }
+    if (function_units) {
+      if (machine->entry_points().empty()) p.entries.push_back({0, 0});
+      for (const auto& e : machine->entry_points())
+        p.entries.push_back({e.guest_offset, e.host_offset});
+      unit_entries[offset] = p.entries;
     }
     if (Align(code.size(), 64) + p.unit.code_size > options.chunk_bytes ||
         bindings + p.refs.size() * 8 > 256 * 1024 * 1024) {
-      if (!flush()) return fail("chunk emission failed");
+      if (!flush()) return false;
     }
     p.unit.chunk = chunks.size();
     p.unit.code_offset = Align(code.size(), 64);
@@ -359,7 +380,93 @@ bool BuildMappedAot(int source_fd,
     stats->code_bytes += p.unit.code_size;
     ++stats->units;
     pending.push_back(std::move(p));
-    elf.Successors(pc, stop);
+    return true;
+  };
+  std::set<uint64_t> visited;
+  uint64_t polled = 0;
+  auto cancelled = [&] {
+    // A unit takes about a millisecond; checking every 16 bounds the delay.
+    if (options.cancel_fd < 0 || ++polled % 16) return false;
+    pollfd cancel{options.cancel_fd, POLLIN, 0};
+    return poll(&cancel, 1, 0) > 0;
+  };
+  if (!function_units) {
+    while (!elf.pending.empty()) {
+      if (cancelled()) return fail("cancelled");
+      uint64_t pc = *elf.pending.begin();
+      elf.pending.erase(elf.pending.begin());
+      if (!visited.insert(pc).second) continue;
+      uint64_t offset, remaining;
+      if (!elf.Locate(pc, &offset, &remaining)) continue;
+      uint32_t window = std::min<uint64_t>(remaining & ~uint64_t{3}, options.region_bytes);
+      if (!window) continue;
+      auto local = params;
+      local.source = GuestCodeView{pc, std::span(input).subspan(offset, window)};
+      local.end_pc = pc + window;
+      local.symbolic_references = true;
+      auto machine = std::make_unique<MachineCode>();
+      machine->RecordCodeReferences(true);
+      auto [ok, stop] = TryLiteTranslateRegion(pc, machine.get(), local);
+      if (!ok && stop > pc) {
+        local.end_pc = stop;
+        machine = std::make_unique<MachineCode>();
+        machine->RecordCodeReferences(true);
+        std::tie(ok, stop) = TryLiteTranslateRegion(pc, machine.get(), local);
+      }
+      if (!ok || stop <= pc || !machine->install_size()) {
+        ++stats->rejected;
+        continue;
+      }
+      if (!add_unit(pc, offset, window, stop, machine.get())) return fail("chunk emission failed");
+      elf.Successors(pc, stop);
+    }
+  } else {
+    // Version 2: each root's whole function, bounded by the .eh_frame_hdr
+    // function starts (without them, by region_bytes), compiled as
+    // function-level units; its branch and call targets become new roots.
+    const auto functions = elf.FunctionStarts();
+    uint64_t executable_bytes = 0;
+    for (const auto& s : elf.executable) executable_bytes += s.p_filesz;
+    if (executable_bytes <= kMaxCompleteFunctionBytes)
+      for (uint64_t f : functions) elf.Seed(f);
+    std::map<uint64_t, uint64_t> compiled;  // Function windows done: start -> end.
+    auto inside = [&](uint64_t pc) {
+      auto it = compiled.upper_bound(pc);
+      return it != compiled.begin() && pc < std::prev(it)->second;
+    };
+    while (!elf.pending.empty()) {
+      if (cancelled()) return fail("cancelled");
+      uint64_t pc = *elf.pending.begin();
+      elf.pending.erase(elf.pending.begin());
+      if (inside(pc)) continue;
+      uint64_t start = pc, end = 0;
+      auto next = std::upper_bound(functions.begin(), functions.end(), pc);
+      if (next != functions.begin()) start = *std::prev(next);
+      if (inside(start)) start = pc;  // A function piece not reached before.
+      uint64_t offset, remaining;
+      if (!elf.Locate(start, &offset, &remaining)) continue;
+      if (next != functions.end() && !functions.empty())
+        end = std::min<uint64_t>(*next, start + (remaining & ~uint64_t{3}));
+      else
+        end = start + std::min<uint64_t>(remaining & ~uint64_t{3}, options.region_bytes);
+      // Never into a window compiled before.
+      if (auto later = compiled.upper_bound(start); later != compiled.end())
+        end = std::min(end, later->first);
+      if (end <= start) continue;
+      compiled[start] = end;
+      auto local = params;
+      local.source = GuestCodeView{start, std::span(input).subspan(offset, end - start)};
+      local.symbolic_references = true;
+      FunctionUnitStats unit_stats;
+      auto units_of_function = CompileFunctionUnits(start, end, local, &unit_stats);
+      if (units_of_function.empty()) ++stats->rejected;
+      for (auto& u : units_of_function) {
+        if (!u.code->install_size()) continue;
+        if (!add_unit(u.start, offset + (u.start - start), u.end - u.start, u.end, u.code.get()))
+          return fail("chunk emission failed");
+      }
+      elf.Successors(start, end);
+    }
   }
   if (!flush()) return fail("final chunk emission failed");
   if (units.empty()) {
@@ -374,6 +481,17 @@ bool BuildMappedAot(int source_fd,
   for (size_t i = 1; i < units.size(); ++i)
     if (units[i - 1].file_offset == units[i].file_offset)
       return fail("ambiguous ELF executable aliases");
+  std::vector<Entry> entries;
+  if (function_units) {
+    for (uint32_t i = 0; i < units.size(); ++i)
+      for (auto [guest, host] : unit_entries.at(units[i].file_offset))
+        entries.push_back({units[i].file_offset + guest, i, host});
+    for (size_t i = 1; i < entries.size(); ++i)
+      if (entries[i - 1].file_offset >= entries[i].file_offset)
+        return fail("overlapping function units");
+    header.magic = kMagic2;
+    header.entries = entries.size();
+  }
   cursor = Align(cursor, 8);
   header.index_offset = cursor;
   header.units = units.size();
@@ -384,6 +502,9 @@ bool BuildMappedAot(int source_fd,
   index.insert(index.end(),
                reinterpret_cast<uint8_t*>(chunks.data()),
                reinterpret_cast<uint8_t*>(chunks.data()) + chunks.size() * sizeof(Chunk));
+  index.insert(index.end(),
+               reinterpret_cast<uint8_t*>(entries.data()),
+               reinterpret_cast<uint8_t*>(entries.data()) + entries.size() * sizeof(Entry));
   header.index_hash = Digest(index);
   if (!append(index.data(), index.size())) return fail("index write failed");
   header.file_bytes = cursor;

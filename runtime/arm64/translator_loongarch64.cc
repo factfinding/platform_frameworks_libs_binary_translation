@@ -117,6 +117,7 @@ bool g_native_fp_fixed_enabled = false;
 bool g_native_ucvtf64_enabled = false;
 bool g_native_fp_vconvert_enabled = false;
 bool g_wide_hot_regions_enabled = false;
+bool g_aot_function_units_enabled = false;
 bool g_fast_estimate = false;
 bool g_memory_ir_enabled = true;
 bool g_address_folding_enabled = true;
@@ -547,6 +548,12 @@ void UpdateIntegerIRMode() {
   static ConfigStr wide_config("BERBERIS_WIDE_HOT_REGIONS", "berberis.wide_hot_regions");
   const char* wide = wide_config.get();
   g_wide_hot_regions_enabled = wide && strcmp(wide, "1") == 0;
+  // Same conditions as SystemCompileParams(): the consumer's key must match.
+  static ConfigStr function_units_config("BERBERIS_AOT_FUNCTION_UNITS",
+                                         "berberis.aot_function_units");
+  const char* function_units = function_units_config.get();
+  g_aot_function_units_enabled =
+      g_unified_native_enabled && function_units && strcmp(function_units, "1") == 0;
   // berberis.fast_estimate: inexact like fz_ignore and fast_nan, with the same
   // default (unset or empty means on) and per-app lookup.
   static ConfigStr estimate_config("BERBERIS_FAST_ESTIMATE", "berberis.fast_estimate");
@@ -636,6 +643,7 @@ LiteTranslateParams OptimizedCodegenParams() {
   params.enable_native_ucvtf64 = g_native_ucvtf64_enabled;
   params.enable_native_fp_vconvert = g_native_fp_vconvert_enabled;
   params.enable_wide_hot_regions = g_wide_hot_regions_enabled;
+  params.enable_aot_function_units = g_aot_function_units_enabled;
   params.enable_fast_estimate = g_fast_estimate;
   params.enable_memory_ir = g_memory_ir_enabled;
   params.enable_address_folding = g_address_folding_enabled;
@@ -747,14 +755,18 @@ bool IsGuestCodeReadable(GuestAddr pc, size_t size) {
 
 // With a snapshot (background gear-up), compiles that copy of the guest code
 // at pc, read at invalidation epoch snapshot_epoch, instead of live memory.
+// `dependencies` receives guest code outside [pc, pc + coverage) that the
+// installed code depends on: the rest of a function-level AOT unit.
 std::tuple<bool, HostCodePiece, size_t> TryLiteTranslateAndInstallRegion(
     GuestAddr pc,
     LiteTranslateParams params,
     std::vector<TranslationCache::AdditionalRegion>* additional,
     bool* optimized,
+    std::vector<TranslationCache::CodeRange>* dependencies,
     std::span<const uint8_t> snapshot = {},
     uint64_t snapshot_epoch = 0) {
   additional->clear();
+  dependencies->clear();
   *optimized = false;
   if (snapshot.empty()) {
     size_t executable_size = GetExecutableRegionSize(pc);
@@ -808,10 +820,13 @@ std::tuple<bool, HostCodePiece, size_t> TryLiteTranslateAndInstallRegion(
   }
   HostCodePiece aot_piece{};
   size_t aot_coverage = 0;
+  std::pair<GuestAddr, GuestAddr> aot_unit{};
   g_install_source = InstallSource::kCompiled;
-  if (TryMappedAot(pc, cache_params, &aot_piece, &aot_coverage)) {
+  if (TryMappedAot(pc, cache_params, &aot_piece, &aot_coverage, &aot_unit)) {
     *optimized = true;
     g_install_source = InstallSource::kMappedAot;
+    // An entry inside a function-level unit can loop back before it.
+    if (aot_unit.first < pc) dependencies->push_back({aot_unit.first, aot_unit.second});
     return {true, aot_piece, aot_coverage};
   }
   PersistentCodeTicket cached_ticket;
@@ -917,9 +932,10 @@ bool TranslateRegion(GuestAddr pc, bool gear_up = false) {
       params.code_readable = IsGuestCodeReadable;
     }
     std::vector<TranslationCache::AdditionalRegion> additional;
+    std::vector<TranslationCache::CodeRange> dependencies;
     bool optimized;
     auto [success, piece, size] =
-        TryLiteTranslateAndInstallRegion(pc, params, &additional, &optimized);
+        TryLiteTranslateAndInstallRegion(pc, params, &additional, &optimized, &dependencies);
     if (!success && gear_up) {
       // The optimized pass uses the same decoder and instruction lowerings as
       // first gear.  Still keep a single-pass fallback so allocation pressure
@@ -927,7 +943,8 @@ bool TranslateRegion(GuestAddr pc, bool gear_up = false) {
       params.enable_reg_mapping = false;
       params.enable_integer_ir = false;
       inlined.clear();
-      auto fallback = TryLiteTranslateAndInstallRegion(pc, params, &additional, &optimized);
+      auto fallback =
+          TryLiteTranslateAndInstallRegion(pc, params, &additional, &optimized, &dependencies);
       std::tie(success, piece, size) = fallback;
     }
     if (success) {
@@ -950,7 +967,6 @@ bool TranslateRegion(GuestAddr pc, bool gear_up = false) {
                           static_cast<unsigned long>(size / 4));
         }
       }
-      std::vector<TranslationCache::CodeRange> dependencies;
       for (const auto& [begin, end] : inlined) dependencies.push_back({begin, end});
       size_t published = cache->SetTranslatedRegionsAndUnlock(
           pc,
@@ -1187,20 +1203,21 @@ class BackgroundGearUp {
     std::vector<uint8_t> snapshot(std::min(executable_size, HotRegionBytes(params)) & ~size_t{3});
     if (snapshot.empty() || !ReadGuestCode(pc, snapshot)) return Outcome::kStale;
     std::vector<TranslationCache::AdditionalRegion> regions;
+    std::vector<TranslationCache::CodeRange> dependencies;
     bool optimized;
-    auto [success, piece, size] =
-        TryLiteTranslateAndInstallRegion(pc, params, &regions, &optimized, snapshot, epoch);
+    auto [success, piece, size] = TryLiteTranslateAndInstallRegion(
+        pc, params, &regions, &optimized, &dependencies, snapshot, epoch);
     if (!success) {
       // The same single-pass fallback as a synchronous gear-up.
       params.enable_reg_mapping = false;
       params.enable_integer_ir = false;
-      std::tie(success, piece, size) =
-          TryLiteTranslateAndInstallRegion(pc, params, &regions, &optimized, snapshot, epoch);
+      std::tie(success, piece, size) = TryLiteTranslateAndInstallRegion(
+          pc, params, &regions, &optimized, &dependencies, snapshot, epoch);
     }
     if (!success) return Outcome::kFailed;
     regions.insert(regions.begin(),
                    TranslationCache::AdditionalRegion{pc, static_cast<uint32_t>(size), piece});
-    if (!cache->PublishCachedRegions(epoch, regions)) return Outcome::kRejected;
+    if (!cache->PublishCachedRegions(epoch, regions, dependencies)) return Outcome::kRejected;
     g_jit_gear_ups.fetch_add(1, std::memory_order_relaxed);
     sample.installed = true;
     sample.guest_bytes = size;

@@ -217,6 +217,10 @@ struct LiteTranslateParams {
   // instead of 128; a failed wide build falls back to the classic window.
   // First gear (self-profiling) is unchanged.
   bool enable_wide_hot_regions = false;
+  // Second-tier P1 (berberis.aot_function_units): the AOT compiler builds
+  // function-level units (unit_entries) bounded by .eh_frame_hdr, written in
+  // the v2 artifact format with an entry table; consumers look up any entry.
+  bool enable_aot_function_units = false;
   // Not serialized. Receives the [begin, end) guest ranges that were inlined;
   // the caller publishes them as code dependencies of the translation, so
   // invalidating them also invalidates it. Set only on the foreground JIT

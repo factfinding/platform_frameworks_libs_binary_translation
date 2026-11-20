@@ -47,7 +47,8 @@ void FinishMappedAotFork(bool child) {
 bool TryMappedAot(GuestAddr pc,
                   const LiteTranslateParams& params,
                   HostCodePiece* code,
-                  size_t* coverage) {
+                  size_t* coverage,
+                  std::pair<GuestAddr, GuestAddr>* unit) {
   ScopedErrno preserve;
   static ConfigStr config("BERBERIS_AOT_DIR", "berberis.aot_dir");
   const char* directory = config.get();
@@ -130,7 +131,7 @@ bool TryMappedAot(GuestAddr pc,
     if (private_store && !module.image && !module.requested)
       module.requested = aot::RequestCompilation(directory, source.Get(), *vaddr, params, range);
   }
-  if (!module.image || !module.image->Lookup(captured.file_offset, pc, code, coverage))
+  if (!module.image || !module.image->Lookup(captured.file_offset, pc, code, coverage, unit))
     return false;
   if (epoch != TranslationCache::GetInstance()->invalidation_epoch()) return false;
   ++g_aot_hits;

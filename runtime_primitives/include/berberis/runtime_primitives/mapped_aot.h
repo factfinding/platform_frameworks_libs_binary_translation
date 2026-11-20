@@ -53,7 +53,14 @@ class MappedAotImage {
                                               std::string* error,
                                               AotSourceRange source_range = {});
   ~MappedAotImage();
-  bool Lookup(uint64_t file_offset, GuestAddr pc, HostCodePiece* code, size_t* coverage);
+  // `unit`, if not null, receives the guest range [first, second) of the
+  // unit that holds the entry: code entered there can reach all of it, so an
+  // installer must make it a dependency of the entry.
+  bool Lookup(uint64_t file_offset,
+              GuestAddr pc,
+              HostCodePiece* code,
+              size_t* coverage,
+              std::pair<GuestAddr, GuestAddr>* unit = nullptr);
   uint64_t mapped_code_bytes() const;
 
  private:
@@ -67,7 +74,8 @@ class MappedAotImage {
 bool TryMappedAot(GuestAddr pc,
                   const LiteTranslateParams& params,
                   HostCodePiece* code,
-                  size_t* coverage);
+                  size_t* coverage,
+                  std::pair<GuestAddr, GuestAddr>* unit = nullptr);
 void PrepareMappedAotForFork();
 void FinishMappedAotFork(bool child);
 

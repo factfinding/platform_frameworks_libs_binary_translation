@@ -89,6 +89,20 @@ TEST(TranslationCodeStatsTest, BackgroundGearUpReplacesOnlyCurrentFirstGearCode)
   EXPECT_EQ(entry->host_size, 300u);
 }
 
+// An entry of a function-level AOT unit depends on its whole unit: code
+// entered there can loop back before the entry.
+TEST(TranslationCodeStatsTest, PublishedRegionDependsOnItsWholeUnit) {
+  InitHostEntries();
+  TranslationCache tc;
+  constexpr GuestAddr kUnit = 0x4000, kEntry = 0x4010;
+  std::vector<TranslationCache::AdditionalRegion> region{{kEntry, 16, {kEntryNoExec, 64}}};
+  std::vector<TranslationCache::CodeRange> unit{{kUnit, kUnit + 32}};
+  EXPECT_EQ(tc.PublishCachedRegions(tc.invalidation_epoch(), region, unit), 1u);
+  EXPECT_EQ(tc.GetHostCodePtr(kEntry)->load(), kEntryNoExec);
+  EXPECT_TRUE(tc.InvalidateGuestRange(kUnit, kUnit + 4));
+  EXPECT_EQ(tc.GetHostCodePtr(kEntry)->load(), kEntryNotTranslated);
+}
+
 // berberis.profiling selects apps by a comma-separated package list.
 TEST(TranslationCodeStatsTest, ProfilingConfigSelectsListedPackages) {
   EXPECT_TRUE(ProfilingConfigSelects("com.a.b", "com.a.b"));

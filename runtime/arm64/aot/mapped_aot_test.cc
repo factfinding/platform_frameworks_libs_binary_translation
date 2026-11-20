@@ -485,6 +485,64 @@ TEST_F(MappedAotTest, UnifiedNativeRelocatesAndRecoversWithoutAnonymousCodeCopy)
   ASSERT_EQ(mprotect(maps_[0], 8192, PROT_READ | PROT_EXEC), 0);
 }
 
+// Version 2 (berberis.aot_function_units): one function-level unit with a
+// call to a local function, looked up at its start and at the call's return
+// point. Both entries run the guest code; the return point covers the rest
+// of the unit and reports the whole unit as the range it depends on.
+TEST_F(MappedAotTest, FunctionUnitEntriesLookUpAndRun) {
+  const uint32_t words[]{
+      0x91000400,  // 0: add x0, x0, #1
+      0x94000003,  // 1: bl 4
+      0x91000821,  // 2: add x1, x1, #2 (return point: an entry)
+      0xd65f03c0,  // 3: ret
+      0x91000c42,  // 4: add x2, x2, #3
+      0xd65f03c0,  // 5: ret
+  };
+  ASSERT_TRUE(aot::WriteAt(source_, words, sizeof(words), 4096));
+  params_.enable_unified_native = true;
+  params_.enable_aot_function_units = true;
+  AotBuildOptions options;
+  options.params = params_;
+  options.region_bytes = sizeof(words);  // No .eh_frame_hdr: the root's window.
+  ASSERT_TRUE(BuildMappedAot(source_, output_, options, &stats_, &error_)) << error_;
+  aot::Header header;
+  ASSERT_TRUE(aot::ReadAt(output_, &header, sizeof(header), 0));
+  EXPECT_EQ(header.magic, aot::kMagic2);
+  EXPECT_EQ(header.units, 1u);
+  EXPECT_EQ(header.entries, 2u);
+  auto version1 = params_;
+  version1.enable_aot_function_units = false;
+  EXPECT_EQ(MappedAotImage::Open(output_, source_, version1, &error_), nullptr);
+  auto image = MappedAotImage::Open(output_, source_, params_, &error_);
+  ASSERT_NE(image, nullptr) << error_;
+  HostCodePiece start{}, resume{}, inner{};
+  size_t start_coverage = 0, resume_coverage = 0, inner_coverage = 0;
+  std::pair<GuestAddr, GuestAddr> unit{};
+  ASSERT_TRUE(image->Lookup(4096, Pc(1), &start, &start_coverage, &unit));
+  EXPECT_EQ(start_coverage, sizeof(words));
+  EXPECT_EQ(unit, std::pair(Pc(1), Pc(1) + sizeof(words)));
+  EXPECT_FALSE(image->Lookup(4096 + 4, Pc(1) + 4, &inner, &inner_coverage));  // Not an entry.
+  unit = {};
+  ASSERT_TRUE(image->Lookup(4096 + 8, Pc(1) + 8, &resume, &resume_coverage, &unit));
+  EXPECT_EQ(resume_coverage, sizeof(words) - 8);
+  EXPECT_EQ(unit, std::pair(Pc(1), Pc(1) + sizeof(words)));
+  EXPECT_NE(resume.code, start.code);
+  ThreadState state{};
+  state.cpu.x[0] = 10;
+  state.cpu.x[1] = 20;
+  state.cpu.x[2] = 30;
+  Run(start, Pc(1), state);  // add x0; bl 4; add x2; ret to the return point.
+  EXPECT_EQ(state.cpu.x[0], 11u);
+  EXPECT_EQ(state.cpu.x[1], 20u);
+  EXPECT_EQ(state.cpu.x[2], 33u);
+  EXPECT_EQ(state.cpu.x[30], Pc(1) + 8);
+  EXPECT_EQ(state.cpu.insn_addr, Pc(1) + 8);
+  Run(resume, Pc(1) + 8, state);  // add x1; ret to x30 = pc + 12 (see Run).
+  EXPECT_EQ(state.cpu.x[1], 22u);
+  EXPECT_EQ(state.cpu.x[0], 11u);
+  EXPECT_EQ(state.cpu.insn_addr, Pc(1) + 8 + 12);
+}
+
 TEST_F(MappedAotTest, UnifiedNativeIntegerExtensionRelocatesAndRecovers) {
   const uint32_t words[]{0xca010000, 0x93c01c03, 0x38a9c942, 0x91000400};
   ASSERT_TRUE(aot::WriteAt(source_, words, sizeof(words), 4096));

@@ -32,6 +32,7 @@ struct MappedAotImage::Impl {
   const RuntimeIdentity& identity = ProcessRuntimeIdentity();
   const Unit* units = nullptr;
   const Chunk* chunks = nullptr;
+  const Entry* entries = nullptr;  // Version 2 only.
   std::map<uint64_t, uint8_t*> maps;
   std::set<uint64_t> bound;
   std::optional<uint64_t> bias;
@@ -73,14 +74,19 @@ std::unique_ptr<MappedAotImage> MappedAotImage::Open(int artifact_fd,
   p->file_size = st.st_size;
   if (!ReadAt(p->fd, &p->header, sizeof(Header), 0)) return fail("truncated artifact header");
   const auto& h = p->header;
-  if (h.magic != kMagic || h.reserved || h.file_bytes != p->file_size || !h.units || !h.chunks ||
-      h.index_offset % 8 || h.index_offset < kPage || h.units > p->file_size / sizeof(Unit) ||
-      h.chunks > p->file_size / sizeof(Chunk) ||
+  const bool v2 = h.magic == kMagic2;
+  // The configuration check below ties the version to the codegen switch.
+  if ((h.magic != kMagic && !v2) || (!v2 && h.entries) || (v2 && h.entries < h.units) ||
+      h.file_bytes != p->file_size || !h.units || !h.chunks || h.index_offset % 8 ||
+      h.index_offset < kPage || h.units > p->file_size / sizeof(Unit) ||
+      h.chunks > p->file_size / sizeof(Chunk) || h.entries > p->file_size / sizeof(Entry) ||
       !Range(h.index_offset, h.units * sizeof(Unit), p->file_size) ||
       h.chunks_offset != h.index_offset + h.units * sizeof(Unit) ||
       !Range(h.chunks_offset, h.chunks * sizeof(Chunk), p->file_size) ||
-      h.chunks_offset + h.chunks * sizeof(Chunk) != p->file_size)
+      !Range(h.chunks_offset + h.chunks * sizeof(Chunk), h.entries * sizeof(Entry), p->file_size) ||
+      h.chunks_offset + h.chunks * sizeof(Chunk) + h.entries * sizeof(Entry) != p->file_size)
     return fail("invalid artifact index layout");
+  if (v2 != params.enable_aot_function_units) return fail("incompatible artifact version");
   if (p->identity.build_id.empty() || Configuration(params, p->identity) != h.config_hash)
     return fail("incompatible runtime/configuration");
   Hash source_hash{};
@@ -99,6 +105,10 @@ std::unique_ptr<MappedAotImage> MappedAotImage::Open(int artifact_fd,
     return fail("index checksum mismatch");
   p->units = reinterpret_cast<const Unit*>(p->index + h.index_offset);
   p->chunks = reinterpret_cast<const Chunk*>(p->index + h.chunks_offset);
+  if (v2)
+    p->entries =
+        reinterpret_cast<const Entry*>(p->index + h.chunks_offset + h.chunks * sizeof(Chunk));
+  const uint64_t max_source = v2 ? kMaxUnitSourceBytes : 1024;
   for (uint64_t i = 0; i < h.chunks; ++i) {
     const auto& c = p->chunks[i];
     if (c.reserved || !c.code_bytes || c.code_bytes % kPage || c.binding_bytes % kPage ||
@@ -110,8 +120,8 @@ std::unique_ptr<MappedAotImage> MappedAotImage::Open(int artifact_fd,
   for (uint64_t i = 0; i < h.units; ++i) {
     const auto& u = p->units[i];
     if (u.reserved || u.chunk >= h.chunks || (i && p->units[i - 1].file_offset >= u.file_offset) ||
-        !u.source_size || u.source_size > 1024 || !u.guest_size || u.guest_size > u.source_size ||
-        !u.code_size ||
+        !u.source_size || u.source_size > max_source || !u.guest_size ||
+        u.guest_size > u.source_size || !u.code_size ||
         (u.file_offset | u.vaddr | u.code_offset | u.code_size | u.source_size | u.guest_size) %
             4 ||
         (u.file_offset & 4095) != (u.vaddr & 4095) || u.refs_offset % 8 || u.recovery_offset % 4 ||
@@ -125,23 +135,60 @@ std::unique_ptr<MappedAotImage> MappedAotImage::Open(int artifact_fd,
         !Range(u.binding_offset, uint64_t(u.refs) * 8, c.binding_bytes))
       return fail("translation unit exceeds window");
   }
+  // Version 2 entries: strictly ascending, each inside its unit's source and
+  // code, and every unit entered at its first instruction.
+  std::vector<bool> started(v2 ? h.units : 0);
+  for (uint64_t i = 0; i < h.entries; ++i) {
+    const auto& e = p->entries[i];
+    if ((i && p->entries[i - 1].file_offset >= e.file_offset) || e.unit >= h.units)
+      return fail("invalid entry table");
+    const auto& u = p->units[e.unit];
+    if (e.file_offset < u.file_offset || e.file_offset - u.file_offset >= u.source_size ||
+        (e.file_offset - u.file_offset) % 4 || e.host_offset % 4 || e.host_offset >= u.code_size ||
+        ((e.file_offset == u.file_offset) != (e.host_offset == 0)))
+      return fail("invalid entry");
+    if (e.file_offset == u.file_offset) started[e.unit] = true;
+  }
+  if (std::find(started.begin(), started.end(), false) != started.end())
+    return fail("unit without its first entry");
   return std::unique_ptr<MappedAotImage>(new MappedAotImage(std::move(p)));
 }
 
 bool MappedAotImage::Lookup(uint64_t file_offset,
                             GuestAddr pc,
                             HostCodePiece* code,
-                            size_t* coverage) {
+                            size_t* coverage,
+                            std::pair<GuestAddr, GuestAddr>* unit_range) {
   auto& p = *impl_;
   if (file_offset < p.source_range.offset) return false;
   const uint64_t relative_offset = file_offset - p.source_range.offset;
   std::lock_guard lock(p.mutex);
-  auto it = std::lower_bound(
-      p.units, p.units + p.header.units, relative_offset, [](const Unit& u, uint64_t offset) {
-        return u.file_offset < offset;
-      });
-  if (it == p.units + p.header.units || it->file_offset != relative_offset) return false;
+  // Version 2 looks up the entry, then validates, binds and maps its whole
+  // unit as for a version 1 unit at the unit's first instruction.
+  const Unit* it = nullptr;
+  uint64_t delta = 0;  // Guest bytes from the unit start to the entry.
+  uint32_t host = 0;   // Host offset of the entry.
+  if (p.entries) {
+    auto e = std::lower_bound(
+        p.entries,
+        p.entries + p.header.entries,
+        relative_offset,
+        [](const Entry& entry, uint64_t offset) { return entry.file_offset < offset; });
+    if (e == p.entries + p.header.entries || e->file_offset != relative_offset) return false;
+    it = p.units + e->unit;
+    delta = e->file_offset - it->file_offset;
+    host = e->host_offset;
+  } else {
+    it = std::lower_bound(
+        p.units, p.units + p.header.units, relative_offset, [](const Unit& u, uint64_t offset) {
+          return u.file_offset < offset;
+        });
+    if (it == p.units + p.header.units || it->file_offset != relative_offset) return false;
+  }
   const auto& u = *it;
+  if (pc < delta) return false;
+  pc -= delta;
+  file_offset -= delta;
   if ((pc & 4095) != (u.vaddr & 4095) || pc > UINT64_MAX - u.source_size) return false;
   const uint64_t bias = pc - u.vaddr;
   if (p.bias && *p.bias != bias) return false;
@@ -236,8 +283,9 @@ bool MappedAotImage::Lookup(uint64_t file_offset,
     p.bound.insert(number);
     p.bias = bias;
   }
-  *code = {AsHostCodeAddr(base + u.code_offset), u.code_size};
-  *coverage = u.source_size;
+  *code = {AsHostCodeAddr(base + u.code_offset + host), u.code_size - host};
+  *coverage = u.source_size - delta;
+  if (unit_range) *unit_range = {pc, pc + u.source_size};
   return true;
 }
 }  // namespace berberis

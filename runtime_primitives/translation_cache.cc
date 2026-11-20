@@ -154,7 +154,8 @@ bool TranslationCache::NeedsCachedRegion(GuestAddr pc) {
 }
 
 size_t TranslationCache::PublishCachedRegions(uint64_t epoch,
-                                              std::span<const AdditionalRegion> regions) {
+                                              std::span<const AdditionalRegion> regions,
+                                              std::span<const CodeRange> dependencies) {
   std::lock_guard lock(mutex_);
   if (epoch != invalidation_epoch_.load(std::memory_order_acquire)) return 0;
   size_t published = 0;
@@ -176,6 +177,13 @@ size_t TranslationCache::PublishCachedRegions(uint64_t epoch,
     max_guest_size_ = std::max(max_guest_size_, size_t{entry->guest_size});
     slot->store(region.code.code);
     ++published;
+    ForgetDependenciesUnsafe(region.pc);
+    for (const auto& range : dependencies) {
+      CHECK_LT(range.start, range.end);
+      dependencies_[{range.start, region.pc}] = range.end;
+      dependents_[{region.pc, range.start}] = range.end;
+      max_dependency_size_ = std::max(max_dependency_size_, size_t{range.end - range.start});
+    }
   }
   return published;
 }

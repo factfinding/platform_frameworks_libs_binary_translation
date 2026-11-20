@@ -16,6 +16,10 @@ namespace berberis::aot {
 using Bytes = std::vector<uint8_t>;
 using Hash = std::array<uint8_t, 32>;
 constexpr uint64_t kMagic = 0x31544f413436414c;  // LA64AOT1, little endian.
+// Version 2 (LiteTranslateParams::enable_aot_function_units): function-level
+// units of up to kMaxUnitSourceBytes with several entries, and an entry table.
+constexpr uint64_t kMagic2 = 0x32544f413436414c;  // LA64AOT2.
+constexpr uint64_t kMaxUnitSourceBytes = 128 * 1024;
 constexpr uint64_t kPage = 4096;
 constexpr uint64_t Align(uint64_t n, uint64_t a = kPage) {
   return (n + a - 1) & ~(a - 1);
@@ -27,7 +31,9 @@ inline bool Range(uint64_t off, uint64_t size, uint64_t total) {
 // span the artifact are 64 bit. Reserved fields must remain zero.
 struct Header {
   uint64_t magic = kMagic, file_bytes = 0, index_offset = 0, units = 0;
-  uint64_t chunks_offset = 0, chunks = 0, source_bytes = 0, reserved = 0;
+  // `entries`: zero in version 1; in version 2 the Entry table follows the
+  // chunks and ends the file.
+  uint64_t chunks_offset = 0, chunks = 0, source_bytes = 0, entries = 0;
   Hash source_hash{}, config_hash{}, index_hash{};
 };
 struct Chunk {
@@ -46,8 +52,14 @@ struct Reference {
 struct Recovery {
   uint32_t fault, target;
 };
+// Version 2: every entry of every unit, sorted by file offset. Each unit's
+// first instruction is an entry with host offset 0.
+struct Entry {
+  uint64_t file_offset;
+  uint32_t unit, host_offset;
+};
 static_assert(sizeof(Header) == 160 && sizeof(Chunk) == 32 && sizeof(Unit) == 112);
-static_assert(sizeof(Reference) == 16 && sizeof(Recovery) == 8);
+static_assert(sizeof(Reference) == 16 && sizeof(Recovery) == 8 && sizeof(Entry) == 16);
 
 using RuntimeIdentity = RuntimeImageIdentity;
 // The loaded runtime image does not change within a process; computing its

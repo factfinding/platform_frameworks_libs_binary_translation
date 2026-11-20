@@ -10,6 +10,9 @@
 // list, lines of "hex-file-offset size" (for example the gear-up regions of
 // an app's persistent JIT cache), evenly sampled.
 //   BERBERIS_COMPILE_BENCH_SAMPLES  windows per file (default 2000)
+//   BERBERIS_COMPILE_BENCH_AOT=1     build whole AOT artifacts instead, in
+//                                   version 1 and version 2 (function units),
+//                                   kept as /data/local/tmp/aot-bench-v<N>.aot
 //   BERBERIS_COMPILE_BENCH_UNITS=1   each listed window is a function (up to
 //                                   128 KiB), compiled as second-tier P1
 //                                   function-level units instead
@@ -33,10 +36,12 @@
 #include "aot/format.h"
 #include "aot/function_units.h"
 #include "berberis/assembler/machine_code.h"
+#include "berberis/base/scoped_fd.h"
 #include "berberis/lite_translator/guest_code_view.h"
 #include "berberis/lite_translator/lite_translate_region.h"
 #include "berberis/lite_translator/shared_fp_helper.h"
 #include "berberis/lite_translator/translation_metrics.h"
+#include "berberis/runtime_primitives/mapped_aot.h"
 #include "berberis/runtime_primitives/runtime_library.h"
 #include "gtest/gtest.h"
 
@@ -261,6 +266,42 @@ TEST(CompileTimeBenchmark, RealLibraries) {
     if (size_t at = path.find('@'); at != std::string::npos) {
       windows_list = path.substr(at + 1);
       path.resize(at);
+    }
+    if (getenv("BERBERIS_COMPILE_BENCH_AOT")) {
+      ScopedFd source(open(path.c_str(), O_RDONLY | O_CLOEXEC));
+      ASSERT_GE(source.Get(), 0) << path;
+      for (int version : {1, 2}) {
+        const std::string out = "/data/local/tmp/aot-bench-v" + std::to_string(version) + ".aot";
+        unlink(out.c_str());
+        ScopedFd output(open(out.c_str(), O_RDWR | O_CREAT | O_EXCL | O_CLOEXEC, 0600));
+        ASSERT_GE(output.Get(), 0) << out;
+        AotBuildOptions options;
+        options.params = base;
+        options.params.enable_aot_function_units = version == 2;
+        AotBuildStats stats;
+        std::string error;
+        const uint64_t begin = ThreadCpuNs();
+        const bool ok = BuildMappedAot(source.Get(), output.Get(), options, &stats, &error);
+        const uint64_t ns = ThreadCpuNs() - begin;
+        aot::Header header{};
+        aot::ReadAt(output.Get(), &header, sizeof(header), 0);
+        printf(
+            "{\"file\":\"%s\",\"mode\":\"aot\",\"version\":%d,\"ok\":%d,\"error\":\"%s\""
+            ",\"units\":%" PRIu64 ",\"entries\":%" PRIu64 ",\"rejected\":%" PRIu64
+            ",\"code_bytes\":%" PRIu64 ",\"file_bytes\":%" PRIu64 ",\"cpu_s\":%.1f}\n",
+            path.c_str(),
+            version,
+            ok,
+            ok ? "" : error.c_str(),
+            stats.units,
+            header.entries,
+            stats.rejected,
+            stats.code_bytes,
+            stats.file_bytes,
+            ns / 1e9);
+        fflush(stdout);
+      }
+      continue;
     }
     int fd = open(path.c_str(), O_RDONLY | O_CLOEXEC);
     ASSERT_GE(fd, 0) << path;
