@@ -122,6 +122,11 @@ struct LiteTranslateParams {
   // Unified backend register allocation: when the Briggs test rejects a
   // copy merge, accept it if the George test passes.
   bool enable_george_coalescing = false;
+  // Unified backend register allocation: compute the same allocation with
+  // scalable data structures (NativeAllocationOptions::scalable). The emitted
+  // code is identical, so this is not part of the codegen schema. On by
+  // default; berberis.scalable_allocation=0 selects the original algorithm.
+  bool enable_scalable_allocation = true;
   // Unified backend: before allocation, move pure integer computations
   // after the last use of an operand that dies before their result is used
   // (post-index writebacks, SUBS counters), so both can share a register.

@@ -8,6 +8,7 @@
 #include <algorithm>
 #include <array>
 #include <cstdio>
+#include <random>
 #include <span>
 #include <string>
 #include <vector>
@@ -339,6 +340,157 @@ TEST(RegisterAllocationQuality, SparseHotBackEdge) {
          sparse[kAll15].hottest_back_edge,
          sparse[kAll21].hottest_back_edge);
   EXPECT_LE(sparse[kAll15].hottest_back_edge, sparse[kProduction].hottest_back_edge);
+}
+
+// The scalable allocator must compute exactly the original allocation.
+void ExpectSameAllocation(const opt::Region& region,
+                          std::span<const unsigned> gprs,
+                          std::span<const unsigned> vectors,
+                          opt::NativeAllocationOptions options,
+                          const std::string& label) {
+  options.scalable = false;
+  auto original = opt::AllocateNative(region, gprs, vectors, options);
+  for (uint32_t matrix_limit : {4096u, 0u}) {  // Bit matrix, then adjacency vectors.
+    options.scalable = true;
+    options.matrix_limit = matrix_limit;
+    auto scalable = opt::AllocateNative(region, gprs, vectors, options);
+    const std::string what = label + (matrix_limit ? " matrix" : " vectors");
+    ASSERT_EQ(bool(original), bool(scalable)) << what;
+    if (!original) return;
+    EXPECT_EQ(original->spill_bytes, scalable->spill_bytes) << what;
+    EXPECT_EQ(original->spilled_values, scalable->spilled_values) << what;
+    EXPECT_EQ(original->last_use, scalable->last_use) << what;
+    ASSERT_EQ(original->locations.size(), scalable->locations.size()) << what;
+    for (size_t v = 0; v < original->locations.size(); ++v) {
+      const auto& a = original->locations[v];
+      const auto& b = scalable->locations[v];
+      ASSERT_EQ(bool(a), bool(b)) << what << " value " << v;
+      if (!a) continue;
+      EXPECT_TRUE(a->kind == b->kind && a->type == b->type && a->index == b->index &&
+                  a->constant == b->constant)
+          << what << " value " << v;
+    }
+  }
+}
+
+// A random ARM64 sequence: integer, FP and vector arithmetic, loads and
+// stores (fault snapshots), and branches forward and back (joins, loops).
+std::vector<uint32_t> RandomProgram(std::mt19937& rng, unsigned size) {
+  auto pick = [&](unsigned n) { return unsigned(rng() % n); };
+  std::vector<uint32_t> words;
+  for (unsigned i = 0; i < size; ++i) {
+    const unsigned d = pick(29), n = pick(29), m = pick(29), a = pick(29);
+    switch (pick(16)) {
+      case 0:  // add
+        words.push_back(0x8b000000 | m << 16 | n << 5 | d);
+        break;
+      case 1:  // sub
+        words.push_back(0xcb000000 | m << 16 | n << 5 | d);
+        break;
+      case 2:  // subs
+        words.push_back(0xeb000000 | m << 16 | n << 5 | d);
+        break;
+      case 3:  // madd
+        words.push_back(0x9b000000 | m << 16 | a << 10 | n << 5 | d);
+        break;
+      case 4:  // orr
+        words.push_back(0xaa000000 | m << 16 | n << 5 | d);
+        break;
+      case 5:  // add #imm
+        words.push_back(0x91000000 | pick(4096) << 10 | n << 5 | d);
+        break;
+      case 6:  // ldr x
+        words.push_back(0xf9400000 | pick(64) << 10 | n << 5 | d);
+        break;
+      case 7:  // str x
+        words.push_back(0xf9000000 | pick(64) << 10 | n << 5 | d);
+        break;
+      case 8:  // fadd d
+        words.push_back(0x1e602800 | m << 16 | n << 5 | d);
+        break;
+      case 9:  // fmadd d
+        words.push_back(0x1f400000 | m << 16 | a << 10 | n << 5 | d);
+        break;
+      case 10:  // ldr d
+        words.push_back(0xfd400000 | pick(64) << 10 | n << 5 | d);
+        break;
+      case 11:  // add v.4s
+        words.push_back(0x4ea08400 | m << 16 | n << 5 | d);
+        break;
+      case 12:  // fmla v.4s
+        words.push_back(0x4e20cc00 | m << 16 | n << 5 | d);
+        break;
+      case 13:  // csel
+        words.push_back(0x9a800000 | m << 16 | pick(14) << 12 | n << 5 | d);
+        break;
+      default: {  // b.cond or cbnz to a random instruction of the sequence
+        const uint32_t imm19 = uint32_t(int(pick(size)) - int(i)) & 0x7ffff;
+        words.push_back(pick(2) ? 0x54000000 | imm19 << 5 | pick(14) : 0xb5000000 | imm19 << 5 | n);
+        break;
+      }
+    }
+  }
+  words.push_back(0xd65f03c0);  // ret
+  return words;
+}
+
+TEST(RegisterAllocationQuality, ScalableAllocationIsIdentical) {
+  const std::pair<std::span<const uint32_t>, uint64_t> hot[] = {{kLuFactor, 0x6504},
+                                                                {kFft, 0x608c},
+                                                                {kFftAccumulate, 0x5470},
+                                                                {kSor, 0x6710},
+                                                                {kMonteCarlo, 0x6ae4},
+                                                                {kSparse, 0x67e0}};
+  for (const auto& [words, pc] : hot) {
+    auto built = opt::BuildArm64Region(words, pc);
+    ASSERT_TRUE(built.region);
+    for (const auto& config : kConfigs) {
+      opt::Region region = *built.region;
+      std::string error;
+      if (config.sink) ASSERT_TRUE(opt::SinkPureNodes(region, &error)) << error;
+      const std::span<const unsigned> gprs =
+          config.gprs21 ? std::span<const unsigned>(kGprsWithS) : std::span<const unsigned>(kGprs);
+      ExpectSameAllocation(region,
+                           gprs,
+                           kVectors,
+                           {.coalesce_spill_slots = config.coalesce,
+                            .loop_frequency = config.loop_frequency,
+                            .george_coalescing = config.george},
+                           "hot " + std::to_string(pc) + " " + config.name);
+    }
+  }
+  // Random regions with random bank sizes: small banks force many spills,
+  // hard simplification picks and spill slot sharing.
+  std::mt19937 rng(20261120);
+  unsigned regions = 0;
+  for (unsigned i = 0; i < 400; ++i) {
+    auto words = RandomProgram(rng, 8 + rng() % 120);
+    auto built = opt::BuildArm64Region(words, 0x10000);
+    if (!built.region) continue;
+    ++regions;
+    const auto& config = kConfigs[i % kConfigCount];
+    opt::Region region = *built.region;
+    std::string error;
+    if (config.sink && !opt::SinkPureNodes(region, &error)) region = *built.region;
+    const auto gprs = std::span<const unsigned>(kGprsWithS).first(4 + i % 18);
+    const auto vectors = std::span<const unsigned>(kVectors).first(i % 5 ? 2 + i % 14 : 0);
+    ExpectSameAllocation(region,
+                         gprs,
+                         vectors,
+                         {.coalesce_spill_slots = config.coalesce,
+                          .loop_frequency = config.loop_frequency,
+                          .george_coalescing = config.george},
+                         "random " + std::to_string(i) + " " + config.name);
+    if (testing::Test::HasFatalFailure()) return;
+  }
+  EXPECT_GT(regions, 200u);
+  // The allocation is identical, so the switch is on by default and does not
+  // separate cache records or AOT artifacts.
+  EXPECT_TRUE(LiteTranslateParams{}.enable_scalable_allocation);
+  for (auto option : kLiteCodegenOptions)
+    EXPECT_NE(option, &LiteTranslateParams::enable_scalable_allocation);
+  for (auto option : kLiteCodegenOptions2)
+    EXPECT_NE(option, &LiteTranslateParams::enable_scalable_allocation);
 }
 
 TEST(RegisterAllocationQuality, SwitchesDisabledByDefaultAndKeyedSeparately) {

@@ -86,6 +86,7 @@ bool g_spill_slot_coalescing_enabled = false;
 bool g_callee_saved_gprs_enabled = false;
 bool g_loop_frequency_allocation_enabled = false;
 bool g_george_coalescing_enabled = false;
+bool g_scalable_allocation_enabled = true;
 bool g_sink_pure_nodes_enabled = false;
 bool g_eager_fp_environment_enabled = false;
 bool g_region_tails_enabled = false;
@@ -449,6 +450,10 @@ void UpdateIntegerIRMode() {
   static ConfigStr george_config("BERBERIS_GEORGE_COALESCING", "berberis.george_coalescing");
   const char* george = george_config.get();
   g_george_coalescing_enabled = george && strcmp(george, "1") == 0;
+  // Identical allocations, so on unless explicitly disabled.
+  static ConfigStr scalable_config("BERBERIS_SCALABLE_ALLOCATION", "berberis.scalable_allocation");
+  const char* scalable = scalable_config.get();
+  g_scalable_allocation_enabled = !scalable || strcmp(scalable, "0") != 0;
   static ConfigStr sink_config("BERBERIS_SINK_PURE_NODES", "berberis.sink_pure_nodes");
   const char* sink = sink_config.get();
   g_sink_pure_nodes_enabled = sink && strcmp(sink, "1") == 0;
@@ -596,6 +601,7 @@ LiteTranslateParams OptimizedCodegenParams() {
   params.enable_callee_saved_gprs = g_callee_saved_gprs_enabled;
   params.enable_loop_frequency_allocation = g_loop_frequency_allocation_enabled;
   params.enable_george_coalescing = g_george_coalescing_enabled;
+  params.enable_scalable_allocation = g_scalable_allocation_enabled;
   params.enable_sink_pure_nodes = g_sink_pure_nodes_enabled;
   params.enable_eager_fp_environment = g_eager_fp_environment_enabled;
   params.enable_region_tails = g_region_tails_enabled;

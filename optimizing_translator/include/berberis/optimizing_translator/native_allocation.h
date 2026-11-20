@@ -37,6 +37,14 @@ struct NativeAllocationOptions {
   // George test passes: every neighbor of degree >= k of one side already
   // interferes with the other side.
   bool george_coalescing = false;
+  // Compute the identical allocation with scalable data structures:
+  // interference as a bit matrix over the candidates for coalescing, a
+  // priority queue instead of a scan of all candidates per simplified value,
+  // and bit sets instead of ordered sets for register and slot selection.
+  bool scalable = true;
+  // With scalable: candidates up to which interference is a bit matrix
+  // (2 MiB at 4096); a larger region keeps sorted adjacency vectors.
+  uint32_t matrix_limit = 4096;
 };
 // Static frequency estimate per block: 8^depth, with depth the number of
 // natural loops (capped at 3) containing the block. A back edge is an edge to

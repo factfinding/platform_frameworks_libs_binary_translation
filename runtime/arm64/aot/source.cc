@@ -75,6 +75,11 @@ LiteTranslateParams SystemCompileParams() {
   p.enable_george_coalescing =
       enabled("BERBERIS_GEORGE_COALESCING", "berberis.george_coalescing", false);
   p.enable_sink_pure_nodes = enabled("BERBERIS_SINK_PURE_NODES", "berberis.sink_pure_nodes", false);
+  // Not keyed: the allocation is identical either way.
+  {
+    ConfigStr config("BERBERIS_SCALABLE_ALLOCATION", "berberis.scalable_allocation");
+    p.enable_scalable_allocation = !config.get() || strcmp(config.get(), "0") != 0;
+  }
   p.enable_eager_fp_environment =
       enabled("BERBERIS_EAGER_FP_ENVIRONMENT", "berberis.eager_fp_environment", false);
   p.enable_region_tails = enabled("BERBERIS_REGION_TAILS", "berberis.region_tails", false);

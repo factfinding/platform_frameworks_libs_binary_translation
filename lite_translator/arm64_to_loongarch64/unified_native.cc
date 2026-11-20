@@ -5327,7 +5327,8 @@ std::tuple<bool, GuestAddr> TryUnifiedNative(GuestAddr start,
   const opt::NativeAllocationOptions allocation_options{
       .coalesce_spill_slots = p.enable_spill_slot_coalescing,
       .loop_frequency = p.enable_loop_frequency_allocation,
-      .george_coalescing = p.enable_george_coalescing};
+      .george_coalescing = p.enable_george_coalescing,
+      .scalable = p.enable_scalable_allocation};
   if (machine)
     for (const auto& block : machine->blocks)
       for (const auto& instruction : block)

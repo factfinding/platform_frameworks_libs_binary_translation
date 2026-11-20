@@ -2,9 +2,12 @@
 // SPDX-License-Identifier: Apache-2.0
 #include "berberis/optimizing_translator/native_allocation.h"
 #include <algorithm>
+#include <array>
+#include <bit>
 #include <iterator>
 #include <map>
 #include <numeric>
+#include <queue>
 #include <set>
 namespace berberis::opt {
 std::vector<unsigned> EstimateBlockFrequencies(const Region& r) {
@@ -61,6 +64,7 @@ std::optional<NativeAllocation> AllocateNative(const Region& r,
   for (auto reg : vector_regs)
     if (reg >= 32 || !unique.insert(reg).second) return std::nullopt;
   NativeAllocation out;
+  const bool scalable = options.scalable;
   const unsigned count = r.values.size();
   out.locations.resize(count);
   out.last_use.assign(count, -1);
@@ -116,6 +120,10 @@ std::optional<NativeAllocation> AllocateNative(const Region& r,
   // Dying-operand reuse inside a block, weighted like a forward edge copy of
   // the same frequency: either way a missed preference costs one move there.
   std::map<std::pair<ValueId, ValueId>, unsigned> reuse_weights;
+  // Scalable: interference and reuse pairs in one flat list each instead of
+  // per-value vectors and an ordered map.
+  std::vector<std::pair<ValueId, ValueId>> conflict_pairs;
+  std::vector<std::pair<std::pair<ValueId, ValueId>, unsigned>> reuse_list;
   for (unsigned bi = 0; bi < r.blocks.size(); ++bi) {
     const auto& b = r.blocks[bi];
     unsigned loop_weight = 1;
@@ -238,7 +246,14 @@ std::optional<NativeAllocation> AllocateNative(const Region& r,
           if (reused) {
             affinity[v].push_back(id);
             affinity[id].push_back(v);
-            if (options.loop_frequency) reuse_weights[std::minmax(v, id)] += 64 * frequency[bi];
+            if (options.loop_frequency) {
+              if (scalable)
+                reuse_list.push_back({std::minmax(v, id), 64 * frequency[bi]});
+              else
+                reuse_weights[std::minmax(v, id)] += 64 * frequency[bi];
+            }
+          } else if (scalable) {
+            conflict_pairs.push_back({v, id});
           } else {
             conflict[v].push_back(id);
             conflict[id].push_back(v);
@@ -277,20 +292,68 @@ std::optional<NativeAllocation> AllocateNative(const Region& r,
     }
     return v;
   };
+  // Scalable: interference is a bit matrix over the candidates, numbered
+  // densely in ValueId order. Membership tests, the unions and neighbor scans
+  // of coalescing are word operations, and neighbor lists come out sorted.
+  std::vector<uint32_t> dense;
+  std::vector<ValueId> dense_ids;
+  if (scalable) {
+    dense.assign(count, kInvalid);
+    for (ValueId v = 0; v < count; ++v)
+      if (candidate[v]) {
+        dense[v] = dense_ids.size();
+        dense_ids.push_back(v);
+      }
+  }
+  const bool matrix = scalable && dense_ids.size() <= options.matrix_limit;
+  if (scalable && !matrix)
+    for (auto [v, id] : conflict_pairs) {
+      conflict[v].push_back(id);
+      conflict[id].push_back(v);
+    }
+  const size_t words = matrix ? (dense_ids.size() + 63) / 64 : 0;
+  std::vector<uint64_t> bits(matrix ? dense_ids.size() * words : 0);
+  // Current degree of each matrix node, as graph[v].size() below.
+  std::vector<unsigned> matrix_degree(matrix ? dense_ids.size() : 0);
+  auto row = [&](uint32_t i) { return bits.data() + i * words; };
+  auto test = [&](uint32_t i, uint32_t j) { return (row(i)[j / 64] >> (j % 64)) & 1; };
+  auto set_bit = [&](uint32_t i, uint32_t j) { row(i)[j / 64] |= uint64_t{1} << (j % 64); };
+  if (matrix) {
+    for (auto [v, id] : conflict_pairs) {
+      const uint32_t i = dense[v], j = dense[id];
+      if (test(i, j)) continue;
+      set_bit(i, j);
+      set_bit(j, i);
+      ++matrix_degree[i];
+      ++matrix_degree[j];
+    }
+  }
+  conflict_pairs = {};
   // Adjacency is a sorted unique vector. Coalescing repeatedly forms unions
   // of these small sets; tree nodes caused an allocation/free per neighbor on
   // every attempted merge, including merges that the pressure check rejects.
   auto graph = std::move(conflict);
-  for (auto& neighbors : graph) {
-    std::sort(neighbors.begin(), neighbors.end());
-    neighbors.erase(std::unique(neighbors.begin(), neighbors.end()), neighbors.end());
-  }
+  if (!matrix)
+    for (auto& neighbors : graph) {
+      std::sort(neighbors.begin(), neighbors.end());
+      neighbors.erase(std::unique(neighbors.begin(), neighbors.end()), neighbors.end());
+    }
   std::map<std::pair<ValueId, ValueId>, unsigned> copy_weights;
+  // Copies in pair order with their summed weights: copy_weights, or with
+  // scalable, sorted and merged here.
+  std::vector<std::pair<std::pair<ValueId, ValueId>, unsigned>> copy_list;
   auto prefer = [&](ValueId a, ValueId z, unsigned score) {
-    if (a != z && candidate[a] && candidate[z]) copy_weights[std::minmax(a, z)] += score;
+    if (a == z || !candidate[a] || !candidate[z]) return;
+    if (scalable)
+      copy_list.push_back({std::minmax(a, z), score});
+    else
+      copy_weights[std::minmax(a, z)] += score;
   };
   if (options.loop_frequency) {
-    for (auto [pair, score] : reuse_weights) prefer(pair.first, pair.second, score);
+    if (scalable)
+      for (auto [pair, score] : reuse_list) prefer(pair.first, pair.second, score);
+    else
+      for (auto [pair, score] : reuse_weights) prefer(pair.first, pair.second, score);
   } else {
     for (ValueId v = 0; v < count; ++v)
       for (auto z : affinity[v])
@@ -308,14 +371,69 @@ std::optional<NativeAllocation> AllocateNative(const Region& r,
         for (unsigned s = 0; s < kStateSlots; ++s)
           prefer(e.arguments[s], r.blocks[e.target].parameters[s], edge_score);
       }
+  if (scalable) {
+    std::sort(copy_list.begin(), copy_list.end());
+    size_t merged = 0;
+    for (const auto& copy : copy_list)
+      if (merged && copy_list[merged - 1].first == copy.first)
+        copy_list[merged - 1].second += copy.second;
+      else
+        copy_list[merged++] = copy;
+    copy_list.resize(merged);
+  } else {
+    copy_list.assign(copy_weights.begin(), copy_weights.end());
+  }
   std::vector<std::pair<unsigned, std::pair<ValueId, ValueId>>> copies;
-  for (auto [pair, score] : copy_weights) copies.push_back({score, pair});
+  for (auto [pair, score] : copy_list) copies.push_back({score, pair});
   std::sort(copies.rbegin(), copies.rend());
   std::vector<ValueId> neighbors;
   for (const auto& [score, pair] : copies) {
     auto a = root_of(pair.first), z = root_of(pair.second);
-    if (a == z || std::binary_search(graph[a].begin(), graph[a].end(), z)) continue;
+    if (a == z) continue;
     const unsigned k = r.values[a].type == Type::kV128 ? vector_regs.size() : regs.size();
+    if (matrix) {
+      // The same Briggs/George decisions and merge as below, on matrix rows.
+      const uint32_t ia = dense[a], iz = dense[z];
+      if (test(ia, iz)) continue;
+      uint64_t* ra = row(ia);
+      uint64_t* rz = row(iz);
+      unsigned high = 0;
+      for (size_t w = 0; w < words; ++w)
+        for (uint64_t m = ra[w] | rz[w]; m; m &= m - 1)
+          high += matrix_degree[w * 64 + std::countr_zero(m)] >= k;
+      if (high >= k) {
+        auto covered = [&](const uint64_t* x, const uint64_t* y) {
+          for (size_t w = 0; w < words; ++w)
+            for (uint64_t m = x[w] & ~y[w]; m; m &= m - 1)
+              if (matrix_degree[w * 64 + std::countr_zero(m)] >= k) return false;
+          return true;
+        };
+        if (!options.george_coalescing || !(covered(ra, rz) || covered(rz, ra))) continue;
+      }
+      representative[z] = a;
+      candidate[z] = false;
+      weight[a] += weight[z];
+      clobbers[a] += clobbers[z];
+      for (size_t w = 0; w < words; ++w)
+        for (uint64_t m = rz[w]; m; m &= m - 1) {
+          const uint32_t t = w * 64 + std::countr_zero(m);
+          row(t)[iz / 64] &= ~(uint64_t{1} << (iz % 64));
+          if (test(t, ia))
+            --matrix_degree[t];
+          else
+            set_bit(t, ia);
+        }
+      unsigned degree_a = 0;
+      for (size_t w = 0; w < words; ++w) {
+        ra[w] |= rz[w];
+        rz[w] = 0;
+        degree_a += std::popcount(ra[w]);
+      }
+      matrix_degree[ia] = degree_a;
+      matrix_degree[iz] = 0;
+      continue;
+    }
+    if (std::binary_search(graph[a].begin(), graph[a].end(), z)) continue;
     neighbors.clear();
     neighbors.reserve(graph[a].size() + graph[z].size());
     std::set_union(graph[a].begin(),
@@ -354,11 +472,22 @@ std::optional<NativeAllocation> AllocateNative(const Region& r,
     graph[a].swap(neighbors);
     graph[z].clear();
   }
+  if (matrix) {
+    for (uint32_t i = 0; i < dense_ids.size(); ++i) {
+      if (!candidate[dense_ids[i]]) continue;
+      auto& list = graph[dense_ids[i]];
+      list.reserve(matrix_degree[i]);
+      for (size_t w = 0; w < words; ++w)
+        for (uint64_t m = row(i)[w]; m; m &= m - 1)
+          list.push_back(dense_ids[w * 64 + std::countr_zero(m)]);
+    }
+    bits = {};
+  }
   conflict = std::move(graph);
   for (auto& values : affinity) values.clear();
   // Parallel to affinity: the copy weight behind each preference.
   std::vector<std::vector<unsigned>> affinity_weight(count);
-  for (auto [pair, score] : copy_weights) {
+  for (auto [pair, score] : copy_list) {
     auto a = root_of(pair.first), z = root_of(pair.second);
     if (a != z) {
       affinity[a].push_back(z);
@@ -381,6 +510,53 @@ std::optional<NativeAllocation> AllocateNative(const Region& r,
   for (ValueId v = 0; v < count; ++v)
     if (candidate[v]) candidates.push_back(v);
   unsigned left = candidates.size();
+  if (scalable) {
+    // The scan below picks the first value, in ValueId order, that is easy
+    // (degree < k) before any hard one, with the least weight/(degree + 1).
+    // A heap ordered the same way picks the same value. Degrees only fall,
+    // which only raises the key of a hard value, so an entry with an outdated
+    // degree is a lower bound and is pushed again when it surfaces. Becoming
+    // easy lowers the key, so that pushes a new entry at once.
+    std::vector<uint8_t> k_of(count);
+    for (ValueId v : candidates)
+      k_of[v] = r.values[v].type == Type::kV128 ? vector_regs.size() : regs.size();
+    struct Entry {
+      ValueId id;
+      unsigned degree;
+    };
+    auto after = [&](const Entry& x, const Entry& y) {  // y is picked before x.
+      const bool easy_x = x.degree < k_of[x.id], easy_y = y.degree < k_of[y.id];
+      if (easy_x != easy_y) return easy_y;
+      const uint64_t px = uint64_t(weight[x.id]) * (y.degree + 1),
+                     py = uint64_t(weight[y.id]) * (x.degree + 1);
+      if (px != py) return py < px;
+      return y.id < x.id;
+    };
+    std::priority_queue<Entry, std::vector<Entry>, decltype(after)> heap(after);
+    std::vector<unsigned> queued(count);  // Degree of the live entry of a value.
+    for (ValueId v : candidates) {
+      heap.push({v, degree[v]});
+      queued[v] = degree[v];
+    }
+    while (left) {
+      const Entry e = heap.top();
+      heap.pop();
+      if (!remaining[e.id] || e.degree != queued[e.id]) continue;  // Superseded.
+      if (e.degree != degree[e.id]) {
+        heap.push({e.id, degree[e.id]});
+        queued[e.id] = degree[e.id];
+        continue;
+      }
+      remaining[e.id] = false;
+      --left;
+      stack.push_back(e.id);
+      for (auto v : conflict[e.id])
+        if (remaining[v] && --degree[v] + 1 == k_of[v]) {
+          heap.push({v, degree[v]});
+          queued[v] = degree[v];
+        }
+    }
+  }
   while (left) {
     ValueId pick = kInvalid;
     bool low = false;
@@ -402,6 +578,12 @@ std::optional<NativeAllocation> AllocateNative(const Region& r,
       if (remaining[v]) --degree[v];
   }
   uint32_t scalar_spill_bytes = 0, vector_spill_bytes = 0;
+  // Scalable selection: interfering registers as a mask, interfering spill
+  // slots (byte offsets, all multiples of 8) as reusable marks, and the copy
+  // bonus of each register summed once.
+  std::vector<uint8_t> slot_marks;
+  std::vector<uint32_t> marked_slots;
+  std::array<unsigned, 32> bonus{};
   for (auto it = stack.rbegin(); it != stack.rend(); ++it) {
     auto id = *it;
     const auto type = r.values[id].type;
@@ -409,15 +591,44 @@ std::optional<NativeAllocation> AllocateNative(const Region& r,
     auto bank = vector ? vector_regs : regs;
     const auto kind = vector ? LocationKind::kVector : LocationKind::kGpr;
     std::set<unsigned> unavailable, unavailable_spills;
+    uint32_t unavailable_mask = 0;
     for (auto v : conflict[id])
       if (out.locations[v]) {
         auto loc = *out.locations[v];
+        if (scalable) {
+          if (loc.kind == kind) unavailable_mask |= uint32_t{1} << loc.index;
+          if (loc.kind == LocationKind::kSpill) {
+            const uint32_t mark = loc.index / 8;
+            if (mark >= slot_marks.size()) slot_marks.resize(mark + 1);
+            if (!slot_marks[mark]) {
+              slot_marks[mark] = 1;
+              marked_slots.push_back(mark);
+            }
+          }
+          continue;
+        }
         if (loc.kind == kind) unavailable.insert(loc.index);
         if (loc.kind == LocationKind::kSpill) unavailable_spills.insert(loc.index);
       }
+    auto register_taken = [&](unsigned reg) {
+      return scalable ? ((unavailable_mask >> reg) & 1) != 0 : unavailable.count(reg) != 0;
+    };
+    auto slot_taken = [&](uint32_t slot) {
+      return scalable ? slot / 8 < slot_marks.size() && slot_marks[slot / 8]
+                      : unavailable_spills.count(slot) != 0;
+    };
+    if (scalable) {
+      bonus.fill(0);
+      for (unsigned j = 0; j < affinity[id].size(); ++j) {
+        const auto v = affinity[id][j];
+        if (out.locations[v] && out.locations[v]->kind == kind)
+          bonus[out.locations[v]->index] +=
+              options.loop_frequency ? affinity_weight[id][j] / 4 : 16;
+      }
+    }
     unsigned selected = 32, best = 0;
     for (auto reg : bank)
-      if (!unavailable.count(reg)) {
+      if (!register_taken(reg)) {
         unsigned score = 1;
         // The shared precise FP body clobbers t2..t8 and vr9..vr16.
         // Prefer registers preserved by those bodies for values spanning calls;
@@ -426,7 +637,8 @@ std::optional<NativeAllocation> AllocateNative(const Region& r,
         // A copy partner already in this register removes that copy. With
         // loop_frequency the bonus follows the copy's weight (16 for a
         // forward edge outside loops), so a hot back edge outweighs cold ones.
-        for (unsigned j = 0; j < affinity[id].size(); ++j) {
+        if (scalable) score += bonus[reg];
+        for (unsigned j = 0; !scalable && j < affinity[id].size(); ++j) {
           const auto v = affinity[id][j];
           if (out.locations[v] && out.locations[v]->kind == kind && out.locations[v]->index == reg)
             score += options.loop_frequency ? affinity_weight[id][j] / 4 : 16;
@@ -444,18 +656,20 @@ std::optional<NativeAllocation> AllocateNative(const Region& r,
       bool chosen = false;
       for (auto v : affinity[id])
         if (out.locations[v] && out.locations[v]->kind == LocationKind::kSpill &&
-            !unavailable_spills.count(out.locations[v]->index)) {
+            !slot_taken(out.locations[v]->index)) {
           slot = out.locations[v]->index;
           chosen = true;
           break;
         }
       if (!chosen)
-        while (unavailable_spills.count(slot)) slot += bytes;
+        while (slot_taken(slot)) slot += bytes;
       out.locations[id] = ValueLocation{LocationKind::kSpill, type, slot, {}};
       ++out.spilled_values;
       auto& total = vector ? vector_spill_bytes : scalar_spill_bytes;
       total = std::max(total, slot + bytes);
     }
+    for (auto mark : marked_slots) slot_marks[mark] = 0;
+    marked_slots.clear();
   }
   if (options.coalesce_spill_slots) {
     // Spilled roots join one group across a copy affinity (hottest first)
