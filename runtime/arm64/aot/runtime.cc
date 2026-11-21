@@ -1,6 +1,7 @@
 // Copyright (C) 2026 The Android Open Source Project
 // SPDX-License-Identifier: Apache-2.0
 #include "format.h"
+#include "profile.h"
 #include "selinux.h"
 #include "system_service.h"
 #include "verity.h"
@@ -8,6 +9,7 @@
 #include <fcntl.h>
 #include <sys/stat.h>
 #include <unistd.h>
+#include <algorithm>
 #include <chrono>
 #include <cstdio>
 #include <map>
@@ -36,12 +38,44 @@ std::map<std::tuple<std::string, uint64_t, uint64_t>, std::vector<aot::Executabl
     g_segments;
 constexpr size_t kMaxRememberedSegments = 4096;
 uint64_t g_aot_hits = 0;
+// berberis.aot_profile_units: file offsets of JIT translation starts in large
+// installed source ranges, by FileKey, sent to the system broker in batches.
+struct ProfileBatch {
+  std::vector<uint64_t> offsets;
+  std::chrono::steady_clock::time_point sent{};
+};
+std::map<std::string, ProfileBatch> g_profile_batches;
+constexpr auto kProfileBatchInterval = std::chrono::seconds(30);
+uint64_t g_profile_offsets_sent = 0;
+// Called with g_aot_mutex held. A batch goes out at aot::ProfileBatchOffsets()
+// offsets, or with the first miss 30 seconds after the previous one; an
+// unavailable broker loses it.
+void NoteProfileOffset(const std::string& key, int source, AotSourceRange range, uint64_t offset) {
+  static const size_t batch_offsets = aot::ProfileBatchOffsets();
+  auto& batch = g_profile_batches[key];
+  const auto now = std::chrono::steady_clock::now();
+  if (batch.sent == std::chrono::steady_clock::time_point{}) batch.sent = now;
+  batch.offsets.push_back(offset);
+  if (batch.offsets.size() < batch_offsets && now - batch.sent < kProfileBatchInterval) return;
+  std::sort(batch.offsets.begin(), batch.offsets.end());
+  batch.offsets.erase(std::unique(batch.offsets.begin(), batch.offsets.end()), batch.offsets.end());
+  for (size_t i = 0; i < batch.offsets.size(); i += aot::kMaxProfileBatch) {
+    const size_t count = std::min(aot::kMaxProfileBatch, batch.offsets.size() - i);
+    if (aot::SendSystemProfile(source, range, std::span(batch.offsets).subspan(i, count)))
+      g_profile_offsets_sent += count;
+  }
+  batch.offsets.clear();
+  batch.sent = now;
+}
 }  // namespace
 void PrepareMappedAotForFork() {
   g_aot_mutex.lock();
 }
 void FinishMappedAotFork(bool child) {
-  if (child) g_aot_pid = GetpidSyscall();
+  if (child) {
+    g_aot_pid = GetpidSyscall();
+    g_profile_batches.clear();  // The parent reports its own.
+  }
   g_aot_mutex.unlock();
 }
 bool TryMappedAot(GuestAddr pc,
@@ -84,6 +118,7 @@ bool TryMappedAot(GuestAddr pc,
   if (inserted) ranges->second = aot::SourceRanges(source.Get());
   std::optional<uint64_t> vaddr;
   AotSourceRange range;
+  uint64_t executable_bytes = 0;
   for (auto candidate : ranges->second) {
     if (captured.file_offset < candidate.offset ||
         (candidate.size && captured.file_offset - candidate.offset >= candidate.size))
@@ -103,6 +138,7 @@ bool TryMappedAot(GuestAddr pc,
     vaddr = aot::ElfAddress(segments->second, captured.file_offset, candidate);
     if (vaddr) {
       range = candidate;
+      executable_bytes = aot::ExecutableBytes(segments->second);
       break;
     }
   }
@@ -110,9 +146,19 @@ bool TryMappedAot(GuestAddr pc,
   const std::string key = aot::FileKey(source.Get(), params, range);
   if (key.empty()) return false;
   auto& module = g_modules[{key, pc - *vaddr}];
+  // berberis.aot_profile_units: a miss in a large installed source range is a
+  // JIT translation start that the range's artifact should cover next time.
+  static const bool profile_units = aot::AotProfileUnitsEnabled();
+  static const uint64_t profile_min_bytes = aot::ProfileMinBytes();
+  const bool profiled = profile_units && !private_store && params.enable_aot_function_units &&
+                        executable_bytes > profile_min_bytes;
+  auto miss = [&] {
+    if (profiled) NoteProfileOffset(key, source.Get(), range, captured.file_offset);
+    return false;
+  };
   if (!module.image) {
     const auto now = std::chrono::steady_clock::now();
-    if (now < module.retry) return false;
+    if (now < module.retry) return miss();
     module.retry = now + std::chrono::seconds(1);
     bool verity = false;
     ScopedFd artifact(
@@ -132,7 +178,7 @@ bool TryMappedAot(GuestAddr pc,
       module.requested = aot::RequestCompilation(directory, source.Get(), *vaddr, params, range);
   }
   if (!module.image || !module.image->Lookup(captured.file_offset, pc, code, coverage, unit))
-    return false;
+    return miss();
   if (epoch != TranslationCache::GetInstance()->invalidation_epoch()) return false;
   ++g_aot_hits;
   static ConfigStr diagnostics("BERBERIS_AOT_DIAGNOSTICS", "berberis.aot_diagnostics");

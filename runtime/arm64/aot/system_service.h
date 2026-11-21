@@ -10,8 +10,16 @@ namespace berberis::aot {
 constexpr uint64_t kSystemProtocol = 0x335359534f544142;  // B A T O S Y S 3
 constexpr const char* kSystemSocket = "/dev/socket/berberis_aot";
 // kControl carries a pipe with one command line (control.h) from root, system
-// or shell; the reply carries a memfd with a JSON document.
-enum class Operation : uint64_t { kLookup = 1, kReconcile = 2, kPrivateLookup = 3, kControl = 4 };
+// or shell; the reply carries a memfd with a JSON document. kProfile
+// (profile.h) carries an installed source; `entry` absolute file offsets in
+// its range follow in a second message, and the client reads no reply.
+enum class Operation : uint64_t {
+  kLookup = 1,
+  kReconcile = 2,
+  kPrivateLookup = 3,
+  kControl = 4,
+  kProfile = 5
+};
 enum class Status : uint64_t { kHit = 0, kMiss = 1, kDenied = 2, kInvalid = 3, kAccepted = 4 };
 struct SystemRequest {
   uint64_t magic = kSystemProtocol;

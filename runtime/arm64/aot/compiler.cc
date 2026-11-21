@@ -20,10 +20,6 @@ using namespace aot;
 constexpr uint32_t kAarch64Relative = 1027;  // R_AARCH64_RELATIVE
 // Bounds for loader tables read from untrusted input.
 constexpr uint64_t kMaxDynamicRoots = 1 << 22;
-// Version 2: a library whose executable segments are at most this large gets
-// every .eh_frame_hdr function as a root (complete AOT); a larger one only
-// the roots found from its entry points.
-constexpr uint64_t kMaxCompleteFunctionBytes = 32 * 1024 * 1024;
 struct ElfInput {
   const Bytes& bytes;
   std::vector<Elf64_Phdr> executable, loads;
@@ -126,6 +122,13 @@ struct ElfInput {
       }
     }
     return false;
+  }
+  // The address of range-relative file `offset` in an executable segment.
+  std::optional<uint64_t> Address(uint64_t offset) const {
+    for (const auto& s : executable)
+      if (offset >= s.p_offset && offset - s.p_offset < s.p_filesz)
+        return s.p_vaddr + (offset - s.p_offset);
+    return {};
   }
   void Seed(uint64_t pc) {
     uint64_t offset, remaining;
@@ -425,11 +428,23 @@ bool BuildMappedAot(int source_fd,
     // Version 2: each root's whole function, bounded by the .eh_frame_hdr
     // function starts (without them, by region_bytes), compiled as
     // function-level units; its branch and call targets become new roots.
+    // A larger range with a profile compiles just the functions that contain
+    // its offsets (and explicit entries), without following their successors.
     const auto functions = elf.FunctionStarts();
     uint64_t executable_bytes = 0;
     for (const auto& s : elf.executable) executable_bytes += s.p_filesz;
-    if (executable_bytes <= kMaxCompleteFunctionBytes)
+    const bool complete = executable_bytes <= options.complete_function_bytes;
+    const bool profiled = !complete && !options.profile_offsets.empty();
+    if (complete)
       for (uint64_t f : functions) elf.Seed(f);
+    if (profiled) {
+      elf.pending.clear();
+      for (uint64_t pc : options.entry_vaddrs)
+        if (pc) elf.Seed(pc);
+      for (uint64_t offset : options.profile_offsets)
+        if (offset >= options.source_range.offset)
+          if (auto pc = elf.Address(offset - options.source_range.offset)) elf.Seed(*pc);
+    }
     std::map<uint64_t, uint64_t> compiled;  // Function windows done: start -> end.
     auto inside = [&](uint64_t pc) {
       auto it = compiled.upper_bound(pc);
@@ -469,7 +484,7 @@ bool BuildMappedAot(int source_fd,
           return fail("chunk emission failed");
         if (u.diagnostics && stats->units > kept) options.diagnostics->Add(*u.diagnostics);
       }
-      elf.Successors(start, end);
+      if (!profiled) elf.Successors(start, end);
     }
   }
   if (!flush()) return fail("final chunk emission failed");

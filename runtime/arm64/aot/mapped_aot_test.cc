@@ -543,6 +543,54 @@ TEST_F(MappedAotTest, FunctionUnitEntriesLookUpAndRun) {
   EXPECT_EQ(state.cpu.insn_addr, Pc(1) + 8 + 12);
 }
 
+// berberis.aot_profile_units: a range larger than complete_function_bytes
+// with a profile compiles only the functions that contain its offsets, not its
+// entry points or their successors.
+TEST_F(MappedAotTest, ProfileSelectsOnlyProfiledFunctions) {
+  const uint32_t entry[]{0x91000400, 0xd65f03c0};     // ELF entry: add x0, x0, #1; ret
+  const uint32_t profiled[]{0x91000821, 0xd65f03c0};  // +64: add x1, x1, #2; ret
+  ASSERT_TRUE(aot::WriteAt(source_, entry, sizeof(entry), 4096));
+  ASSERT_TRUE(aot::WriteAt(source_, profiled, sizeof(profiled), 4096 + 64));
+  params_.enable_unified_native = true;
+  params_.enable_aot_function_units = true;
+  AotBuildOptions options;
+  options.params = params_;
+  options.region_bytes = sizeof(entry);  // No .eh_frame_hdr: a root's window.
+  options.complete_function_bytes = 0;   // The 8 KiB segment counts as large.
+  HostCodePiece code{};
+  size_t coverage = 0;
+  // Without a profile: the entry point's function.
+  ASSERT_TRUE(BuildMappedAot(source_, output_, options, &stats_, &error_)) << error_;
+  EXPECT_EQ(stats_.units, 1u);
+  auto image = MappedAotImage::Open(output_, source_, params_, &error_);
+  ASSERT_NE(image, nullptr) << error_;
+  EXPECT_TRUE(image->Lookup(4096, Pc(1), &code, &coverage));
+  EXPECT_FALSE(image->Lookup(4096 + 64, Pc(1) + 64, &code, &coverage));
+  image.reset();
+  // With one: only the profiled function, though the entry point remains.
+  options.profile_offsets = {4096 + 64, 4096 + 66, 1u << 20};  // Misaligned, outside.
+  ASSERT_TRUE(BuildMappedAot(source_, output_, options, &stats_, &error_)) << error_;
+  EXPECT_EQ(stats_.units, 1u);
+  image = MappedAotImage::Open(output_, source_, params_, &error_);
+  ASSERT_NE(image, nullptr) << error_;
+  EXPECT_FALSE(image->Lookup(4096, Pc(1), &code, &coverage));
+  ASSERT_TRUE(image->Lookup(4096 + 64, Pc(1) + 64, &code, &coverage));
+  EXPECT_EQ(coverage, sizeof(profiled));
+  ThreadState state{};
+  state.cpu.x[0] = 10;
+  state.cpu.x[1] = 20;
+  Run(code, Pc(1) + 64, state);
+  EXPECT_EQ(state.cpu.x[0], 10u);
+  EXPECT_EQ(state.cpu.x[1], 22u);
+  image.reset();
+  // A complete range ignores the profile.
+  options.complete_function_bytes = kAotCompleteFunctionBytes;
+  ASSERT_TRUE(BuildMappedAot(source_, output_, options, &stats_, &error_)) << error_;
+  image = MappedAotImage::Open(output_, source_, params_, &error_);
+  ASSERT_NE(image, nullptr) << error_;
+  EXPECT_TRUE(image->Lookup(4096, Pc(1), &code, &coverage));
+}
+
 TEST_F(MappedAotTest, UnifiedNativeIntegerExtensionRelocatesAndRecovers) {
   const uint32_t words[]{0xca010000, 0x93c01c03, 0x38a9c942, 0x91000400};
   ASSERT_TRUE(aot::WriteAt(source_, words, sizeof(words), 4096));

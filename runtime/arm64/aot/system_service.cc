@@ -4,6 +4,7 @@
 #include "background.h"
 #include "control.h"
 #include "private_service.h"
+#include "profile.h"
 #include "selinux.h"
 #include "verity.h"
 
@@ -98,13 +99,18 @@ struct Source {
   std::string path;
   std::set<uid_t> users;
   std::vector<AotSourceRange> ranges;
+  std::vector<std::string> profile_keys;  // ProfileKey() of each range.
 };
 struct Job {
   std::string id, key, path;
   AotBuildOptions options;
   unsigned failures = 0;  // Recorded failed attempts at this key.
   bool rebuild = false;   // Requested through the control interface.
+  std::string profile;    // berberis.aot_profile_units: its profile key, if any.
 };
+bool ProfileUnits(const LiteTranslateParams& params) {
+  return params.enable_aot_function_units && AotProfileUnitsEnabled();
+}
 
 class Broker {
  public:
@@ -132,6 +138,7 @@ class Broker {
       if (record.path.empty()) {
         record.path = path;
         record.ranges = SourceRanges(source);
+        for (auto range : record.ranges) record.profile_keys.push_back(ProfileKey(source, range));
       }
       record.users.insert(uid);
     }
@@ -258,6 +265,8 @@ class Broker {
       unique_fd artifact(private_.Lookup(source, peer.uid, request, &verity, compile));
       return respond(artifact >= 0 ? Status::kHit : Status::kMiss, artifact, verity);
     }
+    if (request.operation == Operation::kProfile)
+      return respond(ReceiveProfile(client, source, peer.uid, request));
     if (request.operation != Operation::kLookup || !TrustedFile(source) ||
         (request.hwcap & ~getauxval(AT_HWCAP)))
       return respond(Status::kInvalid);
@@ -308,6 +317,10 @@ class Broker {
     // The requeue that cancelled a job skipped it while it was running; queue
     // it again if it is still wanted (a rebuild, or a cleared source).
     if (requeue) Requeue("cancelled");
+    if (const time_t now = time(nullptr); now - profile_tick_ >= 60) {
+      profile_tick_ = now;
+      MaintainProfiles(now);
+    }
     for (auto& slot : slots_) {
       if (policy_.paused || Running() >= policy_.workers) break;
       if (slot.child <= 0 && !StartNext(slot)) break;
@@ -315,6 +328,100 @@ class Broker {
   }
 
  private:
+  // berberis.aot_profile_units: the profile of a large source range.
+  struct ProfileState {
+    Profile profile;
+    std::string id;  // The source.
+    AotSourceRange range;
+    time_t changed = 0;  // When it last grew.
+    bool dirty = false;  // Grown since it was stored.
+  };
+  ProfileState& LoadProfile(const std::string& key, const std::string& id, AotSourceRange range) {
+    auto [it, inserted] = profiles_.try_emplace(key);
+    auto& state = it->second;
+    if (inserted) {
+      unique_fd fd(
+          open((store_ + "/" + key + ".profile").c_str(), O_RDONLY | O_CLOEXEC | O_NOFOLLOW));
+      struct stat st{};
+      if (TrustedFile(fd) && !fstat(fd, &st) && ReadProfile(fd, &state.profile))
+        state.changed = st.st_mtime;
+      else
+        state.profile = {};
+    }
+    state.id = id;
+    state.range = range;
+    return state;
+  }
+  bool SaveProfile(const std::string& key, ProfileState& state) {
+    if (!state.dirty) return true;
+    state.dirty = !StoreText(store_ + "/" + key + ".profile", FormatProfile(state.profile));
+    return !state.dirty;
+  }
+  bool ProfileCounts(const std::string& key, uint64_t* count, uint64_t* compiled) {
+    if (auto found = profiles_.find(key); found != profiles_.end()) {
+      *count = found->second.profile.offsets.size();
+      *compiled = found->second.profile.compiled;
+      return true;
+    }
+    unique_fd fd(
+        open((store_ + "/" + key + ".profile").c_str(), O_RDONLY | O_CLOEXEC | O_NOFOLLOW));
+    return TrustedFile(fd) && ReadProfileCounts(fd, count, compiled);
+  }
+  // Operation::kProfile: merges the offsets that follow the request into the
+  // profile of a large range of an installed source of the peer's.
+  Status ReceiveProfile(int client, int source, uid_t uid, const SystemRequest& request) {
+    if (!AotProfileUnitsEnabled() || !TrustedFile(source) || !request.entry ||
+        request.entry > kMaxProfileBatch)
+      return Status::kInvalid;
+    std::vector<uint64_t> offsets(request.entry);
+    iovec iov{offsets.data(), offsets.size() * sizeof(uint64_t)};
+    msghdr message{};
+    message.msg_iov = &iov;
+    message.msg_iovlen = 1;
+    pollfd ready{client, POLLIN, 0};
+    // Without a control buffer, descriptors sent along are closed (MSG_CTRUNC).
+    if (poll(&ready, 1, 40) <= 0 ||
+        recvmsg(client, &message, MSG_DONTWAIT) != ssize_t(iov.iov_len) ||
+        (message.msg_flags & (MSG_TRUNC | MSG_CTRUNC)))
+      return Status::kInvalid;
+    const std::string id = SourceId(source);
+    auto record = sources_.find(id);
+    if (record == sources_.end() || !record->second.users.contains(uid)) return Status::kDenied;
+    auto current = OpenSource(record->second.path);
+    if (current < 0 || SourceId(current) != id) return Status::kMiss;
+    const AotSourceRange range{request.source_offset, request.source_size};
+    const auto& ranges = record->second.ranges;
+    std::string key;
+    for (size_t i = 0; i < ranges.size() && i < record->second.profile_keys.size(); ++i)
+      if (ranges[i].offset == range.offset && ranges[i].size == range.size)
+        key = record->second.profile_keys[i];
+    const auto segments = ExecutableSegments(source, range);
+    if (key.empty() || ExecutableBytes(segments) <= ProfileMinBytes()) return Status::kInvalid;
+    auto& state = LoadProfile(key, id, range);
+    if (MergeProfile(&state.profile, offsets, segments, range)) {
+      state.dirty = true;
+      state.changed = time(nullptr);
+    }
+    return Status::kAccepted;
+  }
+  // Once a minute: stores grown profiles and queues those due for a compile.
+  void MaintainProfiles(time_t now) {
+    const auto params = SystemCompileParams();
+    for (auto& [key, state] : profiles_) {
+      SaveProfile(key, state);
+      auto source = sources_.find(state.id);
+      if (!ProfileUnits(params) || source == sources_.end() ||
+          !ProfileCompileDue(
+              state.profile, std::max<time_t>(0, now - state.changed), ProfileMinOffsets()))
+        continue;
+      Queue(state.id,
+            source->second,
+            state.range,
+            params,
+            0,
+            DecideCompile(policy_, PackagesOf(source->second)));
+    }
+  }
   // One concurrent system compiler.
   struct Slot {
     pid_t child = -1;
@@ -325,6 +432,7 @@ class Broker {
     std::string temporary;
     unique_fd output;
     unique_fd cancel;  // Write end of the worker's cancellation pipe.
+    uint64_t profile_count = 0;  // Offsets of the job's profile it compiles.
   };
   size_t Running() const {
     return std::count_if(
@@ -389,6 +497,12 @@ class Broker {
     } else {
       // Also after a no-entry-points record, which a lookup job does not count.
       unlink((store_ + "/" + job.key + ".fail").c_str());
+      if (auto found = profiles_.find(job.profile); found != profiles_.end()) {
+        auto& profile = found->second.profile;
+        profile.compiled = std::min<uint64_t>(slot.profile_count, profile.offsets.size());
+        found->second.dirty = true;
+        SaveProfile(job.profile, found->second);
+      }
       fprintf(stderr,
               "berberis-aotd: published key=%s verity=%s\n",
               job.key.c_str(),
@@ -415,7 +529,19 @@ class Broker {
       uint64_t bytes = job.options.source_range.size;  // 0 for a whole ELF.
       struct stat st{};
       if (!bytes && !fstat(source, &st)) bytes = st.st_size;
+      // berberis.aot_profile_units: the worker reads the stored profile.
+      unique_fd profile;
+      uint64_t profile_count = 0;
+      if (!job.profile.empty()) {
+        auto found = profiles_.find(job.profile);
+        if (found == profiles_.end() || !SaveProfile(job.profile, found->second)) continue;
+        profile_count = found->second.profile.offsets.size();
+        profile.reset(open((store_ + "/" + job.profile + ".profile").c_str(),
+                           O_RDONLY | O_CLOEXEC | O_NOFOLLOW));
+        if (profile < 0) continue;
+      }
       slot.job = std::move(job);
+      slot.profile_count = profile_count;
       slot.budget = CompileCpuBudget(bytes, slot.job.failures);
       slot.started = time(nullptr);
       slot.temporary = store_ + "/.building-XXXXXX";
@@ -438,6 +564,7 @@ class Broker {
       const std::string entry = std::to_string(options.entry_vaddrs.front());
       const std::string cpu = std::to_string(slot.budget);
       const std::string cancel = std::to_string(cancel_reader.get());
+      const std::string profile_arg = profile >= 0 ? std::to_string(profile.get()) : "-";
       slot.child = fork();
       if (!slot.child) {
         // Before the UID drop: the broker owns the idle group.
@@ -454,6 +581,7 @@ class Broker {
         fcntl(source, F_SETFD, 0);
         fcntl(slot.output, F_SETFD, 0);
         fcntl(cancel_reader, F_SETFD, 0);
+        if (profile >= 0) fcntl(profile, F_SETFD, 0);
         execl(worker_.c_str(),
               worker_.c_str(),
               "worker",
@@ -467,6 +595,7 @@ class Broker {
               cpu.c_str(),
               cancel.c_str(),
               flags_high.c_str(),
+              profile_arg.c_str(),
               nullptr);
         _exit(127);
       }
@@ -509,8 +638,25 @@ class Broker {
     // A requested rebuild compiles regardless of the policy (not while paused).
     const bool rebuild = rebuild_.contains(key);
     if (decision == AotDecision::kSkip && !rebuild) return;
+    // berberis.aot_profile_units: a large range waits for its profile, compiles
+    // it, and compiles it again when it has grown (ProfileCompileDue).
+    std::string profile;
+    bool refresh = false;
+    if (ProfileUnits(params)) {
+      const auto segments = ExecutableSegments(fd, range);
+      if (ExecutableBytes(segments) > ProfileMinBytes()) {
+        for (size_t i = 0; i < source.ranges.size() && i < source.profile_keys.size(); ++i)
+          if (source.ranges[i].offset == range.offset && source.ranges[i].size == range.size)
+            profile = source.profile_keys[i];
+        if (profile.empty()) return;
+        const auto& state = LoadProfile(profile, id, range);
+        if (state.profile.offsets.size() < ProfileMinOffsets()) return;
+        refresh = ProfileCompileDue(
+            state.profile, std::max<time_t>(0, time(nullptr) - state.changed), ProfileMinOffsets());
+      }
+    }
     bool verity;
-    if (OpenArtifact(key, id, &verity) >= 0 || Running(key) ||
+    if ((OpenArtifact(key, id, &verity) >= 0 && !refresh) || Running(key) ||
         priority_.size() + jobs_.size() + retries_.size() >= kMaxPendingJobs ||
         queued_.contains(key))
       return;
@@ -523,6 +669,7 @@ class Broker {
     }
     queued_.insert(key);
     Job job{id, key, source.path, {}, failures, rebuild};
+    job.profile = profile;
     job.options.source_range = range;
     job.options.params = Normalize(params);
     job.options.entry_vaddrs = {entry};
@@ -563,8 +710,20 @@ class Broker {
   void GarbageCollect() {
     DIR* directory = opendir(store_.c_str());
     if (!directory) return;
+    std::set<std::string> profile_keys;
+    for (const auto& [id, source] : sources_)
+      profile_keys.insert(source.profile_keys.begin(), source.profile_keys.end());
+    std::erase_if(profiles_, [&](const auto& item) { return !profile_keys.contains(item.first); });
     while (auto* entry = readdir(directory)) {
       std::string name = entry->d_name;
+      // A profile belongs to a range of a current source (Source::profile_keys).
+      if (name.size() == 72 && name.ends_with(".profile")) {
+        const std::string key = name.substr(0, 64);
+        if (key.find_first_not_of("0123456789abcdef") == std::string::npos &&
+            !profile_keys.contains(key))
+          unlink((store_ + "/" + name).c_str());
+        continue;
+      }
       const bool failure = name.size() == 69 && name.ends_with(".fail");
       if (!((name.size() == 69 && name.ends_with(".meta")) ||
             (name.size() == 68 && name.ends_with(".aot")) || failure))
@@ -710,7 +869,7 @@ class Broker {
   // Removes the system and private artifacts and failure records of every
   // source the package uses, including sources it shares with other packages.
   std::string ClearPackage(const std::string& package, bool rebuild) {
-    uint64_t bytes = 0, artifacts = 0, shared = 0, sources = 0;
+    uint64_t bytes = 0, artifacts = 0, shared = 0, sources = 0, profiles = 0;
     const auto params = SystemCompileParams();
     for (const auto& [id, source] : sources_) {
       const auto packages = PackagesOf(source);
@@ -732,6 +891,12 @@ class Broker {
           unlink((store_ + "/" + key + suffix).c_str());
         if (rebuild) rebuild_[key] = id;
       }
+      // Clearing also forgets what the application executed; a rebuild keeps it.
+      if (!rebuild)
+        for (const auto& profile : source.profile_keys) {
+          if (!unlink((store_ + "/" + profile + ".profile").c_str())) ++profiles;
+          profiles_.erase(profile);
+        }
     }
     uint64_t private_bytes = 0;
     for (const auto& [app, names] : packages_)
@@ -739,6 +904,7 @@ class Broker {
         private_bytes += private_.ClearApp(app);
     return ",\"sources\":" + std::to_string(sources) + ",\"shared\":" + std::to_string(shared) +
            ",\"artifacts\":" + std::to_string(artifacts) + ",\"bytes\":" + std::to_string(bytes) +
+           ",\"profiles\":" + std::to_string(profiles) +
            ",\"private_bytes\":" + std::to_string(private_bytes);
   }
   static uint64_t ProcessCpuSeconds(pid_t pid) {
@@ -763,7 +929,8 @@ class Broker {
     struct App {
       std::set<uint32_t> uids;
       uint64_t sources = 0, jobs = 0, published = 0, bytes = 0, queued = 0, failed = 0,
-               no_entry = 0, private_artifacts = 0, private_bytes = 0;
+               no_entry = 0, private_artifacts = 0, private_bytes = 0, profile_offsets = 0,
+               profile_compiled = 0;
       std::vector<std::string> failures;
     };
     std::map<std::string, App> apps;
@@ -796,10 +963,20 @@ class Broker {
                              ",\"attempts\":" + std::to_string(record.failures) + "}");
         }
       }
+      uint64_t profile_offsets = 0, profile_compiled = 0;
+      for (const auto& profile : source.profile_keys) {
+        uint64_t count = 0, compiled = 0;
+        if (current && ProfileCounts(profile, &count, &compiled)) {
+          profile_offsets += count;
+          profile_compiled += compiled;
+        }
+      }
       for (const auto& package : packages) {
         auto& app = apps[package];
         for (uid_t uid : source.users) app.uids.insert(uid);
         ++app.sources;
+        app.profile_offsets += profile_offsets;
+        app.profile_compiled += profile_compiled;
         app.jobs += source.ranges.size();
         app.published += published;
         app.bytes += bytes;
@@ -909,6 +1086,8 @@ class Broker {
           ",\"bytes\":" + std::to_string(app.bytes) + ",\"queued\":" + std::to_string(app.queued) +
           ",\"failed\":" + std::to_string(app.failed) +
           ",\"no_entry\":" + std::to_string(app.no_entry) +
+          ",\"profile_offsets\":" + std::to_string(app.profile_offsets) +
+          ",\"profile_compiled\":" + std::to_string(app.profile_compiled) +
           ",\"private_artifacts\":" + std::to_string(app.private_artifacts) +
           ",\"private_bytes\":" + std::to_string(app.private_bytes) + ",\"failures\":[" + failures +
           "]}";
@@ -929,12 +1108,15 @@ class Broker {
   std::map<std::string, std::string> rebuild_;  // Key -> source id.
   // Policy workers decide how many of these run at once.
   std::vector<Slot> slots_ = std::vector<Slot>(kMaxCompileWorkers);
+  std::map<std::string, ProfileState> profiles_;  // By profile key, loaded on use.
+  time_t profile_tick_ = 0;
 };
 
 int Worker(int argc, char** argv) {
-  if (argc != 12 || getuid() != kWorkerUid) return 2;
+  if ((argc != 12 && argc != 13) || getuid() != kWorkerUid) return 2;
   LogSelinuxStatus("worker", true);
-  // in out flags hwcap offset size entry cpu cancel flags_high
+  // in out flags hwcap offset size entry cpu cancel flags_high [profile]: the
+  // system broker adds "-" or the descriptor of a stored profile.
   uint64_t values[10];
   for (int i = 0; i < 10; ++i)
     if (!Number(argv[i + 2], &values[i])) return 2;
@@ -953,6 +1135,16 @@ int Worker(int argc, char** argv) {
   options.source_range = {values[4], values[5]};
   options.entry_vaddrs = {values[6]};
   options.cancel_fd = values[8];
+  options.complete_function_bytes = ProfileMinBytes();
+  if (argc == 13 && strcmp(argv[12], "-")) {
+    uint64_t descriptor;
+    Profile profile;
+    if (!Number(argv[12], &descriptor) || descriptor > INT_MAX ||
+        !ReadProfile(int(descriptor), &profile))
+      return 2;
+    close(int(descriptor));
+    options.profile_offsets = std::move(profile.offsets);
+  }
   AotBuildStats stats;
   std::string error;
   if (BuildMappedAot(values[0], values[1], options, &stats, &error)) return 0;

@@ -16,6 +16,10 @@ struct AotSourceRange {
   uint64_t size = 0;  // Zero means the remainder of a standalone file.
 };
 
+// Version 2: a source range with at most this many executable bytes compiles
+// every function (complete AOT).
+inline constexpr uint64_t kAotCompleteFunctionBytes = 32 * 1024 * 1024;
+
 struct AotBuildOptions {
   AotSourceRange source_range;
   LiteTranslateParams params;
@@ -30,6 +34,11 @@ struct AotBuildOptions {
   // Version 2 only: adds the emission diagnostics of every unit the artifact
   // keeps (measurements; the code does not change).
   TranslationDiagnostics* diagnostics = nullptr;
+  // Version 2: a range with more executable bytes compiles the roots found from
+  // its entry points, or, with `profile_offsets` (absolute file offsets,
+  // berberis.aot_profile_units), only the functions that contain them.
+  uint64_t complete_function_bytes = kAotCompleteFunctionBytes;
+  std::vector<uint64_t> profile_offsets;
 };
 struct AotBuildStats {
   uint64_t units = 0, rejected = 0, code_bytes = 0, chunks = 0, file_bytes = 0;

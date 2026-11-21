@@ -225,6 +225,39 @@ Pending compilation metadata is bounded to 1024 jobs; excess demand uses JIT and
 can be retried by demand or the next reconciliation. This is not an artifact
 capacity limit, and the deduplication set contains only queued/active work.
 
+### Profile-selected functions
+
+Version 2 artifacts (`berberis.aot_function_units`) compile every function of a
+range with at most 32 MiB of executable segments. A game library can be ten
+times larger while an application executes a small part of it (Genshin's
+`libyuanshen.so`: 318 MiB of code, 32.8 MiB in executed functions). With
+`berberis.aot_profile_units=1` such a range is compiled only for the functions
+its consumers executed:
+
+- A consumer lookup that misses in a large installed range precedes a JIT
+  translation there. The consumer collects these file offsets per range and
+  sends them in batches (at 4096 offsets, or with the first miss 30 s after the
+  previous batch; at most 8192 per message) with `Operation::kProfile`: the
+  source descriptor and range in the request, the offsets in a second message.
+  It reads no reply.
+- The broker checks the peer and the source like a lookup, keeps the offsets
+  that lie in the range's executable segments and merges them into
+  `<profile key>.profile` (at most 2^20 offsets). The key names the file
+  identity and range only, so profiles survive a new runtime library.
+- A large range is not compiled before its profile has 1024 offsets. The worker
+  receives the stored profile and compiles the functions (bounded by
+  `.eh_frame_hdr`) that contain its offsets, without following their branch and
+  call targets.
+- The profile is compiled again once it has doubled since the last compile, or
+  has grown and then rested for 10 minutes. The new artifact replaces the old
+  one for processes started afterwards.
+- `ctl clear` removes the package's profiles; `ctl rebuild` keeps them.
+  `ctl status` reports `profile_offsets` and `profile_compiled` per package.
+
+For private test brokers and their consumers, the environment (only) lowers
+the limits: `BERBERIS_AOT_PROFILE_MIN_BYTES` (32 MiB), `_MIN_OFFSETS` (1024)
+and `_BATCH` (4096).
+
 ### Compile policy and control
 
 A library update invalidates the whole system store, and compiling every installed
