@@ -543,6 +543,62 @@ TEST_F(MappedAotTest, FunctionUnitEntriesLookUpAndRun) {
   EXPECT_EQ(state.cpu.insn_addr, Pc(1) + 8 + 12);
 }
 
+// A function-level unit larger than the 1 KiB of hot-profile records looks
+// up and runs (units this size never did: the loader verified them with the
+// hot-profile capture). The function is bounded by a .eh_frame_hdr search
+// table; without one a root's window is at most 1 KiB. The unit's source
+// check is kept for a file not modified recently, and an in-place write to
+// the file is still rejected.
+TEST_F(MappedAotTest, FunctionUnitLargerThanOneKiBLooksUpAndRuns) {
+  std::vector<uint32_t> words(400, 0x91000400);  // add x0, x0, #1
+  words.push_back(0xd65f03c0);                   // ret
+  const uint32_t bytes = words.size() * 4;
+  ASSERT_GT(bytes, 1024u);
+  ASSERT_TRUE(aot::WriteAt(source_, words.data(), bytes, 4096));
+  const uint32_t ret = 0xd65f03c0;  // The next function, which ends the first.
+  ASSERT_TRUE(aot::WriteAt(source_, &ret, 4, 4096 + bytes));
+  // PT_GNU_EH_FRAME at file offset 7680 (vaddr 0x11e00): version 1, pcrel
+  // sdata4 eh_frame pointer, udata4 count 2, datarel sdata4 table.
+  constexpr uint64_t kTable = 7680, kTableVaddr = 0x10000 + kTable;
+  uint8_t table[28] = {1, 0x1b, 0x03, 0x3b};
+  const int32_t fields[]{
+      0, 2, int32_t(0x11000 - kTableVaddr), 0, int32_t(0x11000 + bytes - kTableVaddr), 0};
+  memcpy(table + 4, fields, sizeof(fields));
+  ASSERT_TRUE(aot::WriteAt(source_, table, sizeof(table), kTable));
+  Elf64_Ehdr h{};
+  ASSERT_TRUE(aot::ReadAt(source_, &h, sizeof(h), 0));
+  h.e_phnum = 2;
+  const Elf64_Phdr eh_frame{
+      PT_GNU_EH_FRAME, PF_R, kTable, kTableVaddr, 0, sizeof(table), sizeof(table), 4};
+  ASSERT_TRUE(aot::WriteAt(source_, &h, sizeof(h), 0));
+  ASSERT_TRUE(aot::WriteAt(source_, &eh_frame, sizeof(eh_frame), sizeof(h) + sizeof(Elf64_Phdr)));
+  params_.enable_unified_native = true;
+  params_.enable_aot_function_units = true;
+  AotBuildOptions options;
+  options.params = params_;
+  ASSERT_TRUE(BuildMappedAot(source_, output_, options, &stats_, &error_)) << error_;
+  ASSERT_EQ(stats_.units, 2u);
+  // Not modified recently, so the first check is kept.
+  const timespec old_times[2]{{1000000000, 0}, {1000000000, 0}};
+  ASSERT_EQ(futimens(source_, old_times), 0);
+  auto image = MappedAotImage::Open(output_, source_, params_, &error_);
+  ASSERT_NE(image, nullptr) << error_;
+  HostCodePiece code{};
+  size_t coverage = 0;
+  ASSERT_TRUE(image->Lookup(4096, Pc(1), &code, &coverage));
+  EXPECT_EQ(coverage, bytes);
+  ThreadState state{};
+  state.cpu.x[0] = 10;
+  Run(code, Pc(1), state);
+  EXPECT_EQ(state.cpu.x[0], 410u);
+  EXPECT_EQ(state.cpu.insn_addr, Pc(1) + 12);
+  ASSERT_TRUE(image->Lookup(4096, Pc(1), &code, &coverage));
+  // An in-place write changes the file times, so the unit is checked again.
+  const uint32_t changed = 0x91000800;  // add x0, x0, #2
+  ASSERT_TRUE(aot::WriteAt(source_, &changed, 4, 4096 + 8));
+  EXPECT_FALSE(image->Lookup(4096, Pc(1), &code, &coverage));
+}
+
 // berberis.aot_profile_units: a range larger than complete_function_bytes
 // with a profile compiles only the functions that contain its offsets, not its
 // entry points or their successors.

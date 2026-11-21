@@ -5,6 +5,7 @@
 #include <sys/stat.h>
 #include <sys/syscall.h>
 #include <sys/uio.h>
+#include <time.h>
 #include <unistd.h>
 
 #include <algorithm>
@@ -36,6 +37,15 @@ struct MappedAotImage::Impl {
   const Entry* entries = nullptr;  // Version 2 only.
   std::map<uint64_t, uint8_t*> maps;
   std::set<uint64_t> bound;
+  // A unit's last whole-source check holds while the guest code is neither
+  // changed nor remapped (the TranslationCache invalidation epoch) and the
+  // source file keeps its size and times (an in-place write).
+  struct Verified {
+    uint64_t epoch;
+    off_t size;
+    timespec mtime, ctime;
+  };
+  std::map<uint64_t, Verified> verified;
   std::optional<uint64_t> bias;
   uint64_t mapped_bytes = 0;
   std::mutex mutex;
@@ -196,20 +206,41 @@ bool MappedAotImage::Lookup(uint64_t file_offset,
   auto [executable, available] =
       GuestMapShadow::GetInstance()->GetExecutableRegionSize(pc, u.source_size);
   if (!executable || available < u.source_size) return false;
-  HotProfileRecord captured;
+  const uint64_t number = it - p.units;
+  // The whole unit's live, file and artifact bytes agree. A function-level
+  // unit has up to kMaxUnitSourceBytes and each of its entries looks it up,
+  // so the check is kept while nothing it read can have changed.
+  const uint64_t epoch = TranslationCache::GetInstance()->invalidation_epoch();
   struct stat source_stat{};
-  if (!CaptureCodeSourceRecord(pc, u.source_size, &captured) ||
-      captured.file_offset != file_offset || fstat(p.source_fd, &source_stat) ||
-      !MappedFileMatches(p.source_fd, source_stat, captured.mapping_device, captured.mapping_inode))
-    return false;
-  Bytes backing(u.source_size);
-  if (!ReadAt(p.source_fd, backing.data(), backing.size(), file_offset) ||
-      captured.bytes != backing ||
-      memcmp(backing.data(), p.index + u.source_offset, backing.size()))
-    return false;
+  if (fstat(p.source_fd, &source_stat)) return false;
+  auto same = [&](const timespec& a, const timespec& b) {
+    return a.tv_sec == b.tv_sec && a.tv_nsec == b.tv_nsec;
+  };
+  if (auto v = p.verified.find(number);
+      v == p.verified.end() || v->second.epoch != epoch || v->second.size != source_stat.st_size ||
+      !same(v->second.mtime, source_stat.st_mtim) || !same(v->second.ctime, source_stat.st_ctim)) {
+    HotProfileRecord captured;
+    if (!CaptureCodeSourceRecord(pc, u.source_size, &captured, kMaxUnitSourceBytes) ||
+        captured.file_offset != file_offset ||
+        !MappedFileMatches(
+            p.source_fd, source_stat, captured.mapping_device, captured.mapping_inode))
+      return false;
+    Bytes backing(u.source_size);
+    if (!ReadAt(p.source_fd, backing.data(), backing.size(), file_offset) ||
+        captured.bytes != backing ||
+        memcmp(backing.data(), p.index + u.source_offset, backing.size()))
+      return false;
+    // A write within the timestamp granularity may keep the modification
+    // time: a file modified in the last two seconds is checked every time.
+    timespec now{};
+    clock_gettime(CLOCK_REALTIME, &now);
+    if (now.tv_sec - source_stat.st_mtim.tv_sec >= 2)
+      p.verified[number] = {epoch, source_stat.st_size, source_stat.st_mtim, source_stat.st_ctim};
+  }
   const auto& c = p.chunks[u.chunk];
+  // The artifact is immutable once open: its code is hashed when first bound.
   const auto bytes = std::span(p.index + c.file_offset + u.code_offset, u.code_size);
-  if (Digest(bytes) != u.code_hash) return false;
+  if (!p.bound.contains(number) && Digest(bytes) != u.code_hash) return false;
   auto refs = std::span(reinterpret_cast<const Reference*>(p.index + u.refs_offset), u.refs);
   auto recovery =
       std::span(reinterpret_cast<const Recovery*>(p.index + u.recovery_offset), u.recovery);
@@ -271,7 +302,6 @@ bool MappedAotImage::Lookup(uint64_t file_offset,
     p.mapped_bytes += c.code_bytes;
   }
   auto* base = p.maps.at(u.chunk);
-  uint64_t number = it - p.units;
   if (!p.bound.contains(number)) {
     memcpy(base + c.code_bytes + u.binding_offset, values.data(), values.size() * 8);
     auto* pool = GetDefaultCodePoolInstance();

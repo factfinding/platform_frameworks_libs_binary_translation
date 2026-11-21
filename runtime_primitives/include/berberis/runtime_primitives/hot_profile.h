@@ -36,6 +36,10 @@ struct CodeSourceStats {
 };
 CodeSourceStats GetCodeSourceStats();
 bool CaptureCodeSourceRecord(GuestAddr pc, size_t size, HotProfileRecord* record);
+// The same for up to `max_size` bytes instead of the 1 KiB of hot-profile
+// records: an AOT function-level unit verifies its whole source. Kernels
+// without PROCMAP_QUERY keep the 1 KiB limit (the text scan builds records).
+bool CaptureCodeSourceRecord(GuestAddr pc, size_t size, HotProfileRecord* record, size_t max_size);
 
 bool CaptureHotProfileRecord(GuestAddr pc, size_t size, HotProfileRecord* record);
 struct HotProfileCapture {

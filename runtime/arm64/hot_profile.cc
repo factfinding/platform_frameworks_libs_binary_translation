@@ -151,10 +151,13 @@ CodeSourceStats GetCodeSourceStats() {
   return g_source_stats;
 }
 bool CaptureCodeSourceRecord(GuestAddr pc, size_t size, HotProfileRecord* record) {
+  return CaptureCodeSourceRecord(pc, size, record, kMaxRegionBytes);
+}
+bool CaptureCodeSourceRecord(GuestAddr pc, size_t size, HotProfileRecord* record, size_t max_size) {
   ScopedErrno preserve_errno;
   if (!record) return false;
   *record = {};
-  if (!size || size > kMaxRegionBytes || (pc | size) % 4 || pc > UINT64_MAX - size) return false;
+  if (!size || size > max_size || (pc | size) % 4 || pc > UINT64_MAX - size) return false;
   HotProfileRecord fresh{};
   int result = QuerySource(pc, size, &fresh);
   if (result < 0) {
@@ -162,7 +165,7 @@ bool CaptureCodeSourceRecord(GuestAddr pc, size_t size, HotProfileRecord* record
       std::lock_guard lock(g_sources_mutex);
       ++g_source_stats.scans;
     }
-    return CaptureHotProfileRecord(pc, size, record);
+    return size <= kMaxRegionBytes && CaptureHotProfileRecord(pc, size, record);
   }
   if (!result) return false;
   fresh.bytes.resize(size);
