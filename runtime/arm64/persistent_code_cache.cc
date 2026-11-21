@@ -1538,6 +1538,43 @@ struct PersistentCodeCache::Impl {
     }
     wake.notify_all();
   }
+  // No record of another runtime build is ever read: every shard and history
+  // header names the build ID it was written for (`space`). Remove such files
+  // at startup instead of keeping them until this build writes a record into
+  // each shard, so a deploy frees the old cache of every app that starts.
+  // Called with the directory lock held, which every writer takes; a file of
+  // unknown format is left to the rewrite that replaces it.
+  void RemoveForeignFiles(int dir) {
+    size_t removed = 0, bytes = 0;
+    auto remove_foreign = [&](const std::string& name, uint64_t format, size_t space_offset) {
+      int fd = openat(dir, name.c_str(), O_RDONLY | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK);
+      ScopedFd close_file(fd);
+      struct stat st{};
+      uint8_t header[24 + SHA256_DIGEST_LENGTH];
+      const size_t length = space_offset + SHA256_DIGEST_LENGTH;
+      if (!SafeFile(fd) || fstat(fd, &st) || st.st_size < static_cast<off_t>(length) ||
+          !ReadAt(fd, header, length, 0))
+        return;
+      uint64_t found;
+      memcpy(&found, header, sizeof(found));
+      if (found != format || !memcmp(header + space_offset, space.data(), SHA256_DIGEST_LENGTH))
+        return;
+      if (!unlinkat(dir, name.c_str(), 0)) {
+        ++removed;
+        bytes += st.st_size;
+      }
+    };
+    for (unsigned shard = 0; shard < kShardCount; ++shard)
+      remove_foreign(ShardName(shard), kShardFormat, 24);
+    remove_foreign("v2-history.bin", kHistoryFormat, 16);
+    remove_foreign("v3-startup.bin", kHistoryFormat, 16);
+    if (removed)
+      TRACE_AND_ALOGD(
+          "berberis-la64: persistent-cache removed %zu files of another runtime build "
+          "(%zu bytes)",
+          removed,
+          bytes);
+  }
   void ScanAndWarm() {
     for (unsigned shard = 0; shard < kShardCount; ++shard) DropReadIndex(shard);
     auto next_catalog = std::make_shared<ModuleCatalog>();
@@ -1579,6 +1616,7 @@ struct PersistentCodeCache::Impl {
             ScopedFd close_file(fd);
             if (SafeFile(fd)) unlinkat(dir, name, 0);
           }
+          RemoveForeignFiles(dir);
         }
       }
     }

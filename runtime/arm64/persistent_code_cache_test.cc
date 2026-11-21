@@ -2315,9 +2315,9 @@ TEST_F(PersistentCodeCacheTest, RejectsMalformedCatalogAndCompressedPayload) {
       damaged.push_back(0);
       Number(damaged, 16, damaged.size());
       Number(damaged, 128, Number(damaged, 128) + 1);
-    } else if (kind == 2) {  // Wrong translator namespace despite valid catalog hash.
-      damaged[24] ^= 1;
-    } else {  // Invalid entry count, rejected before allocating a catalog.
+    } else if (kind == 3) {  // Wrong translator namespace despite valid catalog hash.
+      damaged[24] ^= 1;      // Last: the reader removes another build's shard.
+    } else {                 // Invalid entry count, rejected before allocating a catalog.
       Number(damaged, 8, UINT64_MAX);
       ReplaceFile(fd, damaged);
       PersistentCodeCache reader(cache_dir_);
@@ -2332,6 +2332,54 @@ TEST_F(PersistentCodeCacheTest, RejectsMalformedCatalogAndCompressedPayload) {
     EXPECT_FALSE(LoadVariant(reader, 0));
   }
   close(fd);
+}
+
+// A deploy replaces the runtime build. Its first cache start removes the
+// shards and history of another build (namespace), which it could never read,
+// keeps its own and leaves files of unknown format to the rewrite.
+TEST_F(PersistentCodeCacheTest, RemovesFilesOfAnotherRuntimeBuild) {
+  Source({0x11000400});
+  {
+    PersistentCodeCache writer(cache_dir_);
+    Save(writer, Params());
+  }
+  const std::string own = ShardFile();
+  ASSERT_FALSE(own.empty());
+  const auto bytes = FileBytes(own);
+  ASSERT_GE(bytes.size(), 56u);
+  std::vector<std::string> others;
+  for (unsigned shard = 0; shard < 64 && others.size() < 2; ++shard) {
+    char name[32];
+    snprintf(name, sizeof(name), "/v3-%02x.bin", shard);
+    if (cache_dir_ + name != own) others.push_back(cache_dir_ + name);
+  }
+  auto put = [](const std::string& path, const std::vector<uint8_t>& contents) {
+    int fd = open(path.c_str(), O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC | O_NOFOLLOW, 0600);
+    ASSERT_GE(fd, 0);
+    ASSERT_EQ(::write(fd, contents.data(), contents.size()), static_cast<ssize_t>(contents.size()));
+    close(fd);
+  };
+  auto foreign = bytes;
+  foreign[24] ^= 1;  // Another build's namespace.
+  ASSERT_NO_FATAL_FAILURE(put(others[0], foreign));
+  auto unknown = bytes;
+  unknown[0] ^= 1;  // Not a shard format of any build.
+  ASSERT_NO_FATAL_FAILURE(put(others[1], unknown));
+  const std::string history = cache_dir_ + "/v2-history.bin";
+  auto old_history = FileBytes(history);
+  if (old_history.size() >= 48) {
+    old_history[16] ^= 1;
+    ASSERT_NO_FATAL_FAILURE(put(history, old_history));
+  }
+  PersistentCodeCache reader(cache_dir_);
+  reader.WaitForIdle();
+  EXPECT_EQ(access(own.c_str(), F_OK), 0);
+  EXPECT_NE(access(others[0].c_str(), F_OK), 0);
+  EXPECT_EQ(access(others[1].c_str(), F_OK), 0);
+  if (old_history.size() >= 48) EXPECT_NE(access(history.c_str(), F_OK), 0);
+  MachineCode code;
+  size_t size = 0;
+  EXPECT_TRUE(LoadResident(reader, reader.Prepare(Pc(1), Params(1)), Params(1), &code, &size));
 }
 
 TEST_F(PersistentCodeCacheTest, StopsAndResumesWithDemandReadsAndHistory) {
