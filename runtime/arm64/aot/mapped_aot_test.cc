@@ -605,6 +605,71 @@ TEST_F(MappedAotTest, FunctionUnitLargerThanOneKiBLooksUpAndRuns) {
   EXPECT_FALSE(image->Lookup(4096, Pc(1), &code, &coverage));
 }
 
+// A function window ends where its FDE's pc_range ends: code after it without
+// unwind information, like a PLT stub entered for every library call, is its
+// own unit. Merged into the function's unit it imported and wrote back all of
+// the function's registers on each pass (2026-11-21, scimark FFT: 3.5x the
+// JIT's time in the PLT).
+TEST_F(MappedAotTest, FunctionUnitEndsAtItsFdeRange) {
+  const uint32_t words[]{
+      0x91000400,  // 0x11000 function: add x0, x0, #1
+      0xd65f03c0,  //         ret
+      0x91000821,  // 0x11008 stub without an FDE: add x1, x1, #2
+      0xd65f03c0,  //         ret
+  };
+  ASSERT_TRUE(aot::WriteAt(source_, words, sizeof(words), 4096));
+  // .eh_frame at file offset 7168 (vaddr 0x11c00): a "zR" CIE with pcrel
+  // sdata4 pointers, then the FDE of the function with pc_range 8.
+  constexpr uint64_t kEhFrame = 0x11c00, kFde = kEhFrame + 20, kHeader = 0x11e00;
+  std::vector<uint8_t> frame;
+  auto u32 = [&](uint32_t v) {
+    for (int i = 0; i < 4; ++i) frame.push_back(v >> (8 * i));
+  };
+  u32(16);  // CIE length
+  u32(0);   // CIE id
+  const uint8_t cie[]{1, 'z', 'R', 0, 4, 0x78, 30, 1, 0x1b, 0, 0, 0};
+  frame.insert(frame.end(), std::begin(cie), std::end(cie));
+  u32(16);                              // FDE length
+  u32(kFde + 4 - kEhFrame);             // CIE pointer
+  u32(uint32_t(0x11000 - (kFde + 8)));  // pc_begin, pcrel
+  u32(8);                               // pc_range
+  frame.insert(frame.end(), 4, 0);      // augmentation length, padding
+  ASSERT_TRUE(aot::WriteAt(source_, frame.data(), frame.size(), kEhFrame - 0x10000));
+  uint8_t header[20] = {1, 0x1b, 0x03, 0x3b};
+  const int32_t fields[]{
+      int32_t(kEhFrame - (kHeader + 4)), 1, int32_t(0x11000 - kHeader), int32_t(kFde - kHeader)};
+  memcpy(header + 4, fields, sizeof(fields));
+  ASSERT_TRUE(aot::WriteAt(source_, header, sizeof(header), kHeader - 0x10000));
+  Elf64_Ehdr h{};
+  ASSERT_TRUE(aot::ReadAt(source_, &h, sizeof(h), 0));
+  h.e_phnum = 2;
+  const Elf64_Phdr eh_frame_hdr{
+      PT_GNU_EH_FRAME, PF_R, kHeader - 0x10000, kHeader, 0, sizeof(header), sizeof(header), 4};
+  ASSERT_TRUE(aot::WriteAt(source_, &h, sizeof(h), 0));
+  ASSERT_TRUE(
+      aot::WriteAt(source_, &eh_frame_hdr, sizeof(eh_frame_hdr), sizeof(h) + sizeof(Elf64_Phdr)));
+  params_.enable_unified_native = true;
+  params_.enable_aot_function_units = true;
+  AotBuildOptions options;
+  options.params = params_;
+  options.entry_vaddrs = {0x11008};  // A call into the stub, like a BL target.
+  ASSERT_TRUE(BuildMappedAot(source_, output_, options, &stats_, &error_)) << error_;
+  EXPECT_EQ(stats_.units, 2u);
+  auto image = MappedAotImage::Open(output_, source_, params_, &error_);
+  ASSERT_NE(image, nullptr) << error_;
+  HostCodePiece code{};
+  size_t coverage = 0;
+  std::pair<GuestAddr, GuestAddr> unit;
+  ASSERT_TRUE(image->Lookup(4096, Pc(1), &code, &coverage, &unit));
+  EXPECT_EQ(unit, std::pair(Pc(1), Pc(1) + 8));
+  ASSERT_TRUE(image->Lookup(4096 + 8, Pc(1) + 8, &code, &coverage, &unit));
+  EXPECT_EQ(unit, std::pair(Pc(1) + 8, Pc(1) + 16));
+  ThreadState state{};
+  state.cpu.x[1] = 40;
+  Run(code, Pc(1) + 8, state);
+  EXPECT_EQ(state.cpu.x[1], 42u);
+}
+
 // berberis.aot_profile_units: a range larger than complete_function_bytes
 // with a profile compiles only the functions that contain its offsets, not its
 // entry points or their successors.

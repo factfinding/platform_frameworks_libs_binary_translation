@@ -181,32 +181,142 @@ struct ElfInput {
     }
     return true;
   }
-  // Function starts from the .eh_frame_hdr search table (one per function
-  // with unwind information; stripping keeps it), sorted and inside
-  // executable segments. Only the common encoding is read: a datarel|sdata4
+  // Functions from the .eh_frame_hdr search table (one per function with
+  // unwind information; stripping keeps it), sorted and inside executable
+  // segments, with the end of each from its FDE's pc_range (0 when the FDE
+  // cannot be read). Only the common table encoding is read: a datarel|sdata4
   // table with a udata4 count. Anything else yields no functions.
-  std::vector<uint64_t> FunctionStarts() const {
-    std::vector<uint64_t> starts;
-    if (!eh_frame_hdr || eh_frame_hdr->p_filesz < 12) return starts;
+  struct FunctionTable {
+    std::vector<uint64_t> starts, ends;
+  };
+  FunctionTable Functions() const {
+    FunctionTable table;
+    if (!eh_frame_hdr || eh_frame_hdr->p_filesz < 12) return table;
     const uint8_t* h = bytes.data() + eh_frame_hdr->p_offset;
-    const uint8_t version = h[0], pointer = h[1], count_encoding = h[2], table = h[3];
-    if (version != 1 || count_encoding != 0x03 || table != 0x3b) return starts;
+    const uint8_t version = h[0], pointer = h[1], count_encoding = h[2], encoding = h[3];
+    if (version != 1 || count_encoding != 0x03 || encoding != 0x3b) return table;
     const uint64_t pointer_bytes = (pointer & 0x0f) == 0x03 || (pointer & 0x0f) == 0x0b ? 4 : 8;
-    if (pointer == 0xff || eh_frame_hdr->p_filesz < 4 + pointer_bytes + 4) return starts;
+    if (pointer == 0xff || eh_frame_hdr->p_filesz < 4 + pointer_bytes + 4) return table;
     uint32_t count;
     memcpy(&count, h + 4 + pointer_bytes, 4);
     const uint64_t at = 4 + pointer_bytes + 4;
-    if (count > (eh_frame_hdr->p_filesz - at) / 8) return starts;
+    if (count > (eh_frame_hdr->p_filesz - at) / 8) return table;
+    std::vector<std::pair<uint64_t, uint64_t>> found;
+    std::map<uint64_t, std::optional<uint8_t>> cies;  // CIE -> FDE pointer encoding
     for (uint64_t i = 0; i < count; ++i) {
-      int32_t initial;
+      int32_t initial, fde;
       memcpy(&initial, h + at + i * 8, 4);
+      memcpy(&fde, h + at + i * 8 + 4, 4);
       const uint64_t pc = eh_frame_hdr->p_vaddr + int64_t{initial};
       uint64_t offset, remaining;
-      if (!(pc & 3) && Locate(pc, &offset, &remaining)) starts.push_back(pc);
+      if (!(pc & 3) && Locate(pc, &offset, &remaining))
+        found.push_back({pc, FunctionEnd(pc, eh_frame_hdr->p_vaddr + int64_t{fde}, &cies)});
     }
-    std::sort(starts.begin(), starts.end());
-    starts.erase(std::unique(starts.begin(), starts.end()), starts.end());
-    return starts;
+    std::sort(found.begin(), found.end());
+    for (const auto& [start, end] : found) {
+      if (!table.starts.empty() && table.starts.back() == start) {
+        table.ends.back() = std::max(table.ends.back(), end);
+        continue;
+      }
+      table.starts.push_back(start);
+      table.ends.push_back(end);
+    }
+    return table;
+  }
+  // Bytes of a DWARF EH pointer of `encoding` (DW_EH_PE_*), 0 if variable.
+  static unsigned PointerBytes(uint8_t encoding) {
+    switch (encoding & 0x0f) {
+      case 0x00:  // absptr
+      case 0x04:  // udata8
+      case 0x0c:  // sdata8
+        return 8;
+      case 0x02:  // udata2
+      case 0x0a:  // sdata2
+        return 2;
+      case 0x03:  // udata4
+      case 0x0b:  // sdata4
+        return 4;
+    }
+    return 0;
+  }
+  // The FDE pointer encoding of the CIE at `cie`: its augmentation's 'R', or
+  // absptr without augmentation data.
+  std::optional<uint8_t> FdeEncoding(uint64_t cie) const {
+    uint32_t length, id;
+    if (!Read(cie, &length) || length < 8 || length == 0xffffffff || !Read(cie + 4, &id) || id)
+      return std::nullopt;
+    const uint64_t end = cie + 4 + length;
+    uint64_t at = cie + 8;
+    auto byte = [&](uint8_t* value) { return at < end && Read(at++, value); };
+    auto leb = [&]() {
+      for (uint8_t b, n = 0; n < 10 && byte(&b); ++n)
+        if (!(b & 0x80)) return true;
+      return false;
+    };
+    uint8_t cie_version;
+    if (!byte(&cie_version) || (cie_version != 1 && cie_version != 3)) return std::nullopt;
+    char augmentation[8];
+    unsigned size = 0;
+    for (uint8_t c;;) {
+      if (!byte(&c)) return std::nullopt;
+      if (!c) break;
+      if (size == sizeof(augmentation)) return std::nullopt;
+      augmentation[size++] = c;
+    }
+    uint8_t ignored;
+    if (!leb() || !leb() || !(cie_version == 1 ? byte(&ignored) : leb())) return std::nullopt;
+    if (!size) return 0x00;
+    if (augmentation[0] != 'z' || !leb()) return std::nullopt;
+    for (unsigned k = 1; k < size; ++k) {
+      uint8_t e;
+      switch (augmentation[k]) {
+        case 'R':
+          return byte(&e) ? std::optional<uint8_t>(e) : std::nullopt;
+        case 'L':
+          if (!byte(&e)) return std::nullopt;
+          break;
+        case 'P':
+          if (!byte(&e) || !PointerBytes(e) || (e & 0x70) == 0x50) return std::nullopt;
+          at += PointerBytes(e);
+          break;
+        case 'S':
+        case 'B':
+          break;
+        default:
+          return std::nullopt;
+      }
+    }
+    return 0x00;
+  }
+  // End of the function at `pc` from the pc_range of its FDE at `fde`, or 0.
+  uint64_t FunctionEnd(uint64_t pc,
+                       uint64_t fde,
+                       std::map<uint64_t, std::optional<uint8_t>>* cies) const {
+    uint32_t length, cie_pointer;
+    if (!Read(fde, &length) || length < 8 || length == 0xffffffff || !Read(fde + 4, &cie_pointer) ||
+        !cie_pointer || cie_pointer > fde + 4)
+      return 0;
+    auto [cie, fresh] = cies->try_emplace(fde + 4 - cie_pointer);
+    if (fresh) cie->second = FdeEncoding(cie->first);
+    const unsigned size = cie->second ? PointerBytes(*cie->second) : 0;
+    // pc_begin, then pc_range in the same format without application.
+    if (!size || 4 + 2 * size > length) return 0;
+    uint64_t range = 0;
+    const uint64_t field = fde + 8 + size;
+    bool ok = false;
+    if (size == 2) {
+      uint16_t v;
+      ok = Read(field, &v);
+      range = v;
+    } else if (size == 4) {
+      uint32_t v;
+      ok = Read(field, &v);
+      range = v;
+    } else {
+      ok = Read(field, &range);
+    }
+    // At most a unit's 128 KiB times a generous factor: larger is corrupt.
+    return ok && range && range % 4 == 0 && range <= (uint64_t{1} << 26) ? pc + range : 0;
   }
   void Successors(uint64_t pc, uint64_t stop) {
     for (uint64_t at = pc; at < stop; at += 4) {
@@ -432,13 +542,13 @@ bool BuildMappedAot(int source_fd,
     // function-level units; its branch and call targets become new roots.
     // A larger range with a profile compiles just the functions that contain
     // its offsets (and explicit entries), without following their successors.
-    const auto functions = elf.FunctionStarts();
+    const auto functions = elf.Functions();
     uint64_t executable_bytes = 0;
     for (const auto& s : elf.executable) executable_bytes += s.p_filesz;
     const bool complete = executable_bytes <= options.complete_function_bytes;
     const bool profiled = !complete && !options.profile_offsets.empty();
     if (complete)
-      for (uint64_t f : functions) elf.Seed(f);
+      for (uint64_t f : functions.starts) elf.Seed(f);
     if (profiled) {
       elf.pending.clear();
       for (uint64_t pc : options.entry_vaddrs)
@@ -464,16 +574,28 @@ bool BuildMappedAot(int source_fd,
       uint64_t pc = *elf.pending.begin();
       elf.pending.erase(elf.pending.begin());
       if (inside(pc)) continue;
-      uint64_t start = pc, end = 0;
-      auto next = std::upper_bound(functions.begin(), functions.end(), pc);
-      if (next != functions.begin()) start = *std::prev(next);
+      uint64_t start = pc, end = 0, limit = 0;
+      const auto& starts = functions.starts;
+      auto next = std::upper_bound(starts.begin(), starts.end(), pc);
+      if (next != starts.begin()) {
+        const size_t i = std::prev(next) - starts.begin();
+        // Code past the end of a function's FDE (PLT stubs, code without
+        // unwind information) is not part of it: merged into its window, a
+        // PLT stub entered for every library call imported and wrote back
+        // all of the function's registers.
+        if (!functions.ends[i] || pc < functions.ends[i]) {
+          start = starts[i];
+          limit = functions.ends[i];
+        }
+      }
       if (inside(start)) start = pc;  // A function piece not reached before.
       uint64_t offset, remaining;
       if (!elf.Locate(start, &offset, &remaining)) continue;
-      if (next != functions.end() && !functions.empty())
+      if (next != starts.end())
         end = std::min<uint64_t>(*next, start + (remaining & ~uint64_t{3}));
       else
         end = start + std::min<uint64_t>(remaining & ~uint64_t{3}, options.region_bytes);
+      if (limit) end = std::min(end, limit);
       // Never into a window planned before.
       if (auto later = compiled.upper_bound(start); later != compiled.end())
         end = std::min(end, later->first);
