@@ -27,6 +27,7 @@
 #include <mutex>
 #include <vector>
 
+#include "berberis/base/forever_alloc.h"
 #include "berberis/base/scoped_errno.h"
 #include "berberis/base/tracing.h"
 #include "berberis/guest_abi/function_wrappers.h"
@@ -153,7 +154,8 @@ int CollectImports(dl_phdr_info* info, size_t, void* opaque) {
 }
 
 std::vector<Import>& Imports() {
-  static std::vector<Import> imports;
+  // Never destroyed: JNI returns on other threads use it during exit().
+  static auto& imports = *NewForever<std::vector<Import>>();
   return imports;
 }
 
@@ -217,7 +219,7 @@ void SyncNativeArtHooks() {
   if (!Enabled()) return;
   ScopedErrno scoped_errno;
   // Serialize temporary RELRO changes across JNI returns on different threads.
-  static std::mutex mutex;
+  static auto& mutex = *NewForever<std::mutex>();
   std::lock_guard<std::mutex> lock(mutex);
   for (const auto& entry : Imports()) {
     uintptr_t target = __atomic_load_n(entry.slot, __ATOMIC_ACQUIRE);

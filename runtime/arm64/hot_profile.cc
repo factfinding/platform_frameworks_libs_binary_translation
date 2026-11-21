@@ -20,6 +20,7 @@
 #include <utility>
 
 #include "berberis/base/config_globals.h"
+#include "berberis/base/forever_alloc.h"
 #include "berberis/base/scoped_errno.h"
 #include "berberis/guest_os_primitives/guest_map_shadow.h"
 
@@ -53,8 +54,9 @@ struct SourceMapQuery {
 };
 static_assert(sizeof(SourceMapQuery) == 104);
 constexpr unsigned long kSourceMapQuery = _IOWR('f', 17, SourceMapQuery);
-std::mutex g_sources_mutex;
-std::map<GuestAddr, HotProfileRecord> g_sources;
+// Never destroyed: threads can still translate while exit() runs destructors.
+std::mutex& g_sources_mutex = *NewForever<std::mutex>();
+auto& g_sources = *NewForever<std::map<GuestAddr, HotProfileRecord>>();
 pid_t g_sources_pid = 0;
 bool g_query_unsupported = false;
 CodeSourceStats g_source_stats{};

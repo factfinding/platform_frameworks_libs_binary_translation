@@ -28,6 +28,7 @@
 #include <vector>
 
 #include "berberis/base/checks.h"
+#include "berberis/base/forever_alloc.h"
 #include "berberis/base/scoped_errno.h"
 #include "berberis/base/tracing.h"
 #include "berberis/guest_abi/guest_call.h"
@@ -41,9 +42,10 @@ struct Table {
   VoidMethodV original;
   GuestJniHookCallbacks callbacks;
 };
-std::mutex g_tables_mutex;
-// Tables and dispatchers are process-lifetime, including after guest threads exit.
-std::map<const JNINativeInterface*, Table> g_tables;
+// Tables and dispatchers are process-lifetime, including after guest threads
+// exit and while exit() runs static destructors: never destroyed.
+std::mutex& g_tables_mutex = *NewForever<std::mutex>();
+auto& g_tables = *NewForever<std::map<const JNINativeInterface*, Table>>();
 
 int PageProtection(uintptr_t address) {
   FILE* maps = fopen("/proc/self/maps", "re");
@@ -160,8 +162,8 @@ void RunGuestJniVoidHook(GuestAddr target,
 
 const JNINativeInterface* IsolateGuestJniTable(const JNINativeInterface* host) {
   ScopedErrno scoped_errno;
-  static std::mutex mutex;
-  static std::map<const JNINativeInterface*, JNINativeInterface*> tables;
+  static auto& mutex = *NewForever<std::mutex>();
+  static auto& tables = *NewForever<std::map<const JNINativeInterface*, JNINativeInterface*>>();
   std::lock_guard<std::mutex> lock(mutex);
   if (auto it = tables.find(host); it != tables.end()) return it->second;
   const size_t page_size = getpagesize();

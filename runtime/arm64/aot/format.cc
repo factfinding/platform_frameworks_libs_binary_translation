@@ -15,6 +15,7 @@
 #include <map>
 #include <mutex>
 #include "berberis/base/config.h"
+#include "berberis/base/forever_alloc.h"
 #include "berberis/guest_state/guest_state.h"
 #include "berberis/lite_translator/lite_codegen_options.h"
 #include "berberis/runtime_primitives/source_identity.h"
@@ -181,8 +182,9 @@ namespace {
 // in a file-backed module, so the digests are remembered per process. The
 // digest takes PersistentDevice(): an overlayfs pseudo device changes with
 // every mount, so keys of files on overlayfs leave it out.
-std::mutex g_file_keys_mutex;
-std::map<std::array<uint64_t, 12>, std::string> g_file_keys;
+// Never destroyed: threads can still translate while exit() runs destructors.
+std::mutex& g_file_keys_mutex = *NewForever<std::mutex>();
+auto& g_file_keys = *NewForever<std::map<std::array<uint64_t, 12>, std::string>>();
 constexpr size_t kMaxRememberedFileKeys = 4096;
 }  // namespace
 std::string FileKey(int fd, const LiteTranslateParams& params, AotSourceRange range) {

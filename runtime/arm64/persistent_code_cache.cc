@@ -37,6 +37,7 @@
 #include "berberis/base/checks.h"
 #include "berberis/base/config.h"
 #include "berberis/base/config_globals.h"
+#include "berberis/base/forever_alloc.h"
 #include "berberis/base/gettid.h"
 #include "berberis/base/scoped_errno.h"
 #include "berberis/base/scoped_fd.h"
@@ -59,7 +60,8 @@ namespace {
 using Bytes = std::vector<uint8_t>;
 // Quiesce cache-owned descriptors around both libc fork and the raw guest
 // clone path. Otherwise a child can retain the parent's flock indefinitely.
-std::mutex g_cache_io_mutex;
+// Never destroyed: threads can still translate while exit() runs destructors.
+std::mutex& g_cache_io_mutex = *NewForever<std::mutex>();
 std::once_flag g_cache_fork_handlers;
 bool g_cache_fork_handlers_registered = false;
 std::atomic<PersistentCodeCache*> g_runtime_cache{nullptr};

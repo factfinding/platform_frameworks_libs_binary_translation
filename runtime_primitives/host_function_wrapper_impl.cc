@@ -26,6 +26,7 @@
 
 #include "berberis/assembler/machine_code.h"
 #include "berberis/base/config_globals.h"
+#include "berberis/base/forever_alloc.h"
 #include "berberis/base/host_signal.h"
 #include "berberis/base/tracing.h"
 #include "berberis/code_gen_lib/gen_adaptor.h"
@@ -117,8 +118,10 @@ bool IsMaskNeutralMemoryCall(HostCode function) {
          function == AsHostCode(std::strcmp) || function == AsHostCode(std::strncmp);
 }
 
-std::mutex g_host_calls_mutex;
-std::map<GuestAddr, HostCallData> g_host_calls;
+// Never destroyed: guest code keeps calling host functions on other threads
+// while exit() runs static destructors.
+std::mutex& g_host_calls_mutex = *NewForever<std::mutex>();
+auto& g_host_calls = *NewForever<std::map<GuestAddr, HostCallData>>();
 // Published under the registration lock, before the dispatch entry is exposed.
 // Rewrapping an invalidated address must retire every thread's cached tuple.
 std::atomic<uint64_t> g_host_calls_generation{1};

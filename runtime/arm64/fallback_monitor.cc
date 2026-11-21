@@ -22,6 +22,7 @@
 #include <string>
 
 #include "berberis/base/config_globals.h"
+#include "berberis/base/forever_alloc.h"
 #include "berberis/base/scoped_errno.h"
 #include "berberis/base/tracing.h"
 #include "berberis/interpreter/arm64/interpreter.h"
@@ -30,7 +31,8 @@
 namespace berberis {
 namespace {
 constexpr uint64_t kPublishing = uint64_t{1} << 63;
-std::mutex g_init_mutex;
+// Never destroyed: threads can still run guest code while exit() runs destructors.
+std::mutex& g_init_mutex = *NewForever<std::mutex>();
 std::once_flag g_atfork;
 std::atomic<pid_t> g_owner;
 std::atomic<FallbackMonitor*> g_monitor;

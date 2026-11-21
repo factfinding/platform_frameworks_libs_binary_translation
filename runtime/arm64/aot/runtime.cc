@@ -17,6 +17,7 @@
 #include <tuple>
 
 #include "berberis/base/config_globals.h"
+#include "berberis/base/forever_alloc.h"
 #include "berberis/base/gettid.h"
 #include "berberis/base/scoped_errno.h"
 #include "berberis/base/scoped_fd.h"
@@ -26,17 +27,20 @@
 
 namespace berberis {
 namespace {
-std::mutex g_aot_mutex;
+// Never destroyed: exit() runs static destructors while other threads (an
+// app's own after System.exit(), the background gear-up worker) may still
+// translate and look up AOT units. A destroyed mutex aborts in bionic.
+std::mutex& g_aot_mutex = *NewForever<std::mutex>();
 pid_t g_aot_pid = GetpidSyscall();
 struct Module {
   std::unique_ptr<MappedAotImage> image;
   std::chrono::steady_clock::time_point retry{};
   bool requested = false;
 };
-std::map<std::pair<std::string, uint64_t>, Module> g_modules;
-std::map<std::string, std::vector<AotSourceRange>> g_source_ranges;
-std::map<std::tuple<std::string, uint64_t, uint64_t>, std::vector<aot::ExecutableSegment>>
-    g_segments;
+auto& g_modules = *NewForever<std::map<std::pair<std::string, uint64_t>, Module>>();
+auto& g_source_ranges = *NewForever<std::map<std::string, std::vector<AotSourceRange>>>();
+auto& g_segments = *NewForever<
+    std::map<std::tuple<std::string, uint64_t, uint64_t>, std::vector<aot::ExecutableSegment>>>();
 constexpr size_t kMaxRememberedSegments = 4096;
 uint64_t g_aot_hits = 0;
 // berberis.aot_profile_units: file offsets of JIT translation starts in large
@@ -45,7 +49,7 @@ struct ProfileBatch {
   std::vector<uint64_t> offsets;
   std::chrono::steady_clock::time_point sent{};
 };
-std::map<std::string, ProfileBatch> g_profile_batches;
+auto& g_profile_batches = *NewForever<std::map<std::string, ProfileBatch>>();
 constexpr auto kProfileBatchInterval = std::chrono::seconds(30);
 uint64_t g_profile_offsets_sent = 0;
 // Called with g_aot_mutex held. A batch goes out at aot::ProfileBatchOffsets()
