@@ -935,7 +935,7 @@ class Broker {
       std::set<uint32_t> uids;
       uint64_t sources = 0, jobs = 0, published = 0, bytes = 0, queued = 0, failed = 0,
                no_entry = 0, private_artifacts = 0, private_bytes = 0, profile_offsets = 0,
-               profile_compiled = 0;
+               profile_compiled = 0, profile_waiting = 0;
       std::vector<std::string> failures;
     };
     std::map<std::string, App> apps;
@@ -947,10 +947,12 @@ class Broker {
       auto fd = OpenSource(source.path);
       const bool current = fd >= 0 && SourceId(fd) == id;
       std::vector<std::string> failures;
-      uint64_t published = 0, bytes = 0, queued = 0, failed = 0, no_entry = 0;
+      uint64_t published = 0, bytes = 0, queued = 0, failed = 0, no_entry = 0, profile_waiting = 0;
       for (auto range : source.ranges) {
         if (!current) continue;
         const std::string key = FileKey(fd, params, range);
+        CompileFailureRecord record;
+        const bool failure = ReadFailure(key, id, &record);
         struct stat st{};
         if (!stat((store_ + "/" + key + ".meta").c_str(), &st) &&
             !stat((store_ + "/" + key + ".aot").c_str(), &st)) {
@@ -958,9 +960,12 @@ class Broker {
           bytes += st.st_size;
         } else if (queued_.contains(key) || Running(key)) {
           ++queued;
+        } else if (!failure && ProfileUnits(params) &&
+                   ExecutableBytes(ExecutableSegments(fd, range)) > ProfileMinBytes()) {
+          // A large range is not queued before its profile suffices (Queue).
+          ++profile_waiting;
         }
-        CompileFailureRecord record;
-        if (ReadFailure(key, id, &record)) {
+        if (failure) {
           ++(record.reason == kNoEntryPointsReason ? no_entry : failed);
           failures.push_back("{\"path\":" + JsonString(source.path) +
                              ",\"offset\":" + std::to_string(range.offset) +
@@ -988,6 +993,7 @@ class Broker {
         app.queued += queued;
         app.failed += failed;
         app.no_entry += no_entry;
+        app.profile_waiting += profile_waiting;
         for (const auto& failure : failures)
           if (app.failures.size() < 32) app.failures.push_back(failure);
       }
@@ -1093,6 +1099,7 @@ class Broker {
           ",\"no_entry\":" + std::to_string(app.no_entry) +
           ",\"profile_offsets\":" + std::to_string(app.profile_offsets) +
           ",\"profile_compiled\":" + std::to_string(app.profile_compiled) +
+          ",\"profile_waiting\":" + std::to_string(app.profile_waiting) +
           ",\"private_artifacts\":" + std::to_string(app.private_artifacts) +
           ",\"private_bytes\":" + std::to_string(app.private_bytes) + ",\"failures\":[" + failures +
           "]}";

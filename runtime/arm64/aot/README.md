@@ -266,7 +266,9 @@ its consumers executed:
   has grown and then rested for 10 minutes. The new artifact replaces the old
   one for processes started afterwards.
 - `ctl clear` removes the package's profiles; `ctl rebuild` keeps them.
-  `ctl status` reports `profile_offsets` and `profile_compiled` per package.
+  `ctl status` reports `profile_offsets` and `profile_compiled` per package,
+  and `profile_waiting`: large ranges with no artifact yet, waiting for enough
+  profile (they count in `jobs` but are neither queued nor failed).
 
 For private test brokers and their consumers, the environment (only) lowers
 the limits: `BERBERIS_AOT_PROFILE_MIN_BYTES` (32 MiB), `_MIN_OFFSETS` (1024)
