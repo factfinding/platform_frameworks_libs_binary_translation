@@ -23,6 +23,7 @@
 #include <set>
 #include "background.h"
 #include "berberis/base/logging.h"
+#include "profile.h"
 #include "selinux.h"
 #include "verity.h"
 
@@ -326,8 +327,11 @@ struct PrivateAotRepository::Impl {
           return;
         }
         auto failure = failed.find(active.name);
+        const unsigned failures = failure == failed.end() ? 0 : failure->second.failures;
         budget =
-            CompileCpuBudget(st.st_size, failure == failed.end() ? 0 : failure->second.failures);
+            active.params.enable_aot_function_units
+                ? FunctionUnitCpuBudget(ExecutableBytes(ExecutableSegments(snapshot, {})), failures)
+                : CompileCpuBudget(st.st_size, failures);
         int cancel_pipe[2];
         if (pipe2(cancel_pipe, O_CLOEXEC)) {
           Finish(false);

@@ -47,6 +47,10 @@ inline constexpr uint64_t kMaxCompileCpuSeconds = 4 * 3600;
 // RLIMIT_CPU for one compile of `source_bytes` of input after `failures` failed
 // attempts at the same job, in [kMinCompileCpuSeconds, kMaxCompileCpuSeconds].
 uint64_t CompileCpuBudget(uint64_t source_bytes, unsigned failures);
+// The same for a version 2 artifact (berberis.aot_function_units), whose
+// compile time follows the `executable_bytes` of the range's executable
+// segments rather than the size of the input.
+uint64_t FunctionUnitCpuBudget(uint64_t executable_bytes, unsigned failures);
 
 // Delay before the next attempt after `failures` (>= 1) consecutive failures:
 // `first` seconds, times four per further failure, at most `cap` seconds.

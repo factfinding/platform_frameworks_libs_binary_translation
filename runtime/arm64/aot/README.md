@@ -195,6 +195,11 @@ later, copying the snapshot again each time.
   `libil2cpp.so` measured 601 s and 518 MiB peak RSS), doubled after each
   failure of the same job, at most 4 h. The soft limit raises SIGXCPU, which is
   reported as `cpu-budget`; the hard limit 5 s later is a SIGKILL backstop.
+- **Version 2** (`berberis.aot_function_units`) compiles whole functions with
+  more expensive allocation, so its budget follows the executable segments of
+  the range instead (`FunctionUnitCpuBudget`, 20 CPU seconds per MiB, at
+  least 300 s, doubled after each failure, at most 4 h). A profile-selected
+  range compiles only part of them and stays well within it.
 - **System retries**: a failed job writes `<key>.fail` (`source id`, failure
   count, time, reason) beside its would-be artifact. Reconciliation skips it for
   1 h after the first failure, then 4 h, 16 h, ... up to a week, and queues due

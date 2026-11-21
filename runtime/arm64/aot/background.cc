@@ -29,6 +29,11 @@ constexpr const char* kCompilerGroup = "berberis_aot";
 constexpr int kIoprioWhoProcess = 1;
 constexpr int kIoprioIdle = 3 << 13;
 constexpr uint64_t kCompileCpuSecondsPerMiB = 6;
+constexpr uint64_t kFunctionUnitCpuSecondsPerMiB = 20;
+uint64_t ScaledBudget(uint64_t budget, unsigned failures) {
+  for (unsigned i = 0; i < failures && budget < kMaxCompileCpuSeconds; ++i) budget *= 2;
+  return std::min(budget, kMaxCompileCpuSeconds);
+}
 // Set by the broker before its first fork; forked children only read it.
 std::string g_compiler_procs;
 
@@ -96,10 +101,19 @@ uint64_t CompileCpuBudget(uint64_t source_bytes, unsigned failures) {
   // other compilers: a 176.7 MiB libil2cpp.so took 601 CPU seconds (3.4 s per
   // MiB, 518 MiB peak RSS). The factor leaves headroom for denser code and SMT
   // contention; a job that still runs out retries with twice the budget.
-  uint64_t budget =
-      std::max(kMinCompileCpuSeconds, (source_bytes / kMiB + 1) * kCompileCpuSecondsPerMiB);
-  for (unsigned i = 0; i < failures && budget < kMaxCompileCpuSeconds; ++i) budget *= 2;
-  return std::min(budget, kMaxCompileCpuSeconds);
+  return ScaledBudget(
+      std::max(kMinCompileCpuSeconds, (source_bytes / kMiB + 1) * kCompileCpuSecondsPerMiB),
+      failures);
+}
+
+uint64_t FunctionUnitCpuBudget(uint64_t executable_bytes, unsigned failures) {
+  constexpr uint64_t kMiB = 1024 * 1024;
+  // Complete version 2 compiles of four app libraries with 18.7 to 25.7 MiB of
+  // code took 3.0 to 9.4 CPU seconds per MiB of it (6.2 to 12.8 per MiB of
+  // the function bytes compiled); 20 leaves twice the worst.
+  return ScaledBudget(std::max(kMinCompileCpuSeconds,
+                               (executable_bytes / kMiB + 1) * kFunctionUnitCpuSecondsPerMiB),
+                      failures);
 }
 
 uint64_t RetryDelaySeconds(uint64_t first, unsigned failures, uint64_t cap) {

@@ -12,7 +12,8 @@
 //   BERBERIS_COMPILE_BENCH_SAMPLES  windows per file (default 2000)
 //   BERBERIS_COMPILE_BENCH_AOT=1     build whole AOT artifacts instead, in
 //                                   version 1 and version 2 (function units),
-//                                   kept as /data/local/tmp/aot-bench-v<N>.aot
+//                                   kept as /data/local/tmp/aot-bench-v<N>.aot;
+//                                   =2 builds only version 2
 //   BERBERIS_COMPILE_BENCH_UNITS=1   each listed window is a function (up to
 //                                   128 KiB), compiled as second-tier P1
 //                                   function-level units instead
@@ -366,6 +367,7 @@ TEST(CompileTimeBenchmark, RealLibraries) {
       ScopedFd source(open(path.c_str(), O_RDONLY | O_CLOEXEC));
       ASSERT_GE(source.Get(), 0) << path;
       for (int version : {1, 2}) {
+        if (version == 1 && !strcmp(getenv("BERBERIS_COMPILE_BENCH_AOT"), "2")) continue;
         const std::string out = "/data/local/tmp/aot-bench-v" + std::to_string(version) + ".aot";
         unlink(out.c_str());
         ScopedFd output(open(out.c_str(), O_RDWR | O_CREAT | O_EXCL | O_CLOEXEC, 0600));

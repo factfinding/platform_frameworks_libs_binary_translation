@@ -101,6 +101,18 @@ TEST(AotBackgroundTest, CompileBudgetScalesWithInputAndFailures) {
   EXPECT_EQ(CompileCpuBudget(UINT64_MAX / 2, 0), kMaxCompileCpuSeconds);
 }
 
+TEST(AotBackgroundTest, FunctionUnitBudgetFollowsExecutableBytes) {
+  constexpr uint64_t kMiB = 1024 * 1024;
+  EXPECT_EQ(FunctionUnitCpuBudget(0, 0), kMinCompileCpuSeconds);
+  // A library just below the complete-compile limit of 32 MiB of code gets
+  // more than version 1 does for the same input, and doubles on failure.
+  const uint64_t complete = FunctionUnitCpuBudget(31 * kMiB, 0);
+  EXPECT_GT(complete, CompileCpuBudget(31 * kMiB, 0));
+  EXPECT_EQ(FunctionUnitCpuBudget(31 * kMiB, 1), 2 * complete);
+  EXPECT_EQ(FunctionUnitCpuBudget(31 * kMiB, 100), kMaxCompileCpuSeconds);
+  EXPECT_EQ(FunctionUnitCpuBudget(UINT64_MAX / 2, 0), kMaxCompileCpuSeconds);
+}
+
 TEST(AotBackgroundTest, RetryDelayGrowsToCap) {
   EXPECT_EQ(RetryDelaySeconds(30, 1, 86400), 30u);
   EXPECT_EQ(RetryDelaySeconds(30, 2, 86400), 120u);

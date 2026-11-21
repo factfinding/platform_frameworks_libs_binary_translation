@@ -542,7 +542,12 @@ class Broker {
       }
       slot.job = std::move(job);
       slot.profile_count = profile_count;
-      slot.budget = CompileCpuBudget(bytes, slot.job.failures);
+      slot.budget =
+          slot.job.options.params.enable_aot_function_units
+              ? FunctionUnitCpuBudget(
+                    ExecutableBytes(ExecutableSegments(source, slot.job.options.source_range)),
+                    slot.job.failures)
+              : CompileCpuBudget(bytes, slot.job.failures);
       slot.started = time(nullptr);
       slot.temporary = store_ + "/.building-XXXXXX";
       slot.output.reset(mkostemp(slot.temporary.data(), O_CLOEXEC));
