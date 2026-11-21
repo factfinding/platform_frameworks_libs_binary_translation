@@ -783,7 +783,15 @@ class Emitter {
         if (block.runtime == RuntimeOperation::kInvalidateInstructionLine)
           operation = LiteRuntimeOperation::kInvalidateInstructionLine;
         as_.LiOptimized(A::a2, static_cast<uint64_t>(operation));
-        as_.AddiD(A::s7, A::s7, block.runtime_pc - region_.source_begin);
+        // A function-level unit can place the operation beyond addi.d's
+        // 12-bit immediate from its start.
+        const int64_t runtime_delta = static_cast<int64_t>(block.runtime_pc - region_.source_begin);
+        if (runtime_delta >= -2048 && runtime_delta <= 2047) {
+          as_.AddiD(A::s7, A::s7, runtime_delta);
+        } else {
+          as_.LiOptimized(A::t0, runtime_delta);
+          as_.AddD(A::s7, A::s7, A::t0);
+        }
         FoldHostFpFlags();
         RestoreFpEnvironment();
         if (frame_) as_.AddiD(A::sp, A::sp, frame_);

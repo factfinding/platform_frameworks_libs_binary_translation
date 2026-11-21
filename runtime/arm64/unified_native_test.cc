@@ -1254,6 +1254,36 @@ TEST(UnifiedNativeTest, FunctionUnitDiagnosticsAttributeEveryByte) {
   EXPECT_GT(d.bytes[size_t(CodeArea::kEntryStub)][size_t(CodeCost::kStateAccess)], 0u);
 }
 
+// A runtime operation more than 2 KiB past the start of a function-level unit
+// (beyond addi.d's 12-bit immediate) still publishes its exact guest PC. It
+// used to abort the AOT worker in the assembler (libthemis.so).
+TEST(UnifiedNativeTest, FunctionUnitRuntimeOperationFarFromStart) {
+  InitHostEntries();
+  constexpr unsigned kAdds = 700;                  // 2800 bytes before the counter read.
+  std::vector<uint32_t> words(kAdds, 0x91000421);  // add x1, x1, #1
+  words.push_back(0xd53be049);                     // mrs x9, cntvct_el0
+  words.push_back(0xd65f03c0);                     // ret
+  const GuestAddr pc = ToGuestAddr(words.data());
+  const std::vector<GuestAddr> entries;
+  LiteTranslateParams p;
+  p.allow_dispatch = false;
+  p.enable_integer_ir = true;
+  p.enable_unified_native = true;
+  p.enable_forward_links = true;
+  p.end_pc = pc + words.size() * 4;
+  p.unit_entries = &entries;
+  MachineCode code;
+  ASSERT_TRUE(std::get<0>(TryLiteTranslateRegion(pc, &code, p)));
+  ScopedExecRegion exec(&code);
+  ThreadState state{};
+  state.cpu.insn_addr = pc;
+  SetResidence(state, kOutsideGeneratedCode);
+  berberis_RunGeneratedCode(&state, AsHostCode(exec.GetHostCodeAddr()));
+  EXPECT_EQ(state.cpu.x[1], kAdds);
+  EXPECT_NE(state.cpu.x[9], 0u);
+  EXPECT_EQ(state.cpu.insn_addr, pc + (kAdds + 1) * 4);
+}
+
 TEST(UnifiedNativeTest, FunctionUnitEntriesMatchInterpreterAndReference) {
   InitHostEntries();
   const uint32_t kCbzX4Minus3 = 0xb4000000u | ((uint32_t(-3) & 0x7ffff) << 5) | 4;
