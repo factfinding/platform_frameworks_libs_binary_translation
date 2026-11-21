@@ -315,6 +315,39 @@ std::optional<NativeAllocation> AllocateNative(const Region& r,
     }
     return v;
   };
+  // home_values: a value equal to its slot's home (HomeSlots) stays equal
+  // while the region does not write that home. Inside a region a home is
+  // written only by an edge into a parameter left in its home (before
+  // coloring, every parameter that is not a candidate) and the FPSR home by
+  // settling deferred host Flags: such slots are dropped. Spilling a home
+  // value costs only its reloads: no store, no import, no slot. Coalesced
+  // groups of one slot's home values are therefore ordered for spilling by
+  // their uses alone, without one base weight per member: a chain of LR
+  // parameters through a function, read once by its return, otherwise
+  // outweighed values used in the function's loops.
+  std::vector<int8_t> home, home_group;
+  std::vector<unsigned> members;
+  if (options.home_values) {
+    home = HomeSlots(r);
+    std::array<bool, kStateSlots> written{};
+    written[kFpsrSlot] = true;
+    for (const auto& b : r.blocks)
+      for (const auto& e : b.successors) {
+        if (e.target == kInvalid) continue;
+        const auto& parameters = r.blocks[e.target].parameters;
+        for (unsigned s = 0; s < kStateSlots; ++s)
+          if (!candidate[parameters[s]] && home[e.arguments[s]] != int(s)) written[s] = true;
+      }
+    for (auto& slot : home)
+      if (slot >= 0 && written[slot]) slot = -1;
+    home_group = home;
+    members.assign(count, 1);
+  }
+  auto merge_home = [&](ValueId a, ValueId z) {
+    if (home.empty()) return;
+    members[a] += members[z];
+    if (home_group[a] != home_group[z]) home_group[a] = -1;
+  };
   // Scalable: interference is a bit matrix over the candidates, numbered
   // densely in ValueId order. Membership tests, the unions and neighbor scans
   // of coalescing are word operations, and neighbor lists come out sorted.
@@ -437,6 +470,7 @@ std::optional<NativeAllocation> AllocateNative(const Region& r,
       candidate[z] = false;
       weight[a] += weight[z];
       clobbers[a] += clobbers[z];
+      merge_home(a, z);
       for (size_t w = 0; w < words; ++w)
         for (uint64_t m = rz[w]; m; m &= m - 1) {
           const uint32_t t = w * 64 + std::countr_zero(m);
@@ -485,6 +519,7 @@ std::optional<NativeAllocation> AllocateNative(const Region& r,
     candidate[z] = false;
     weight[a] += weight[z];
     clobbers[a] += clobbers[z];
+    merge_home(a, z);
     for (auto v : graph[z]) {
       auto& adjacent = graph[v];
       auto old = std::lower_bound(adjacent.begin(), adjacent.end(), z);
@@ -524,6 +559,11 @@ std::optional<NativeAllocation> AllocateNative(const Region& r,
   // have independent register/spill banks, including at CFG joins.
   std::vector<bool> remaining = candidate;
   std::vector<unsigned> degree(count);
+  // The spill order's weight; home groups count their uses only.
+  std::vector<unsigned> order_weight = weight;
+  for (ValueId v = 0; !home.empty() && v < count; ++v)
+    if (candidate[v] && home_group[v] >= 0)
+      order_weight[v] = std::max(1u, weight[v] - std::min(weight[v], members[v]));
   std::vector<ValueId> stack;
   for (unsigned i = 0; i < count; ++i) degree[i] = conflict[i].size();
   // Most SSA IDs are untouched architectural block parameters. Restrict the
@@ -550,8 +590,8 @@ std::optional<NativeAllocation> AllocateNative(const Region& r,
     auto after = [&](const Entry& x, const Entry& y) {  // y is picked before x.
       const bool easy_x = x.degree < k_of[x.id], easy_y = y.degree < k_of[y.id];
       if (easy_x != easy_y) return easy_y;
-      const uint64_t px = uint64_t(weight[x.id]) * (y.degree + 1),
-                     py = uint64_t(weight[y.id]) * (x.degree + 1);
+      const uint64_t px = uint64_t(order_weight[x.id]) * (y.degree + 1),
+                     py = uint64_t(order_weight[y.id]) * (x.degree + 1);
       if (px != py) return py < px;
       return y.id < x.id;
     };
@@ -588,8 +628,8 @@ std::optional<NativeAllocation> AllocateNative(const Region& r,
         unsigned k = r.values[v].type == Type::kV128 ? vector_regs.size() : regs.size();
         bool easy = degree[v] < k;
         if (pick == kInvalid || (easy && !low) ||
-            (easy == low &&
-             uint64_t(weight[v]) * (degree[pick] + 1) < uint64_t(weight[pick]) * (degree[v] + 1))) {
+            (easy == low && uint64_t(order_weight[v]) * (degree[pick] + 1) <
+                                uint64_t(order_weight[pick]) * (degree[v] + 1))) {
           pick = v;
           low = easy;
         }
@@ -777,30 +817,14 @@ std::optional<NativeAllocation> AllocateNative(const Region& r,
       if (out.locations[v]->kind == LocationKind::kSpill) ++out.spilled_values;
     }
   if (options.home_values) {
-    auto home = HomeSlots(r);
-    // A home value must stay equal to its home while it is live. Inside a
-    // region a home is written only by an edge into a parameter kept in its
-    // home, and the FPSR home by settling deferred host Flags: drop every
-    // value of such a slot.
-    std::array<bool, kStateSlots> written{};
-    written[kFpsrSlot] = true;
-    for (const auto& b : r.blocks)
-      for (const auto& e : b.successors) {
-        if (e.target == kInvalid) continue;
-        const auto& parameters = r.blocks[e.target].parameters;
-        for (unsigned s = 0; s < kStateSlots; ++s) {
-          const auto& loc = out.locations[parameters[s]];
-          if (loc && loc->kind == LocationKind::kHome && loc->index == s &&
-              home[e.arguments[s]] != int(s))
-            written[s] = true;
-        }
-      }
-    for (auto& slot : home)
-      if (slot >= 0 && written[slot]) slot = -1;
-    // A spilled home value is already in its home: no slot, no store.
+    // `home` dropped the slots whose home the region writes (above). A
+    // spilled home value is already in its home: no slot, no store.
+    // Only whole coalesced groups move: a member alone would need copies on
+    // the edges it shared a slot across.
     for (ValueId v = 0; v < count; ++v) {
       auto& loc = out.locations[v];
-      if (loc && loc->kind == LocationKind::kSpill && home[v] >= 0)
+      if (loc && loc->kind == LocationKind::kSpill && home[v] >= 0 &&
+          home_group[root_of(v)] == home[v])
         loc = ValueLocation{LocationKind::kHome, loc->type, unsigned(home[v]), {}};
     }
     scalar_spill_bytes = vector_spill_bytes = 0;
