@@ -912,24 +912,6 @@ class Broker {
            ",\"profiles\":" + std::to_string(profiles) +
            ",\"private_bytes\":" + std::to_string(private_bytes);
   }
-  static uint64_t ProcessCpuSeconds(pid_t pid) {
-    char path[64];
-    snprintf(path, sizeof(path), "/proc/%d/stat", pid);
-    unique_fd fd(open(path, O_RDONLY | O_CLOEXEC));
-    char text[1024];
-    const ssize_t n = fd < 0 ? -1 : read(fd, text, sizeof(text) - 1);
-    if (n <= 0) return 0;
-    text[n] = 0;
-    // Fields after the command name, which may contain spaces: state is field 3,
-    // utime and stime are fields 14 and 15.
-    const char* rest = strrchr(text, ')');
-    unsigned long long utime = 0, stime = 0;
-    if (!rest ||
-        sscanf(rest + 2, "%*c %*d %*d %*d %*d %*d %*u %*u %*u %*u %*u %llu %llu", &utime, &stime) !=
-            2)
-      return 0;
-    return (utime + stime) / sysconf(_SC_CLK_TCK);
-  }
   std::string StatusJson() {
     struct App {
       std::set<uint32_t> uids;
@@ -1051,7 +1033,7 @@ class Broker {
           "{\"path\":" + JsonString(slot.job.path) +
           ",\"offset\":" + std::to_string(slot.job.options.source_range.offset) +
           ",\"packages\":[" + packages + "]" +
-          ",\"cpu\":" + std::to_string(ProcessCpuSeconds(slot.child)) +
+          ",\"cpu\":" + std::to_string(CompilerCpuSeconds(slot.child)) +
           ",\"budget\":" + std::to_string(slot.budget) +
           ",\"elapsed\":" + std::to_string(uint64_t(time(nullptr) - slot.started)) +
           ",\"rebuild\":" + (slot.job.rebuild ? "true" : "false") + "}";
@@ -1070,7 +1052,7 @@ class Broker {
         packages += (packages.empty() ? "" : ",") + JsonString(name);
       json += "{\"uid\":" + std::to_string(job.uid) + ",\"packages\":[" + packages + "]" +
               ",\"stage\":" + (job.compiling ? "\"compile\"" : "\"snapshot\"") +
-              ",\"cpu\":" + std::to_string(ProcessCpuSeconds(job.pid)) +
+              ",\"cpu\":" + std::to_string(CompilerCpuSeconds(job.pid)) +
               ",\"budget\":" + std::to_string(job.budget) + "}";
     } else {
       json += "null";

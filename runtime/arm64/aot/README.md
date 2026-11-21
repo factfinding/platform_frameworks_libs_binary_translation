@@ -321,7 +321,10 @@ berberis_aot ctl rebuild PACKAGE             # clear, then compile first
 Status lists, per package, its sources, compile jobs, published artifacts and
 bytes, queued, failed and no-entry-point jobs with their reasons, and private
 artifacts; globally the store size, free space, queues and the running system
-and private jobs with CPU time and budget. Run as root, the client also reports
+and private jobs with CPU time and budget. The broker reads a compiler's CPU
+time from its process CPU-time clock (all threads): Android mounts /proc with
+`hidepid=invisible`, so outside the readproc group `/proc/PID/stat` of a child
+running as nobody does not exist. Run as root, the client also reports
 and clears the per-application JIT caches (`code_cache/berberis-la64`); it
 refuses while the application runs unless `stop` force-stops it first.
 `BERBERIS_AOT_SYSTEM_SOCKET` points the client at a private test broker.

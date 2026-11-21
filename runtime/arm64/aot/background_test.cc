@@ -3,14 +3,18 @@
 #include "background.h"
 
 #include <fcntl.h>
+#include <grp.h>
 #include <sched.h>
 #include <signal.h>
+#include <sys/prctl.h>
 #include <sys/resource.h>
 #include <sys/syscall.h>
 #include <sys/wait.h>
+#include <time.h>
 #include <unistd.h>
 #include <cerrno>
 #include <cstdint>
+#include <cstdio>
 #include <cstring>
 #include <string>
 #include "gtest/gtest.h"
@@ -184,6 +188,50 @@ TEST(AotBackgroundTest, CpuBudgetExhaustionIsReported) {
   EXPECT_EQ(DescribeCompilerStatus(status), kNoEntryPointsReason);
   EXPECT_EQ(CompileFailureReason(status, false), kNoEntryPointsReason);
   EXPECT_EQ(CompileFailureReason(status, true), "entry no-entry-points");
+}
+
+// The broker (UID system) reports the CPU time of a compiler that runs as
+// nobody. Android mounts /proc with hidepid=invisible, so outside the readproc
+// group /proc/PID/stat of another UID does not exist, and the status reported
+// 0 seconds for every running compiler.
+TEST(AotBackgroundTest, CompilerCpuSecondsOfAnotherUid) {
+  if (getuid() != 0) GTEST_SKIP() << "switching UIDs needs root";
+  EXPECT_EQ(CompilerCpuSeconds(0), 0u);
+  EXPECT_EQ(CompilerCpuSeconds(-1), 0u);
+  // Exit status of the broker child: 0 = the compiler's CPU time was read while
+  // its /proc entry was hidden, 3 = read, but /proc was not hidden here,
+  // 1 = never read, 2 = setup failed.
+  const pid_t broker = fork();
+  if (!broker) {
+    const pid_t parent = getpid();
+    const pid_t compiler = fork();
+    if (!compiler) {
+      // Dies with the broker child; spins at most 30 s on its own.
+      if (setgroups(0, nullptr) || setresgid(65534, 65534, 65534) ||
+          setresuid(65534, 65534, 65534) || prctl(PR_SET_PDEATHSIG, SIGKILL) || getppid() != parent)
+        _exit(1);
+      const time_t start = time(nullptr);
+      for (volatile uint64_t i = 0; time(nullptr) - start < 30; ++i) {
+      }
+      _exit(0);
+    }
+    if (compiler < 0 || setgroups(0, nullptr) || setresgid(1000, 1000, 1000) ||
+        setresuid(1000, 1000, 1000))
+      _exit(2);
+    const std::string stat = "/proc/" + std::to_string(compiler) + "/stat";
+    for (int i = 0; i < 200; ++i) {
+      if (CompilerCpuSeconds(compiler) >= 1) _exit(access(stat.c_str(), R_OK) ? 0 : 3);
+      usleep(100000);
+    }
+    _exit(1);
+  }
+  ASSERT_GT(broker, 0);
+  int status = 0;
+  ASSERT_EQ(waitpid(broker, &status, 0), broker);
+  ASSERT_TRUE(WIFEXITED(status)) << status;
+  if (WEXITSTATUS(status) == 3) std::printf("note: /proc is not hidepid here\n");
+  EXPECT_TRUE(WEXITSTATUS(status) == 0 || WEXITSTATUS(status) == 3) << WEXITSTATUS(status);
+  EXPECT_EQ(CompilerCpuSeconds(broker), 0u) << "a reaped child";
 }
 
 TEST(AotBackgroundTest, FailureRecordRoundTripsAndRejectsMalformedText) {

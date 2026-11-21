@@ -3,6 +3,8 @@
 #ifndef BERBERIS_RUNTIME_ARM64_AOT_BACKGROUND_H_
 #define BERBERIS_RUNTIME_ARM64_AOT_BACKGROUND_H_
 
+#include <sys/types.h>
+
 #include <cstdint>
 #include <string>
 
@@ -60,6 +62,12 @@ unsigned AotCompileThreads();
 // Delay before the next attempt after `failures` (>= 1) consecutive failures:
 // `first` seconds, times four per further failure, at most `cap` seconds.
 uint64_t RetryDelaySeconds(uint64_t first, unsigned failures, uint64_t cap);
+
+// CPU seconds a running compiler child has used, all its threads together;
+// 0 when `pid` is gone. Android mounts /proc with hidepid=invisible, so a
+// broker outside the readproc group cannot open /proc/PID/stat of a child that
+// runs under another UID. Reading the process CPU-time clock has no such check.
+uint64_t CompilerCpuSeconds(pid_t pid);
 
 // A worker exits with this status when no root produced a unit
 // (AotBuildStats::no_entry_points), e.g. for a Dart AOT snapshot that exports

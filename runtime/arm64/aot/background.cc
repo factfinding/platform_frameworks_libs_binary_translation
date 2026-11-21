@@ -10,6 +10,7 @@
 #include <sys/syscall.h>
 #include <sys/vfs.h>
 #include <sys/wait.h>
+#include <time.h>
 #include <unistd.h>
 #include <algorithm>
 #include <cerrno>
@@ -126,6 +127,13 @@ unsigned AotCompileThreads() {
   auto [end, error] = std::from_chars(value, value + strlen(value), threads);
   if (error != std::errc() || *end || !threads) return kDefault;
   return std::min(threads, kMaxCompileThreads);
+}
+
+uint64_t CompilerCpuSeconds(pid_t pid) {
+  clockid_t clock;
+  timespec cpu{};
+  if (pid <= 0 || clock_getcpuclockid(pid, &clock) || clock_gettime(clock, &cpu)) return 0;
+  return cpu.tv_sec;
 }
 
 uint64_t RetryDelaySeconds(uint64_t first, unsigned failures, uint64_t cap) {
