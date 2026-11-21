@@ -27,9 +27,13 @@ struct AotBuildOptions {
   // or writing to it. The broker cannot signal a worker that runs under
   // another UID, so cancellation is cooperative; -1 disables it.
   int cancel_fd = -1;
+  // Version 2 only: adds the emission diagnostics of every unit the artifact
+  // keeps (measurements; the code does not change).
+  TranslationDiagnostics* diagnostics = nullptr;
 };
 struct AotBuildStats {
   uint64_t units = 0, rejected = 0, code_bytes = 0, chunks = 0, file_bytes = 0;
+  uint64_t guest_bytes = 0;  // Guest code the kept units cover.
   // Set when no root produced a unit. That result is deterministic for the
   // input and configuration; only an explicit entry address can change it.
   bool no_entry_points = false;

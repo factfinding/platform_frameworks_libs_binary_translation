@@ -111,13 +111,18 @@ std::vector<FunctionUnit> CompileFunctionUnits(GuestAddr start,
     auto local = params;
     local.end_pc = b;
     local.unit_entries = &entries;
+    std::unique_ptr<TranslationDiagnostics> diagnostics;
+    if (params.diagnostics) {
+      diagnostics = std::make_unique<TranslationDiagnostics>();
+      local.diagnostics = diagnostics.get();
+    }
     auto code = std::make_unique<MachineCode>();
     code->RecordCodeReferences(params.symbolic_references);
     auto [ok, stop] = TryLiteTranslateRegion(a, code.get(), local);
     if (ok && stop == b) {
       s.entries += 1 + entries.size();
       ++s.units;
-      units.push_back({a, b, std::move(code)});
+      units.push_back({a, b, std::move(code), std::move(diagnostics)});
     } else if (stop > a && stop < b) {
       // Rejected at one instruction after all: leave it out and go on.
       ++s.unsupported;

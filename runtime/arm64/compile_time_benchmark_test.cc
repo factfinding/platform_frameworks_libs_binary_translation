@@ -18,6 +18,9 @@
 //                                   function-level units instead
 //   BERBERIS_COMPILE_BENCH_VARIANTS comma-separated variants (default "0,1"):
 //                                   0 = baseline allocator, 1 = scalable
+// Every mode also prints where the bytes go: the emitted code by area, cost
+// and IR node operation (unified native code only; "attributed_bytes" says
+// how much that is), and for AOT artifacts the file sections.
 #include <elf.h>
 #include <fcntl.h>
 #include <sys/auxv.h>
@@ -40,7 +43,9 @@
 #include "berberis/lite_translator/guest_code_view.h"
 #include "berberis/lite_translator/lite_translate_region.h"
 #include "berberis/lite_translator/shared_fp_helper.h"
+#include "berberis/lite_translator/translation_diagnostics.h"
 #include "berberis/lite_translator/translation_metrics.h"
+#include "berberis/optimizing_translator/region_ir.h"
 #include "berberis/runtime_primitives/mapped_aot.h"
 #include "berberis/runtime_primitives/runtime_library.h"
 #include "gtest/gtest.h"
@@ -64,6 +69,7 @@ struct Result {
   uint64_t compiled = 0, rejected = 0, guest_bytes = 0, host_bytes = 0, spills = 0;
   uint64_t cpu_ns = 0, max_ns = 0;
   TranslationMetrics metrics;
+  TranslationDiagnostics diagnostics;  // Of the compiled windows.
   std::vector<uint64_t> per_window_ns;
   uint64_t hash = 0xcbf29ce484222325;
   void Mix(const void* data, size_t size) {
@@ -155,6 +161,8 @@ Result Compile(const std::vector<Window>& windows, LiteTranslateParams base) {
     local.end_pc = w.pc + w.size;
     local.symbolic_references = true;
     local.metrics = &result.metrics;
+    TranslationDiagnostics attempt;
+    local.diagnostics = &attempt;
     const uint64_t begin = ThreadCpuNs();
     auto machine = std::make_unique<MachineCode>();
     machine->RecordCodeReferences(true);
@@ -162,6 +170,7 @@ Result Compile(const std::vector<Window>& windows, LiteTranslateParams base) {
     if (!ok && stop > w.pc) {
       // Like the AOT compiler: retry the supported prefix.
       local.end_pc = stop;
+      attempt = TranslationDiagnostics{};
       machine = std::make_unique<MachineCode>();
       machine->RecordCodeReferences(true);
       std::tie(ok, stop) = TryLiteTranslateRegion(w.pc, machine.get(), local);
@@ -178,6 +187,7 @@ Result Compile(const std::vector<Window>& windows, LiteTranslateParams base) {
       continue;
     }
     ++result.compiled;
+    result.diagnostics.Add(attempt);
     result.guest_bytes += guest;
     result.host_bytes += code.install_size();
     result.Mix(code.AddrAs<uint8_t>(0), code.install_size());
@@ -202,6 +212,7 @@ struct UnitResult {
   uint64_t whole = 0, units_guest_bytes = 0, host_bytes = 0, cpu_ns = 0, max_ns = 0;
   std::vector<uint64_t> per_function_ns;
   TranslationMetrics metrics;
+  TranslationDiagnostics diagnostics;  // Of the compiled units.
   uint64_t hash = 0xcbf29ce484222325;
 };
 
@@ -210,10 +221,12 @@ UnitResult CompileUnits(const std::vector<Window>& windows, LiteTranslateParams 
   FpHelperSharingContext fp_sharing;
   base.fp_helper_sharing_context = &fp_sharing;
   base.symbolic_references = true;
+  TranslationDiagnostics request;  // Only requests per-unit diagnostics.
   for (const auto& w : windows) {
     auto local = base;
     local.source = GuestCodeView{w.pc, std::span<const uint8_t>(w.bytes, w.size)};
     local.metrics = &result.metrics;
+    local.diagnostics = &request;
     const uint64_t begin = ThreadCpuNs();
     auto units = aot::CompileFunctionUnits(w.pc, w.pc + w.size, local, &result.stats);
     const uint64_t ns = ThreadCpuNs() - begin;
@@ -225,11 +238,93 @@ UnitResult CompileUnits(const std::vector<Window>& windows, LiteTranslateParams 
     for (const auto& unit : units) {
       result.units_guest_bytes += unit.end - unit.start;
       result.host_bytes += unit.code->install_size();
+      if (unit.diagnostics) result.diagnostics.Add(*unit.diagnostics);
       for (uint32_t i = 0; i < unit.code->install_size(); ++i)
         result.hash = (result.hash ^ *unit.code->AddrAs<uint8_t>(i)) * 1099511628211;
     }
   }
   return result;
+}
+
+// Where emitted code goes: bytes by area and cost, out-of-line pieces per
+// area, and [count, inline bytes] per IR node operation.
+void PrintCodeBreakdown(const std::string& path,
+                        const char* mode,
+                        const TranslationDiagnostics& d,
+                        uint64_t guest_bytes,
+                        uint64_t host_bytes) {
+  printf("{\"file\":\"%s\",\"mode\":\"%s\",\"guest_bytes\":%" PRIu64 ",\"host_bytes\":%" PRIu64
+         ",\"attributed_bytes\":%" PRIu64 ",\"areas\":{",
+         path.c_str(),
+         mode,
+         guest_bytes,
+         host_bytes,
+         d.TotalBytes());
+  for (size_t a = 0; a < d.bytes.size(); ++a) {
+    printf("%s\"%s\":{\"pieces\":%" PRIu64, a ? "," : "", kCodeAreaNames[a], d.pieces[a]);
+    for (size_t c = 0; c < d.bytes[a].size(); ++c)
+      if (d.bytes[a][c]) printf(",\"%s\":%" PRIu64, kCodeCostNames[c], d.bytes[a][c]);
+    printf("}");
+  }
+  printf("},\"nodes\":{");
+  bool first = true;
+  for (size_t op = 0; op < sizeof(opt::kOpNames) / sizeof(opt::kOpNames[0]); ++op) {
+    if (!d.node_count[op]) continue;
+    printf("%s\"%s\":[%" PRIu64 ",%" PRIu64 "]",
+           first ? "" : ",",
+           opt::kOpNames[op],
+           d.node_count[op],
+           d.node_bytes[op]);
+    first = false;
+  }
+  printf("}}\n");
+  fflush(stdout);
+}
+
+// Where the bytes of an AOT artifact go: unit code and its 64-byte
+// alignment in the chunks, the guest source copies, references, recovery
+// records, the index (units, chunks, entries), and the header page with the
+// remaining padding.
+void PrintArtifactBreakdown(const std::string& path, int version, int fd) {
+  aot::Header header{};
+  if (!aot::ReadAt(fd, &header, sizeof(header), 0)) return;
+  std::vector<aot::Unit> units(header.units);
+  std::vector<aot::Chunk> chunks(header.chunks);
+  if (!aot::ReadAt(fd, units.data(), units.size() * sizeof(aot::Unit), header.index_offset) ||
+      !aot::ReadAt(fd, chunks.data(), chunks.size() * sizeof(aot::Chunk), header.chunks_offset))
+    return;
+  uint64_t code = 0, chunk_code = 0, source = 0, refs = 0, recovery = 0, guest = 0;
+  for (const auto& u : units) {
+    code += u.code_size;
+    source += u.source_size;
+    refs += u.refs;
+    recovery += u.recovery;
+    guest += u.guest_size;
+  }
+  for (const auto& c : chunks) chunk_code += c.code_bytes;
+  const uint64_t index = units.size() * sizeof(aot::Unit) + chunks.size() * sizeof(aot::Chunk) +
+                         header.entries * sizeof(aot::Entry);
+  const uint64_t accounted = chunk_code + source + refs * sizeof(aot::Reference) +
+                             recovery * sizeof(aot::Recovery) + index;
+  printf("{\"file\":\"%s\",\"mode\":\"aot-file\",\"version\":%d,\"file_bytes\":%" PRIu64
+         ",\"guest_bytes\":%" PRIu64 ",\"unit_code\":%" PRIu64 ",\"code_alignment\":%" PRIu64
+         ",\"source_copies\":%" PRIu64 ",\"references\":%" PRIu64 ",\"reference_bytes\":%" PRIu64
+         ",\"recovery_records\":%" PRIu64 ",\"recovery_bytes\":%" PRIu64 ",\"index\":%" PRIu64
+         ",\"header_and_padding\":%" PRIu64 "}\n",
+         path.c_str(),
+         version,
+         header.file_bytes,
+         guest,
+         code,
+         chunk_code - code,
+         source,
+         refs,
+         refs * sizeof(aot::Reference),
+         recovery,
+         recovery * sizeof(aot::Recovery),
+         index,
+         header.file_bytes - accounted);
+  fflush(stdout);
 }
 
 uint64_t Percentile(std::vector<uint64_t> values, double fraction) {
@@ -278,6 +373,8 @@ TEST(CompileTimeBenchmark, RealLibraries) {
         AotBuildOptions options;
         options.params = base;
         options.params.enable_aot_function_units = version == 2;
+        TranslationDiagnostics diagnostics;
+        if (version == 2) options.diagnostics = &diagnostics;
         AotBuildStats stats;
         std::string error;
         const uint64_t begin = ThreadCpuNs();
@@ -288,7 +385,8 @@ TEST(CompileTimeBenchmark, RealLibraries) {
         printf(
             "{\"file\":\"%s\",\"mode\":\"aot\",\"version\":%d,\"ok\":%d,\"error\":\"%s\""
             ",\"units\":%" PRIu64 ",\"entries\":%" PRIu64 ",\"rejected\":%" PRIu64
-            ",\"code_bytes\":%" PRIu64 ",\"file_bytes\":%" PRIu64 ",\"cpu_s\":%.1f}\n",
+            ",\"guest_bytes\":%" PRIu64 ",\"code_bytes\":%" PRIu64 ",\"file_bytes\":%" PRIu64
+            ",\"cpu_s\":%.1f}\n",
             path.c_str(),
             version,
             ok,
@@ -296,10 +394,15 @@ TEST(CompileTimeBenchmark, RealLibraries) {
             stats.units,
             header.entries,
             stats.rejected,
+            stats.guest_bytes,
             stats.code_bytes,
             stats.file_bytes,
             ns / 1e9);
         fflush(stdout);
+        if (!ok) continue;
+        PrintArtifactBreakdown(path, version, output.Get());
+        if (version == 2)
+          PrintCodeBreakdown(path, "aot-v2-code", diagnostics, stats.guest_bytes, stats.code_bytes);
       }
       continue;
     }
@@ -355,6 +458,7 @@ TEST(CompileTimeBenchmark, RealLibraries) {
              r.max_ns / 1e3,
              r.hash);
       fflush(stdout);
+      PrintCodeBreakdown(path, "units-code", r.diagnostics, r.units_guest_bytes, r.host_bytes);
       munmap(map, st.st_size);
       continue;
     }
@@ -392,6 +496,12 @@ TEST(CompileTimeBenchmark, RealLibraries) {
     }
     for (size_t i = 1; i < results.size(); ++i)
       EXPECT_EQ(results[i].hash, results[0].hash) << path << " variant " << variants[i];
+    if (!results.empty())
+      PrintCodeBreakdown(path,
+                         "windows-code",
+                         results[0].diagnostics,
+                         results[0].guest_bytes,
+                         results[0].host_bytes);
     munmap(map, st.st_size);
   }
 }

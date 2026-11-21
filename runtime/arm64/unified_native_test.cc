@@ -35,6 +35,7 @@
 #include "berberis/lite_translator/lite_codegen_options.h"
 #include "berberis/lite_translator/lite_translate_region.h"
 #include "berberis/lite_translator/shared_fp_helper.h"
+#include "berberis/lite_translator/translation_diagnostics.h"
 #include "berberis/optimizing_translator/fp_helper_key.h"
 #include "berberis/optimizing_translator/native_allocation.h"
 #include "berberis/runtime_primitives/code_pool.h"
@@ -1199,6 +1200,60 @@ void Differential(const std::vector<uint32_t>& words,
 // of its entries runs exactly like the interpreter and the reference IR from
 // that PC: a loop back to an earlier block, code after a RET reachable only
 // through an entry, and an entry whose path loops back before it.
+// Diagnostics measure a function-level unit without changing its code:
+// every emitted byte is attributed, the further entry is one entry stub, and
+// the IR nodes' inline bytes lie within the body.
+TEST(UnifiedNativeTest, FunctionUnitDiagnosticsAttributeEveryByte) {
+  InitHostEntries();
+  const std::vector<uint32_t> words = {
+      0x91000400,  // 0: add x0, x0, #1
+      0xf9400026,  // 1: ldr x6, [x1]
+      0xf1000442,  // 2: subs x2, x2, #1
+      0x54ffffa1,  // 3: b.ne 0
+      0x94000003,  // 4: bl 7
+      0x8b020003,  // 5: add x3, x0, x2 (entry: the return point)
+      0xd65f03c0,  // 6: ret
+      0x91000884,  // 7: add x4, x4, #2
+      0xd65f03c0,  // 8: ret
+  };
+  const GuestAddr pc = ToGuestAddr(words.data());
+  const std::vector<GuestAddr> entries = {pc + 5 * 4};
+  LiteTranslateParams p;
+  p.allow_dispatch = false;
+  p.enable_integer_ir = true;
+  p.enable_unified_native = true;
+  p.enable_forward_links = true;
+  p.end_pc = pc + words.size() * 4;
+  p.unit_entries = &entries;
+  MachineCode plain, measured;
+  auto a = TryLiteTranslateRegion(pc, &plain, p);
+  TranslationDiagnostics d;
+  p.diagnostics = &d;
+  auto b = TryLiteTranslateRegion(pc, &measured, p);
+  ASSERT_TRUE(std::get<0>(a));
+  ASSERT_EQ(a, b);
+  ASSERT_EQ(plain.install_size(), measured.install_size());
+  EXPECT_EQ(memcmp(plain.AddrAs<uint8_t>(0), measured.AddrAs<uint8_t>(0), plain.install_size()), 0);
+  ASSERT_EQ(d.units.size(), 1u);
+  EXPECT_TRUE(d.units[0].complete);
+  EXPECT_EQ(d.TotalBytes(), measured.install_size());
+  EXPECT_EQ(d.pieces[size_t(CodeArea::kEntryStub)], 1u);
+  EXPECT_GE(d.pieces[size_t(CodeArea::kRecovery)], 1u);  // The load.
+  EXPECT_GE(d.pieces[size_t(CodeArea::kExit)], 2u);      // The call and the RETs.
+  uint64_t body = 0, nodes = 0, dispatch = 0, moves = 0;
+  for (uint64_t bytes : d.bytes[size_t(CodeArea::kBody)]) body += bytes;
+  for (uint64_t bytes : d.node_bytes) nodes += bytes;
+  for (const auto& area : d.bytes) {
+    dispatch += area[size_t(CodeCost::kDispatch)];
+    moves += area[size_t(CodeCost::kStateAccess)];
+  }
+  EXPECT_GT(nodes, 0u);
+  EXPECT_LE(nodes, body);
+  EXPECT_GT(dispatch, 0u);
+  EXPECT_GT(moves, 0u);
+  EXPECT_GT(d.bytes[size_t(CodeArea::kEntryStub)][size_t(CodeCost::kStateAccess)], 0u);
+}
+
 TEST(UnifiedNativeTest, FunctionUnitEntriesMatchInterpreterAndReference) {
   InitHostEntries();
   const uint32_t kCbzX4Minus3 = 0xb4000000u | ((uint32_t(-3) & 0x7ffff) << 5) | 4;

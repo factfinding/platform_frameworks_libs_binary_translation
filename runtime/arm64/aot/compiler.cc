@@ -378,6 +378,7 @@ bool BuildMappedAot(int source_fd,
         code.end(), machine->AddrAs<uint8_t>(0), machine->AddrAs<uint8_t>(0) + p.unit.code_size);
     bindings += p.refs.size() * 8;
     stats->code_bytes += p.unit.code_size;
+    stats->guest_bytes += p.unit.guest_size;
     ++stats->units;
     pending.push_back(std::move(p));
     return true;
@@ -457,13 +458,16 @@ bool BuildMappedAot(int source_fd,
       auto local = params;
       local.source = GuestCodeView{start, std::span(input).subspan(offset, end - start)};
       local.symbolic_references = true;
+      local.diagnostics = options.diagnostics;
       FunctionUnitStats unit_stats;
       auto units_of_function = CompileFunctionUnits(start, end, local, &unit_stats);
       if (units_of_function.empty()) ++stats->rejected;
       for (auto& u : units_of_function) {
         if (!u.code->install_size()) continue;
+        const uint64_t kept = stats->units;
         if (!add_unit(u.start, offset + (u.start - start), u.end - u.start, u.end, u.code.get()))
           return fail("chunk emission failed");
+        if (u.diagnostics && stats->units > kept) options.diagnostics->Add(*u.diagnostics);
       }
       elf.Successors(start, end);
     }

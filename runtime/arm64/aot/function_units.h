@@ -11,6 +11,7 @@
 #include "berberis/assembler/machine_code.h"
 #include "berberis/guest_state/guest_addr.h"
 #include "berberis/lite_translator/lite_translate_region.h"
+#include "berberis/lite_translator/translation_diagnostics.h"
 
 namespace berberis::aot {
 
@@ -26,6 +27,9 @@ std::vector<GuestAddr> FunctionUnitEntries(std::span<const uint32_t> words, Gues
 struct FunctionUnit {
   GuestAddr start = 0, end = 0;
   std::unique_ptr<MachineCode> code;
+  // Only when params.diagnostics requested them: this unit's own emission
+  // diagnostics, without those of failed attempts.
+  std::unique_ptr<TranslationDiagnostics> diagnostics;
 };
 
 struct FunctionUnitStats {
@@ -44,6 +48,8 @@ struct FunctionUnitStats {
 // of 16 instructions, which stay with the JIT. Units are returned in address
 // order. `params` must carry the source view; end_pc and unit_entries are set
 // here. Code references are recorded when params.symbolic_references is set.
+// A non-null params.diagnostics is only a request: each unit carries its own
+// (FunctionUnit::diagnostics) and *params.diagnostics is left alone.
 std::vector<FunctionUnit> CompileFunctionUnits(GuestAddr start,
                                                GuestAddr end,
                                                const LiteTranslateParams& params,

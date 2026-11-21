@@ -31,8 +31,37 @@ inline constexpr const char* kOptimizationRejectionNames[] = {"accepted",
                                                               "control_shape",
                                                               "register_pressure",
                                                               "external_entry"};
-enum class CodeArea : uint8_t { kEntry, kBody, kFpCold, kRecovery, kControl, kCount };
-inline constexpr const char* kCodeAreaNames[] = {"entry", "body", "fp_cold", "recovery", "control"};
+// Where emitted bytes sit. The unified native backend uses: entry (the root
+// entry's prologue), entry_stub (the further entries of a function-level
+// unit), body (the blocks), exit (exits ending a block inline), control (side
+// exits, out of line), signal_poll_exit (exits taken at a back edge when a
+// signal is pending), recovery (exits restoring guest state at a fault),
+// fp_cold (FP slow paths) and fp_shared (FP routines shared in a region).
+enum class CodeArea : uint8_t {
+  kEntry,
+  kBody,
+  kFpCold,
+  kRecovery,
+  kControl,
+  kEntryStub,
+  kExit,
+  kSignalPollExit,
+  kFpShared,
+  kCount
+};
+inline constexpr const char* kCodeAreaNames[] = {"entry",
+                                                 "body",
+                                                 "fp_cold",
+                                                 "recovery",
+                                                 "control",
+                                                 "entry_stub",
+                                                 "exit",
+                                                 "signal_poll_exit",
+                                                 "fp_shared"};
+static_assert(sizeof(kCodeAreaNames) / sizeof(kCodeAreaNames[0]) ==
+              static_cast<size_t>(CodeArea::kCount));
+// What emitted bytes do. dispatch: leaving the region (the guest PC, the
+// pending-signal check, the dispatch lookup and jump) and back-edge polls.
 enum class CodeCost : uint8_t {
   kOther,
   kStateAccess,
@@ -40,6 +69,7 @@ enum class CodeCost : uint8_t {
   kFpInputGuard,
   kFpResultGuard,
   kFpArithmetic,
+  kDispatch,
   kCount
 };
 inline constexpr const char* kCodeCostNames[] = {"other",
@@ -47,7 +77,10 @@ inline constexpr const char* kCodeCostNames[] = {"other",
                                                  "fp_environment",
                                                  "fp_input_guard",
                                                  "fp_result_guard",
-                                                 "fp_arithmetic"};
+                                                 "fp_arithmetic",
+                                                 "dispatch"};
+static_assert(sizeof(kCodeCostNames) / sizeof(kCodeCostNames[0]) ==
+              static_cast<size_t>(CodeCost::kCount));
 
 // Compile-time diagnostics only. Counts are attempts, including prefix retries,
 // NOT executed blocks, guest instructions, or application failure counts.
@@ -76,8 +109,30 @@ struct TranslationDiagnostics {
   std::array<std::array<uint64_t, static_cast<size_t>(CodeCost::kCount)>,
              static_cast<size_t>(CodeArea::kCount)>
       bytes{};
+  // Unified native backend only: the inline bytes and the count of each IR
+  // node operation (opt::Op), and the out-of-line pieces of each area (entry
+  // stubs, exits, recovery exits, FP slow paths and shared routines).
+  std::array<uint64_t, 256> node_bytes{}, node_count{};
+  std::array<uint64_t, static_cast<size_t>(CodeArea::kCount)> pieces{};
   void Attempt(uint64_t pc, size_t instructions, bool extended, OptimizationRejection result) {
     attempts.push_back({pc, static_cast<uint32_t>(instructions), extended, result});
+  }
+  uint64_t TotalBytes() const {
+    uint64_t total = 0;
+    for (const auto& area : bytes)
+      for (uint64_t b : area) total += b;
+    return total;
+  }
+  // Adds the byte, node and piece counts of `other`, not its units, attempts
+  // or ranges.
+  void Add(const TranslationDiagnostics& other) {
+    for (size_t a = 0; a < bytes.size(); ++a)
+      for (size_t c = 0; c < bytes[a].size(); ++c) bytes[a][c] += other.bytes[a][c];
+    for (size_t i = 0; i < node_bytes.size(); ++i) {
+      node_bytes[i] += other.node_bytes[i];
+      node_count[i] += other.node_count[i];
+    }
+    for (size_t i = 0; i < pieces.size(); ++i) pieces[i] += other.pieces[i];
   }
 };
 
@@ -119,6 +174,20 @@ class EmissionCostTracker {
     Flush();
     area_ = area;
   }
+  CodeArea area() const { return area_; }
+  // Counts one out-of-line piece of the current area.
+  void Piece() {
+    if (diagnostics_) ++diagnostics_->pieces[static_cast<size_t>(area_)];
+  }
+  // The inline bytes of one IR node: BeginNode() before it, EndNode() after.
+  void BeginNode() {
+    if (diagnostics_) node_begin_ = code_->code_offset();
+  }
+  void EndNode(uint8_t op) {
+    if (!diagnostics_) return;
+    diagnostics_->node_bytes[op] += code_->code_offset() - node_begin_;
+    ++diagnostics_->node_count[op];
+  }
   CodeCost Cost(CodeCost cost) {
     Flush();
     const auto previous = cost_;
@@ -131,6 +200,7 @@ class EmissionCostTracker {
   MachineCode* code_;
   uint32_t offset_;
   uint32_t unit_ = 0;
+  uint32_t node_begin_ = 0;
   CodeArea area_ = CodeArea::kEntry;
   CodeCost cost_ = CodeCost::kOther;
 };

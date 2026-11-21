@@ -724,6 +724,7 @@ class Emitter {
     // Homes are still in ThreadState: an external entry imports them below.
     if (settle_at_entry_) SettleHostFpFlags();
     if (hardware_fp_) {
+      ScopedEmissionCost environment(costs_, CodeCost::kFpEnvironment);
       // enable_chained_fp_mode: host FCSR already holds the guest rounding
       // mode for the FPCR home (trampolines and all regions keep it so).
       if (!chained_fp_mode_) {
@@ -761,12 +762,17 @@ class Emitter {
             for (ValueId v : node.inputs)
               if (v != kInvalid) ++fz_uses_[v];
       for (unsigned i = 0; i < block.nodes.size(); ++i) {
+        costs_.BeginNode();
         if (machine_ && !machine_->blocks[b][i].barrier)
           EmitMachine(machine_->blocks[b][i]);
         else
           Emit(block.nodes[i], block);
+        costs_.EndNode(static_cast<uint8_t>(block.nodes[i].op));
       }
       if (block.runtime != RuntimeOperation::kNone) {
+        costs_.Area(CodeArea::kExit);
+        costs_.Piece();
+        ScopedEmissionCost dispatch(costs_, CodeCost::kDispatch);
         Read(*plan_.locations[block.runtime_operand], A::t0);
         as_.StD(A::t0, A::sp, plan_.spill_bytes + 24);
         Materialize(Locations(block.successors[0].arguments));
@@ -787,7 +793,11 @@ class Emitter {
         const auto address = reinterpret_cast<uint64_t>(entry);
         Reference(A::t0, address, CodeReferenceKind::kHostAddress, address);
         as_.Jirl(A::zero, A::t0, 0);
+        costs_.Area(CodeArea::kBody);
       } else if (block.dynamic_target != kInvalid) {
+        costs_.Area(CodeArea::kExit);
+        costs_.Piece();
+        ScopedEmissionCost dispatch(costs_, CodeCost::kDispatch);
         // Read the target before materializing potentially aliased homes.
         // s7 is reserved for the dispatch PC; state copies and FP restoration
         // never use it, so no activation store/reload is needed here.
@@ -797,6 +807,7 @@ class Emitter {
         RestoreFpEnvironment();
         if (frame_) as_.AddiD(A::sp, A::sp, frame_);
         IndirectDispatch(block.is_return);
+        costs_.Area(CodeArea::kBody);
       } else if (block.condition != kInvalid) {
         R condition = Input(block.condition, A::t0);
         if (block.condition_width == 32) {
@@ -820,13 +831,14 @@ class Emitter {
   void EmitColdPaths() {
     // Keep normal fallthrough contiguous. Side edges retain their own parallel
     // copies, while pending-signal materialization is always out of the hot path.
-    costs_.Area(CodeArea::kControl);
+    costs_.Area(CodeArea::kEntryStub);
     // Further entries of a function-level unit. The dispatcher enters with s7
     // holding the entry's guest PC, while the region addresses guest PCs
     // relative to source_begin: rebase it, then run the same prologue.
     std::vector<uint32_t> entry_hosts{0};
     for (BlockId e = 1; e < region_.entry_count; ++e) {
       const auto& entry = region_.blocks[e];
+      costs_.Piece();
       entry_hosts.push_back(as_.pc());
       const int64_t delta = static_cast<int64_t>(entry.pc - region_.source_begin);
       if (delta <= 2048) {
@@ -839,32 +851,45 @@ class Emitter {
       Transfer(Locations(entry.successors[0].arguments), entry.successors[0].target);
       as_.B(*labels_[entry.successors[0].target]);
     }
+    costs_.Area(CodeArea::kControl);
     for (const auto& side : side_exits_) {
+      costs_.Piece();
       as_.Bind(side.label);
       const auto& block = region_.blocks[side.block];
       EdgeExit(block, block.successors[side.edge]);
     }
+    costs_.Area(CodeArea::kSignalPollExit);
     for (const auto& pending : pending_exits_) {
+      costs_.Piece();
       as_.Bind(pending.label);
       Materialize(pending.values);
       Exit(pending.pc, false);
     }
     costs_.Area(CodeArea::kRecovery);
     for (const auto& recovery : recoveries_) {
+      costs_.Piece();
       as_.Bind(recovery.label);
       Materialize(recovery.record.slots);
       Exit(recovery.record.guest_pc, false);
     }
     costs_.Area(CodeArea::kFpCold);
-    for (const auto& site : fp_special_sites_) EmitSpecialFallback(site);
+    for (const auto& site : fp_special_sites_) {
+      costs_.Piece();
+      EmitSpecialFallback(site);
+    }
     for (const auto& site : fp_call_sites_) {
+      costs_.Piece();
       as_.Bind(site.slow);
       FloatSlow(*site.node, *site.block);
       as_.B(*site.resume);
     }
     // Local semantic routines are deduplicated by operation/shape. They never
     // decode or dispatch guest instructions and contain no guest memory access.
-    for (const auto& body : fp_bodies_) EmitFpBody(body);
+    costs_.Area(CodeArea::kFpShared);
+    for (const auto& body : fp_bodies_) {
+      costs_.Piece();
+      EmitFpBody(body);
+    }
     as_.Finalize();
     costs_.Finish();
     if (region_.entry_count > 1) {
@@ -932,6 +957,7 @@ class Emitter {
       as_.Li(reg, address);
   }
   void Exit(uint64_t pc, bool dispatch) {
+    ScopedEmissionCost cost(costs_, CodeCost::kDispatch);
     FoldHostFpFlags();
     const int64_t delta = static_cast<int64_t>(pc - region_.source_begin);
     if (delta >= -2048 && delta <= 2047)
@@ -959,6 +985,7 @@ class Emitter {
     as_.Jirl(A::zero, A::t0, 0);
   }
   void IndirectDispatch(bool is_return) {
+    ScopedEmissionCost cost(costs_, CodeCost::kDispatch);
     if (params_.allow_dispatch && config::kLinkJumpsBetweenRegions) {
       auto* pending = as_.MakeLabel();
       as_.LdBU(A::t0, A::s8, offsetof(ThreadState, pending_signals_status));
@@ -1126,6 +1153,7 @@ class Emitter {
   }
   void ParallelCopy(std::array<ValueLocation, kStateSlots> sources,
                     const std::array<ValueLocation, kStateSlots>& destinations) {
+    ScopedEmissionCost cost(costs_, CodeCost::kStateAccess);
     std::array<bool, kStateSlots> pending{};
     unsigned left = 0;
     for (unsigned s : kNativeSlots)
@@ -1171,8 +1199,15 @@ class Emitter {
   void EdgeExit(const Block& block, const Edge& edge, bool fallthrough = false) {
     const auto values = Locations(edge.arguments);
     if (edge.target == kInvalid) {
+      // An exit ending a block (not a side exit) is its own area.
+      const bool inline_exit = costs_.area() == CodeArea::kBody;
+      if (inline_exit) {
+        costs_.Area(CodeArea::kExit);
+        costs_.Piece();
+      }
       Materialize(values);
       Exit(edge.exit_pc, true);
+      if (inline_exit) costs_.Area(CodeArea::kBody);
       return;
     }
     // Every cycle contains a non-forward edge. Strictly forward edges visit
@@ -1180,6 +1215,7 @@ class Emitter {
     // TryUnifiedNative bounds that source to 64 words and admits no helpers.
     // Synchronous memory faults still use their exact pre-access snapshots.
     if (edge.exit_pc <= block.pc) {
+      ScopedEmissionCost poll(costs_, CodeCost::kDispatch);
       auto* pending = as_.MakeLabel();
       as_.LdBU(A::t0, A::s8, offsetof(ThreadState, pending_signals_status));
       as_.AddiD(A::t1, A::zero, kPendingSignalsPresent);
@@ -2404,6 +2440,7 @@ class Emitter {
   static constexpr R kFpcrFlag = A::s6;
   bool fpcr_flag_ = false;
   void SetFpcrFlag(R fpcr) {
+    ScopedEmissionCost cost(costs_, CodeCost::kFpEnvironment);
     // FPCR bits 24/25 (FZ/DN) rotate to 0/1, bits 0..2 (FIZ/AH/NEP) to 8..10.
     as_.RotriW(kFpcrFlag, fpcr, 24);
     as_.Andi(kFpcrFlag, kFpcrFlag, 0x703);
@@ -2807,6 +2844,7 @@ class Emitter {
   // Deferred Flags stay pending for the next consumer instead.
   void FoldHostFpFlags() {
     if (!lazy_fpsr_ || deferred_fpsr_) return;
+    ScopedEmissionCost cost(costs_, CodeCost::kFpEnvironment);
     A::Label* folded = nullptr;
     if (special_fallback_) {
       // A special FPCR (constant in lazy regions) sent every FP node down an
@@ -2848,6 +2886,7 @@ class Emitter {
   // FPCR settles first, so Flags never outlive the FPCR they were raised under.
   // The trampolines and the Lite backend use the same sequence. Uses t0/t1.
   void SettleHostFpFlags() {
+    ScopedEmissionCost cost(costs_, CodeCost::kFpEnvironment);
     auto* done = as_.MakeLabel();
     auto* clear = as_.MakeLabel();
     as_.Movfcsr2gr(A::t0);
@@ -2868,6 +2907,7 @@ class Emitter {
   }
   // t0 holds the canonical ARM FPCR; t0/t1 are dedicated scratch registers.
   void SetFpEnvironment(bool entering = false) {
+    ScopedEmissionCost cost(costs_, CodeCost::kFpEnvironment);
     as_.StW(A::t0, A::sp, FpBase() + 256);
     as_.BstrpickD(A::t0, A::t0, 23, 22);
     as_.SlliD(A::t0, A::t0, 1);
@@ -2895,6 +2935,7 @@ class Emitter {
   }
   void EnsureFpEnvironment(ValueId fpcr) {
     if (!hardware_fp_ || known_fpcr_ == fpcr) return;
+    ScopedEmissionCost cost(costs_, CodeCost::kFpEnvironment);
     auto* unchanged = as_.MakeLabel();
     Read(*plan_.locations[fpcr], A::t0);
     as_.LdWU(A::t1, A::sp, FpBase() + 256);
@@ -2904,6 +2945,7 @@ class Emitter {
   }
   void RestoreFpEnvironment() {
     if (!hardware_fp_) return;
+    ScopedEmissionCost cost(costs_, CodeCost::kFpEnvironment);
     as_.Vld(A::vr4, A::sp, FpBase() + 288);
     if (cache_fp_pair_) as_.Vld(A::vr5, A::sp, FpBase() + 304);
     // enable_chained_fp_mode: the guest rounding mode of the current FPCR
