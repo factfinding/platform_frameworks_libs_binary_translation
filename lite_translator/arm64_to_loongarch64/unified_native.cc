@@ -3,13 +3,16 @@
 #include "berberis/lite_translator/unified_native.h"
 
 #include <asm/hwcap.h>
+#include <asm/sigcontext.h>
 #include <sys/auxv.h>
+#include <sys/ucontext.h>
 
 #include <algorithm>
 #include <array>
 #include <atomic>
 #include <bit>
 #include <climits>
+#include <cstring>
 #include <map>
 #include <optional>
 #include <vector>
@@ -24,9 +27,11 @@
 #include "berberis/optimizing_translator/live_range_split.h"
 #include "berberis/optimizing_translator/machine_ir.h"
 #include "berberis/optimizing_translator/native_allocation.h"
+#include "berberis/optimizing_translator/recovery_table.h"
 #include "berberis/optimizing_translator/region_optimizer.h"
 #include "berberis/optimizing_translator/vector_crypto.h"
 #include "berberis/runtime_primitives/code_pool.h"
+#include "berberis/runtime_primitives/recovery_code.h"
 #include "berberis/runtime_primitives/translation_cache.h"
 
 namespace berberis {
@@ -704,6 +709,8 @@ class Emitter {
     settle_at_entry_ = deferred_fpsr_ && (ObservesFpsr(r) || WritesFpcr(r));
     lbt_arm_ = p.enable_lbt && (hwcap & HWCAP_LOONGARCH_LBT_ARM);
     lbt_x86_ = lbt_arm_ && (hwcap & HWCAP_LOONGARCH_LBT_X86);
+    data_recovery_ = p.enable_data_recovery;
+    if (data_recovery_) EnableDataRecovery();
   }
   void Run() {
     for (unsigned i = 0; i < region_.blocks.size(); ++i) labels_.push_back(as_.MakeLabel());
@@ -899,6 +906,7 @@ class Emitter {
       costs_.Piece();
       EmitFpBody(body);
     }
+    EmitFaultPoints();
     as_.Finalize();
     costs_.Finish();
     if (region_.entry_count > 1) {
@@ -1383,9 +1391,61 @@ class Emitter {
                                 {32, 32, frame_},
                                 /*verified=*/true);
     CHECK(record);
-    auto* label = as_.MakeLabel();
-    recoveries_.push_back({label, *record});
-    as_.SetRecoveryPoint(label);
+    FaultRecovery(*record);
+  }
+  // A recovery point that only a host fault at the next instruction reaches:
+  // a cold stub, or with enable_data_recovery possibly a record in the code
+  // object's table (EmitFaultPoints).
+  void FaultRecovery(const RecoveryRecord& record) {
+    if (!data_recovery_) {
+      auto* label = as_.MakeLabel();
+      recoveries_.push_back({label, record});
+      as_.SetRecoveryPoint(label);
+      return;
+    }
+    fault_points_.push_back({as_.pc(), record});
+  }
+  // enable_data_recovery: one fault-only point keeps its stub, which is
+  // smaller than a table, its link and the tail. More points get the table
+  // (optimizing_translator/recovery_table.h), whose recovery targets are the
+  // shared tail tagged with bit 0: the signal handler writes the guest state
+  // and sets s7 to the guest PC, and the tail finishes like Exit().
+  void EmitFaultPoints() {
+    if (fault_points_.empty()) return;
+    costs_.Area(CodeArea::kRecovery);
+    if (fault_points_.size() == 1) {
+      costs_.Piece();
+      const auto& point = fault_points_[0];
+      code_->AddRelocation(0, RelocationType::RelocRecoveryPoint, point.pc, as_.pc());
+      Materialize(point.record.slots);
+      Exit(point.record.guest_pc, false);
+      return;
+    }
+    std::vector<RecoveryTableEntry> entries;
+    entries.reserve(fault_points_.size());
+    for (const auto& point : fault_points_)
+      entries.push_back({point.pc,
+                         static_cast<int64_t>(point.record.guest_pc - region_.source_begin),
+                         point.record.slots});
+    std::vector<uint8_t> table;
+    CHECK(EncodeRecoveryTable(entries, {32, 32, frame_}, &table));
+    costs_.Piece();
+    const uint32_t table_offset = as_.pc();
+    as_.EmitSequence(table.data(), table.size());
+    while (as_.pc() % 4) as_.Emit8(0);
+    as_.Emit32(table_offset);
+    as_.Emit32(table.size());
+    as_.Emit32(as_.pc() + 4);
+    const uint32_t tail = as_.pc();
+    for (const auto& point : fault_points_)
+      code_->AddRelocation(0, RelocationType::RelocRecoveryPoint, point.pc, tail | 1);
+    ScopedEmissionCost cost(costs_, CodeCost::kDispatch);
+    FoldHostFpFlags();
+    RestoreFpEnvironment();
+    if (frame_) as_.AddiD(A::sp, A::sp, frame_);
+    Reference(
+        A::t0, kEntryExitGeneratedCode, CodeReferenceKind::kHostAddress, kEntryExitGeneratedCode);
+    as_.Jirl(A::zero, A::t0, 0);
   }
   void VectorMemory(const Node& n, const std::optional<ValueLocation>& output) {
     const R address = Input(n.inputs[0], A::t0);
@@ -4837,9 +4897,7 @@ class Emitter {
                                   {32, 32, frame_},
                                   /*verified=*/true);
       CHECK(record);
-      auto* label = as_.MakeLabel();
-      recoveries_.push_back({label, *record});
-      as_.SetRecoveryPoint(label);
+      FaultRecovery(*record);
       if (n.op == Op::kLoad) {
         // t1 is disjoint from address t0 and all allocated values.
         dst = output && output->kind == LocationKind::kGpr ? Physical(output->index) : A::t1;
@@ -5151,6 +5209,14 @@ class Emitter {
   bool hardware_subtract_ = false;
   std::vector<A::Label*> labels_;
   std::vector<Recovery> recoveries_;
+  bool data_recovery_ = false;
+  // enable_data_recovery: the fault-only recovery points, as host offset of
+  // the access and its record (EmitFaultPoints).
+  struct FaultPoint {
+    uint32_t pc;
+    RecoveryRecord record;
+  };
+  std::vector<FaultPoint> fault_points_;
   struct SideExit {
     A::Label* label;
     unsigned block, edge;
@@ -5585,5 +5651,88 @@ std::tuple<bool, GuestAddr> TryUnifiedNative(GuestAddr start,
   for (const auto& callee : callees)
     p.inlined_code->push_back({callee.pc, callee.pc + callee.words.size() * 4});
   return {true, start + words.size() * 4};
+}
+
+namespace {
+unsigned HomeBytes(unsigned slot) {
+  if (slot == kFpcrSlot || slot == kFpsrSlot) return 4;
+  if (slot == kNzcvSlot) return 2;
+  return SlotType(slot) == Type::kV128 ? 16 : 8;
+}
+
+// The host signal handler's half of a data-driven recovery point: what the
+// cold stub did with Materialize() and Exit(). Reads every guest slot from
+// where the record says the region keeps it in the interrupted context, then
+// writes them all to their ThreadState homes (sources first, like the stub's
+// parallel copy), and advances s7, which holds the code's guest base, to the
+// guest PC. The tail resumes with FP environment restoration and the exit.
+uintptr_t RecoverFromTable(uintptr_t tail, uintptr_t fault, void* context, ThreadState* state) {
+  RecoveryTableEntry entry;
+  if (!state || !LookupRecoveryAtTail(tail, fault, &entry)) return 0;
+  auto& machine = static_cast<ucontext_t*>(context)->uc_mcontext;
+  if (machine.sc_regs[31] != reinterpret_cast<uintptr_t>(state)) return 0;  // s8
+  // Vector registers: the low 128 bits from the LASX or LSX context, only the
+  // low 64 from an FPU-only one. The kernel ends the list with a zero magic.
+  const uint8_t* vectors = nullptr;
+  unsigned stride = 0;
+  const auto* block = reinterpret_cast<const uint8_t*>(machine.sc_extcontext);
+  for (unsigned i = 0; i < 16; ++i) {
+    sctx_info info;
+    memcpy(&info, block, sizeof(info));
+    if (!info.magic || info.size < sizeof(info)) break;
+    const uint8_t* data = block + sizeof(info);
+    if (info.magic == LASX_CTX_MAGIC) {
+      vectors = data;
+      stride = 4;
+    } else if (info.magic == LSX_CTX_MAGIC && stride < 4) {
+      vectors = data;
+      stride = 2;
+    } else if (info.magic == FPU_CTX_MAGIC && !stride) {
+      vectors = data;
+      stride = 1;
+    }
+    block += info.size;
+  }
+  std::array<Bits, kStateSlots> values;
+  const auto* homes = reinterpret_cast<uint8_t*>(state);
+  for (unsigned slot = 0; slot < kStateSlots; ++slot) {
+    const auto& loc = entry.slots[slot];
+    const bool vector = loc.type == Type::kV128;
+    Bits value{};
+    switch (loc.kind) {
+      case LocationKind::kHome:
+        memcpy(&value, homes + Home(loc.index), HomeBytes(loc.index));
+        break;
+      case LocationKind::kGpr:
+        value.low = machine.sc_regs[loc.index];
+        break;
+      case LocationKind::kVector:
+        if (!vectors || (vector && stride < 2)) return 0;
+        memcpy(&value, vectors + loc.index * stride * 8, vector ? 16 : 8);
+        break;
+      case LocationKind::kSpill:
+        memcpy(
+            &value, reinterpret_cast<const void*>(machine.sc_regs[3] + loc.index), vector ? 16 : 8);
+        break;
+      case LocationKind::kConstant:
+        value = loc.constant;
+        break;
+    }
+    if (!vector) value.high = 0;
+    values[slot] = value;
+  }
+  for (unsigned slot = 0; slot < kStateSlots; ++slot)
+    memcpy(reinterpret_cast<uint8_t*>(state) + Home(slot), &values[slot], HomeBytes(slot));
+  machine.sc_regs[30] += entry.guest_offset;  // s7
+  return tail;
+}
+}  // namespace
+
+void EnableDataRecovery() {
+  SetDataRecoveryHandler(&RecoverFromTable);
+}
+
+bool ValidDataRecoveryTail(std::span<const uint8_t> code, uint32_t tail_offset) {
+  return ValidateRecoveryTail(code, tail_offset);
 }
 }  // namespace berberis

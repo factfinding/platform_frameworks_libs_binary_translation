@@ -16,6 +16,7 @@
 
 #include "berberis/runtime_primitives/recovery_code.h"
 
+#include <atomic>
 #include <cstdint>
 #include <initializer_list>
 #include <utility>
@@ -32,6 +33,8 @@ namespace {
 
 ForeverMap<uintptr_t, uintptr_t> g_recovery_map;
 bool g_recovery_map_initialized_ = false;
+std::atomic<DataRecoveryHandler> g_data_recovery_handler{nullptr};
+static_assert(std::atomic<DataRecoveryHandler>::is_always_lock_free);
 
 uintptr_t FindExtraRecoveryCodeUnsafe(uintptr_t fault_addr) {
   CHECK(g_recovery_map_initialized_);
@@ -79,6 +82,19 @@ uintptr_t FindRecoveryCode(uintptr_t fault_addr, ThreadState* state) {
     TRACE("found recovery address outside of code pool");
   }
   return recovery_addr;
+}
+
+void SetDataRecoveryHandler(DataRecoveryHandler handler) {
+  g_data_recovery_handler.store(handler, std::memory_order_release);
+}
+
+uintptr_t ResolveRecovery(uintptr_t recovery_addr,
+                          uintptr_t fault_addr,
+                          void* ucontext,
+                          ThreadState* state) {
+  if (!(recovery_addr & 1)) return recovery_addr;
+  auto* handler = g_data_recovery_handler.load(std::memory_order_acquire);
+  return handler ? handler(recovery_addr & ~uintptr_t{1}, fault_addr, ucontext, state) : 0;
 }
 
 }  // namespace berberis

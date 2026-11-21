@@ -178,6 +178,7 @@ cc_test {
         "unified_lifecycle_test.cc",
         ":berberis_arm64_ucontext_layout_test_srcs",
         "recovery_map_test.cc",
+        "recovery_table_test.cc",
         "fp_ir_writeback_loongarch64_test.cc",
         "memory_ir_loongarch64_test.cc",
         "guest_fork_loongarch64_test.cc",

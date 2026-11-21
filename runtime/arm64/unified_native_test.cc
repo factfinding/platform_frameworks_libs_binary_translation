@@ -24,6 +24,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <ctime>
+#include <optional>
 #include <thread>
 #include <tuple>
 #include <vector>
@@ -67,6 +68,12 @@ void Compare(const CPUState& a, const CPUState& b) {
   EXPECT_TRUE(a.reservation_value == b.reservation_value);
   for (unsigned i = 0; i < 32; ++i) EXPECT_TRUE(a.v[i] == b.v[i]) << i;
 }
+// berberis.data_recovery under test: BERBERIS_TEST_DATA_RECOVERY, unless a
+// test sets it.
+std::optional<bool> g_data_recovery;
+bool TestDataRecovery() {
+  return g_data_recovery.value_or(getenv("BERBERIS_TEST_DATA_RECOVERY") != nullptr);
+}
 void Compile(const std::vector<uint32_t>& words,
              MachineCode& code,
              TranslationMetrics& m,
@@ -75,6 +82,7 @@ void Compile(const std::vector<uint32_t>& words,
              bool spans = true) {
   InitHostEntries();
   LiteTranslateParams p;
+  p.enable_data_recovery = TestDataRecovery();
   p.allow_dispatch = false;
   p.enable_integer_ir = true;
   p.enable_unified_native = true;
@@ -1790,10 +1798,92 @@ thread_local ThreadState* active;
 volatile sig_atomic_t fault_seen = 0;
 void Fault(int sig, siginfo_t*, void* context) {
   auto* uc = static_cast<ucontext_t*>(context);
-  auto recovery = FindRecoveryCode(uc->uc_mcontext.sc_pc, active);
+  const uintptr_t pc = uc->uc_mcontext.sc_pc;
+  // A data-driven target (berberis.data_recovery) restores the state here.
+  auto recovery = ResolveRecovery(FindRecoveryCode(pc, active), pc, uc, active);
   if (!recovery) _exit(128 + sig);
   fault_seen = 1;
   uc->uc_mcontext.sc_pc = recovery;
+}
+// berberis.data_recovery: the signal handler applies a record of the code's
+// table instead of running a cold stub. Both must leave the same guest state,
+// with values in host registers, spills, vector registers and flags, also
+// after FP work that owns the host FP environment; the table needs less code.
+TEST(UnifiedNativeTest, DataRecoveryMatchesStubRecovery) {
+  void* bad = mmap(nullptr, 4096, PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+  ASSERT_NE(bad, MAP_FAILED);
+  struct sigaction action{}, previous{};
+  action.sa_sigaction = Fault;
+  action.sa_flags = SA_SIGINFO;
+  sigemptyset(&action.sa_mask);
+  ASSERT_EQ(sigaction(SIGSEGV, &action, &previous), 0);
+  // The words, and the code size with the table against the stubs: one
+  // fault-only point keeps its stub (kSame); more share a table (kSmaller). A
+  // Q load is one access or two, depending on the host's unaligned support.
+  enum Size { kSame, kSmaller, kAny };
+  const std::vector<std::pair<std::vector<uint32_t>, Size>> programs{
+      {Pressure(true), kSame},
+      {{
+           0x4ee18400,  // add v0.2d, v0.2d, v1.2d
+           0x4ee28421,  // add v1.2d, v1.2d, v2.2d
+           0xb1000463,  // adds x3, x3, #1
+           0x3dc00384,  // ldr q4, [x28] (faults)
+           0x4ee18405,  // add v5.2d, v0.2d, v1.2d
+           0x8b030005,  // add x5, x0, x3
+       },
+       kAny},
+      {{
+           0x1e612800,  // fadd d0, d0, d1
+           0xb1000463,  // adds x3, x3, #1
+           0x91000421,  // add x1, x1, #1
+           0xf9400380,  // ldr x0, [x28] (faults)
+           0x8b030021,  // add x1, x1, x3
+           0x1e612800,  // fadd d0, d0, d1
+       },
+       kSame},
+      {{
+           0x91000442,  // add x2, x2, #1
+           0xb1000463,  // adds x3, x3, #1
+           0xf9400380,  // ldr x0, [x28] (faults)
+           0xf9400781,  // ldr x1, [x28, #8]
+           0xf9000b82,  // str x2, [x28, #16]
+           0x3dc00b84,  // ldr q4, [x28, #32]
+           0x8b010005,  // add x5, x0, x1
+       },
+       kSmaller},
+  };
+  for (const auto& [words, size] : programs) {
+    SCOPED_TRACE(words.size());
+    CPUState results[2];
+    uint32_t sizes[2];
+    for (bool data : {false, true}) {
+      g_data_recovery = data;
+      MachineCode code;
+      TranslationMetrics m;
+      Compile(words, code, m);
+      sizes[data] = code.install_size();
+      auto installed = GetDefaultCodePoolInstance()->Add(&code);
+      ASSERT_NE(installed, kNullHostCodeAddr);
+      ThreadState state{};
+      for (unsigned r = 0; r < 31; ++r) state.cpu.x[r] = 0x1000 + 3 * r;
+      state.cpu.x[28] = ToGuestAddr(bad);
+      state.cpu.flags = 9;
+      for (unsigned v = 0; v < 32; ++v)
+        state.cpu.v[v] = (__uint128_t{0x0102030405060708u + v} << 64) | (0x1111 * (v + 1));
+      active = &state;
+      fault_seen = 0;
+      ExecuteNative(installed, words, state);
+      EXPECT_EQ(fault_seen, 1);
+      results[data] = state.cpu;
+    }
+    g_data_recovery.reset();
+    Compare(results[0], results[1]);
+    if (size == kSmaller) EXPECT_LT(sizes[1], sizes[0]);
+    if (size == kSame) EXPECT_EQ(sizes[1], sizes[0]);
+  }
+  ASSERT_EQ(sigaction(SIGSEGV, &previous, nullptr), 0);
+  active = nullptr;
+  ASSERT_EQ(munmap(bad, 4096), 0);
 }
 TEST(UnifiedNativeTest, RealPageFaultUsesProductionRecoveryLookupAndActivationSpills) {
   void* bad = mmap(nullptr, 4096, PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);

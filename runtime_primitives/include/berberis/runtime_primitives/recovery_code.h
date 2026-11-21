@@ -31,6 +31,25 @@ void InitExtraRecoveryCodeUnsafe(
 
 uintptr_t FindRecoveryCode(uintptr_t fault_addr, ThreadState* state);
 
+// berberis.data_recovery: a recovery address with bit 0 set is the shared
+// recovery tail of a code object whose recovery records are data. The handler
+// applies the record for `fault_addr` from the interrupted host context
+// (`ucontext`) to `state` and returns the tail to resume at, or 0 if it has
+// no record. Async-signal-safe.
+using DataRecoveryHandler = uintptr_t (*)(uintptr_t tail,
+                                          uintptr_t fault_addr,
+                                          void* ucontext,
+                                          ThreadState* state);
+void SetDataRecoveryHandler(DataRecoveryHandler handler);
+
+// What a signal handler resumes at for `recovery_addr` (from FindRecoveryCode)
+// after a fault at `fault_addr`: the address itself, or for a data-driven tail
+// the result of the registered handler (0 if none is registered or it failed).
+uintptr_t ResolveRecovery(uintptr_t recovery_addr,
+                          uintptr_t fault_addr,
+                          void* ucontext,
+                          ThreadState* state);
+
 }  // namespace berberis
 
 #endif  // BERBERIS_RUNTIME_PRIMITIVES_RECOVERY_CODE_H_

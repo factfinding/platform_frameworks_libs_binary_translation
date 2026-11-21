@@ -16,6 +16,7 @@
 
 #include "berberis/guest_os_primitives/guest_map_shadow.h"
 #include "berberis/lite_translator/shared_fp_helper.h"
+#include "berberis/lite_translator/unified_native.h"
 #include "berberis/runtime_primitives/code_pool.h"
 #include "berberis/runtime_primitives/hot_profile.h"
 #include "berberis/runtime_primitives/source_identity.h"
@@ -273,8 +274,13 @@ bool MappedAotImage::Lookup(uint64_t file_offset,
     }
     values.push_back(value);
   }
-  for (auto r : recovery)
-    if ((r.fault | r.target) % 4 || r.fault >= u.code_size || r.target >= u.code_size) return false;
+  // Bit 0 of a target marks a data-driven recovery tail (berberis.data_recovery).
+  bool data_recovery = false;
+  for (auto r : recovery) {
+    const uint32_t target = r.target & ~1u;
+    if ((r.fault | target) % 4 || r.fault >= u.code_size || target >= u.code_size) return false;
+    data_recovery |= r.target & 1;
+  }
   if (!p.maps.contains(u.chunk)) {
     const uint64_t size = c.code_bytes + c.binding_bytes;
     void* reservation = mmap(nullptr, size, PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
@@ -303,6 +309,17 @@ bool MappedAotImage::Lookup(uint64_t file_offset,
   }
   auto* base = p.maps.at(u.chunk);
   if (!p.bound.contains(number)) {
+    if (data_recovery) {
+      // The signal handler reads the link and table of each tail unchecked.
+      const std::span code(base + u.code_offset, u.code_size);
+      uint32_t checked = 0;
+      for (auto r : recovery) {
+        if (!(r.target & 1) || r.target == checked) continue;
+        if (!ValidDataRecoveryTail(code, r.target & ~1u)) return false;
+        checked = r.target;
+      }
+      EnableDataRecovery();
+    }
     memcpy(base + c.code_bytes + u.binding_offset, values.data(), values.size() * 8);
     auto* pool = GetDefaultCodePoolInstance();
     for (auto r : recovery)

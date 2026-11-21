@@ -18,6 +18,7 @@
 #include "berberis/guest_state/guest_state.h"
 #include "berberis/lite_translator/unified_native.h"
 #include "berberis/runtime_primitives/code_pool.h"
+#include "berberis/runtime_primitives/recovery_code.h"
 #include "berberis/runtime_primitives/translation_cache.h"
 #include "format.h"
 #include "gtest/gtest.h"
@@ -66,6 +67,7 @@ class MappedAotTest : public ::testing::Test {
     if (const char* fp_classes = getenv("BERBERIS_TEST_FP_CLASS_ANALYSIS"))
       params_.enable_fp_class_analysis = strcmp(fp_classes, "0") != 0;
     params_.enable_live_range_splitting = getenv("BERBERIS_TEST_LIVE_RANGE_SPLITTING") != nullptr;
+    params_.enable_data_recovery = getenv("BERBERIS_TEST_DATA_RECOVERY") != nullptr;
     if (const char* shared = getenv("BERBERIS_TEST_SHARED_FP_HELPERS")) {
       params_.enable_shared_fp_helpers = strcmp(shared, "0") != 0;
       params_.enable_fp_helper_cost_model = false;
@@ -386,7 +388,11 @@ void AotRecover(int sig, siginfo_t*, void* context) {
   auto* uc = static_cast<ucontext_t*>(context);
   if (uc->uc_mcontext.sc_pc != aot_fault) _exit(128 + sig);
   aot_fault_seen = 1;
-  uc->uc_mcontext.sc_pc = aot_recovery;
+  // A data-driven target (berberis.data_recovery) restores the state here;
+  // generated code keeps the ThreadState in s8.
+  uc->uc_mcontext.sc_pc = ResolveRecovery(
+      aot_recovery, aot_fault, uc, reinterpret_cast<ThreadState*>(uc->uc_mcontext.sc_regs[31]));
+  if (!uc->uc_mcontext.sc_pc) _exit(128 + sig);
 }
 TEST_F(MappedAotTest, FaultSnapshotRestoresDeferredStateFromMappedCode) {
   uint32_t words[]{0x91000400, 0x91000800, 0x4e218400, 0x4e218400, 0xf9400142, 0xd65f03c0};
@@ -1682,6 +1688,7 @@ TEST(AotCrossExecTest, Child) {
   if (const char* fp_classes = getenv("BERBERIS_TEST_FP_CLASS_ANALYSIS"))
     params.enable_fp_class_analysis = strcmp(fp_classes, "0") != 0;
   params.enable_live_range_splitting = getenv("BERBERIS_TEST_LIVE_RANGE_SPLITTING") != nullptr;
+  params.enable_data_recovery = getenv("BERBERIS_TEST_DATA_RECOVERY") != nullptr;
   if (const char* shared = getenv("BERBERIS_TEST_SHARED_FP_HELPERS")) {
     params.enable_shared_fp_helpers = strcmp(shared, "0") != 0;
     params.enable_fp_helper_cost_model = false;

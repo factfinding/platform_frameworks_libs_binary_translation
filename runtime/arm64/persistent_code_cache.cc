@@ -47,6 +47,7 @@
 #include "berberis/lite_translator/lite_codegen_options.h"
 #include "berberis/lite_translator/lite_translate_region.h"
 #include "berberis/lite_translator/shared_fp_helper.h"
+#include "berberis/lite_translator/unified_native.h"
 #include "berberis/runtime_primitives/hot_profile.h"
 #include "berberis/runtime_primitives/mapped_aot.h"
 #include "berberis/runtime_primitives/source_identity.h"
@@ -340,7 +341,11 @@ bool Decode(const Bytes& data, Record& out) {
   out.recovery.reserve(count);
   for (size_t i = 0; i < count; ++i) {
     uint64_t pc = r.Number(), target = r.Number();
-    if (!r.ok || pc % 4 || target % 4 || pc >= out.code.size() || target >= out.code.size())
+    // Bit 0 marks a data-driven recovery tail (berberis.data_recovery), whose
+    // link and table the signal handler reads unchecked.
+    const uint64_t tail = target & ~uint64_t{1};
+    if (!r.ok || pc % 4 || tail % 4 || pc >= out.code.size() || tail >= out.code.size() ||
+        ((target & 1) && !ValidDataRecoveryTail(out.code, static_cast<uint32_t>(tail))))
       return false;
     out.recovery.emplace_back(pc, target);
   }
@@ -2021,8 +2026,10 @@ PersistentCodeLoadResult PersistentCodeCache::LoadWithStatus(const PersistentCod
     *params.counter_location = 0;
   }
   code->AddSequence(rebound.data(), rebound.size());
-  for (auto [pc, target] : record->recovery)
+  for (auto [pc, target] : record->recovery) {
+    if (target & 1) EnableDataRecovery();
     code->AddRelocation(0, RelocationType::RelocRecoveryPoint, pc, target);
+  }
   for (const auto& entry : record->entries) code->AddEntryPoint(entry);
   *guest_size = record->guest_size;
   {

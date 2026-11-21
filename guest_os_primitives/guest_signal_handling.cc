@@ -227,6 +227,16 @@ void HandleHostSignal(int sig, siginfo_t* info, void* context) {
             "Imprecise context at recovery, only guest pc is in sync."
             " Other registers may be stale.");
       }
+      // berberis.data_recovery: a tagged target restores the guest state from
+      // the code's recovery table here, then resumes at the shared tail.
+      if (recovery_addr & 1) {
+        const uintptr_t tail = recovery_addr;
+        recovery_addr = ResolveRecovery(tail, addr, ucontext, thread->state());
+        if (!recovery_addr)
+          FATAL("no data-driven recovery record for host pc %p (tail %p)",
+                bit_cast<void*>(addr),
+                bit_cast<void*>(tail));
+      }
       SetHostRegIP(ucontext, recovery_addr);
       TRACE("guest signal handler suspended, run recovery for host pc %p at host pc %p",
             bit_cast<void*>(addr),
@@ -633,6 +643,14 @@ void HandleFaultForRecovery(int sig, siginfo_t* info, void* context) {
   if (thread) {
     uintptr_t recovery = FindRecoveryCode(fault_pc, thread->state());
     if (recovery) {
+      if (recovery & 1) {
+        const uintptr_t tail = recovery;
+        recovery = ResolveRecovery(tail, fault_pc, ucontext, thread->state());
+        if (!recovery)
+          FATAL("no data-driven recovery record for host pc %p (tail %p)",
+                bit_cast<void*>(fault_pc),
+                bit_cast<void*>(tail));
+      }
       SetHostRegIP(ucontext, recovery);
 
       // Queue the signal for guest delivery. On real hardware, a SIGSEGV

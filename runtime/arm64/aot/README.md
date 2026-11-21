@@ -30,7 +30,10 @@ instruction lowering. It does not contain Apple code or depend on Rosetta.
   window directly from the file as RX, with a separate private anonymous RW
   binding table. The kernel can reclaim clean code pages. Binding and recovery
   registration happen only for requested units. The anonymous JIT code pool is
-  not charged or populated with copies of AOT machine code.
+  not charged or populated with copies of AOT machine code. With
+  `berberis.data_recovery`, a recovery target with bit 0 set is the unit's
+  shared recovery tail, whose table the signal handler reads; the loader checks
+  its link and table header first (`optimizing_translator/recovery_table.h`).
 - `runtime.cc` resolves file-backed executable PCs, validates the entire source
   dependency window and returns a code piece through the existing translation
   ownership/invalidation/publication protocol. Misses leave the JIT path intact.

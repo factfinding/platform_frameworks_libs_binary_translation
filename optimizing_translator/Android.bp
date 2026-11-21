@@ -19,6 +19,7 @@ cc_library_static {
         "live_range_split.cc",
         "native_allocation.cc",
         "recovery_map.cc",
+        "recovery_table.cc",
     ],
     export_include_dirs: ["include"],
     header_libs: ["libberberis_decoder_arm64_headers"],

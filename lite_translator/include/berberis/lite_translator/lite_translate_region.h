@@ -221,6 +221,13 @@ struct LiteTranslateParams {
   // function-level units (unit_entries) bounded by .eh_frame_hdr, written in
   // the v2 artifact format with an entry table; consumers look up any entry.
   bool enable_aot_function_units = false;
+  // berberis.data_recovery: a memory access of the unified native backend
+  // recovers from a fault through its code object's recovery table, which the
+  // host signal handler applies (optimizing_translator/recovery_table.h),
+  // instead of a cold stub per access that writes the guest state back. Stubs
+  // remain where generated code itself branches to the recovery (alignment
+  // checks, atomics, exclusive stores).
+  bool enable_data_recovery = false;
   // Not serialized. Receives the [begin, end) guest ranges that were inlined;
   // the caller publishes them as code dependencies of the translation, so
   // invalidating them also invalidates it. Set only on the foreground JIT

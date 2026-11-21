@@ -118,6 +118,7 @@ bool g_native_ucvtf64_enabled = false;
 bool g_native_fp_vconvert_enabled = false;
 bool g_wide_hot_regions_enabled = false;
 bool g_aot_function_units_enabled = false;
+bool g_data_recovery_enabled = false;
 bool g_fast_estimate = false;
 bool g_memory_ir_enabled = true;
 bool g_address_folding_enabled = true;
@@ -554,6 +555,11 @@ void UpdateIntegerIRMode() {
   const char* function_units = function_units_config.get();
   g_aot_function_units_enabled =
       g_unified_native_enabled && function_units && strcmp(function_units, "1") == 0;
+  // Same conditions as SystemCompileParams(): the consumer's key must match.
+  static ConfigStr data_recovery_config("BERBERIS_DATA_RECOVERY", "berberis.data_recovery");
+  const char* data_recovery = data_recovery_config.get();
+  g_data_recovery_enabled =
+      g_unified_native_enabled && data_recovery && strcmp(data_recovery, "1") == 0;
   // berberis.fast_estimate: inexact like fz_ignore and fast_nan, with the same
   // default (unset or empty means on) and per-app lookup.
   static ConfigStr estimate_config("BERBERIS_FAST_ESTIMATE", "berberis.fast_estimate");
@@ -644,6 +650,7 @@ LiteTranslateParams OptimizedCodegenParams() {
   params.enable_native_fp_vconvert = g_native_fp_vconvert_enabled;
   params.enable_wide_hot_regions = g_wide_hot_regions_enabled;
   params.enable_aot_function_units = g_aot_function_units_enabled;
+  params.enable_data_recovery = g_data_recovery_enabled;
   params.enable_fast_estimate = g_fast_estimate;
   params.enable_memory_ir = g_memory_ir_enabled;
   params.enable_address_folding = g_address_folding_enabled;

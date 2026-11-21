@@ -126,6 +126,8 @@ LiteTranslateParams SystemCompileParams() {
   p.enable_native_fp_vconvert =
       p.enable_native_fp &&
       enabled("BERBERIS_NATIVE_FP_VCONVERT", "berberis.native_fp_vconvert", false);
+  p.enable_data_recovery =
+      p.enable_unified_native && enabled("BERBERIS_DATA_RECOVERY", "berberis.data_recovery", false);
   {
     ConfigStr config("BERBERIS_FAST_ESTIMATE", "berberis.fast_estimate");
     const char* value = config.get();
