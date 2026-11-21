@@ -9,6 +9,7 @@
 #include <array>
 #include <atomic>
 #include <bit>
+#include <climits>
 #include <map>
 #include <optional>
 #include <vector>
@@ -3040,24 +3041,56 @@ class Emitter {
                  Reference(reg, address, CodeReferenceKind::kHostAddress, address);
                });
   }
+  // Whether a value of `block` defined before `n` lives in register `reg` past
+  // `n` (or at it, with `include_current`). The per-block index is built on
+  // the first query: scanning every value of the region per query made the
+  // cold paths of a large function-level unit quadratic (libijkffext.so).
   bool PreserveRegister(unsigned reg,
                         Type type,
                         const Node& n,
                         const Block& block,
                         bool include_current) const {
     const int point = &n - block.nodes.data();
+    if (register_lives_.empty()) BuildRegisterLives();
+    const auto& lives = register_lives_[&block - region_.blocks.data()];
+    auto found = lives.find({type, reg});
+    if (found == lives.end()) return false;
+    const auto& definitions = found->second.definitions;
+    const auto before = std::lower_bound(definitions.begin(), definitions.end(), point);
+    if (before == definitions.begin()) return false;
+    const int last_use = found->second.last_use[before - definitions.begin() - 1];
+    return include_current ? last_use >= point : last_use > point;
+  }
+  // For each block and (type, register): the definitions of the values held
+  // there in ascending order, with the running maximum of their last uses.
+  struct RegisterLives {
+    std::vector<int32_t> definitions;
+    std::vector<int> last_use;
+  };
+  void BuildRegisterLives() const {
+    std::vector<std::map<std::pair<Type, unsigned>, std::vector<std::pair<int32_t, int>>>> values(
+        region_.blocks.size());
     for (ValueId id = 0; id < region_.values.size(); ++id) {
       const auto& value = region_.values[id];
-      if (value.type != type || &region_.blocks[value.block] != &block ||
-          value.definition >= point || !plan_.locations[id])
-        continue;
+      if (!plan_.locations[id]) continue;
       const auto& loc = *plan_.locations[id];
-      if (loc.index == reg &&
-          loc.kind == (type == Type::kV128 ? LocationKind::kVector : LocationKind::kGpr) &&
-          (include_current ? plan_.last_use[id] >= point : plan_.last_use[id] > point))
-        return true;
+      if (loc.kind != (value.type == Type::kV128 ? LocationKind::kVector : LocationKind::kGpr))
+        continue;
+      values[value.block][{value.type, unsigned(loc.index)}].push_back(
+          {value.definition, plan_.last_use[id]});
     }
-    return false;
+    register_lives_.resize(region_.blocks.size());
+    for (size_t b = 0; b < values.size(); ++b)
+      for (auto& [key, list] : values[b]) {
+        std::sort(list.begin(), list.end());
+        auto& lives = register_lives_[b][key];
+        int last_use = INT_MIN;
+        for (const auto& [definition, use] : list) {
+          last_use = std::max(last_use, use);
+          lives.definitions.push_back(definition);
+          lives.last_use.push_back(last_use);
+        }
+      }
   }
   // A non-faulting scalar fast path owns only dedicated scratch registers.
   // Normal finite operands and a result safely above the subnormal boundary
@@ -5106,6 +5139,8 @@ class Emitter {
   A as_;
   EmissionCostTracker costs_;
   uint32_t frame_;
+  // PreserveRegister's index per block, empty until its first query.
+  mutable std::vector<std::map<std::pair<Type, unsigned>, RegisterLives>> register_lives_;
   bool lbt_arm_ = false, lbt_x86_ = false;
   bool memory_ordered_ = false;
   bool cache_fp_pair_ = false;
