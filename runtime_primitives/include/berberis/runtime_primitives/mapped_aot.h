@@ -39,6 +39,9 @@ struct AotBuildOptions {
   // berberis.aot_profile_units), only the functions that contain them.
   uint64_t complete_function_bytes = kAotCompleteFunctionBytes;
   std::vector<uint64_t> profile_offsets;
+  // Version 2: threads compiling function windows (berberis.aot_compile_threads
+  // in the system worker). The artifact is the same for any count.
+  unsigned compile_threads = 1;
 };
 struct AotBuildStats {
   uint64_t units = 0, rejected = 0, code_bytes = 0, chunks = 0, file_bytes = 0;

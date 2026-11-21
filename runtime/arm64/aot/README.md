@@ -290,9 +290,19 @@ narrows that work and survives library updates:
   they are cleared. Consumer lookups follow the same policy.
 - `workers N` (1–4, default 1) runs N system compilers at once. Each compiles
   one source (an ELF or an APK slice), so an application's libraries compile
-  side by side; one large library still takes its own time. Compilers only use
-  idle CPU but share SMT siblings, caches and memory bandwidth with
-  applications. Lowering the count lets running compilers finish.
+  side by side. Compilers only use idle CPU but share SMT siblings, caches and
+  memory bandwidth with applications. Lowering the count lets running
+  compilers finish.
+- Within one version 2 compile, `berberis.aot_compile_threads` (1–8, default
+  4; read by each system worker) threads compile the function windows, so one
+  large library no longer takes a single CPU's time. The windows are planned
+  first (they depend only on the function table and static branch targets),
+  then compiled in batches of 64 whose units are appended in window order.
+  Every window of a batch starts from the shared FP helper plan of the batches
+  before it, and their additions join it in window order, so the artifact is
+  the same for any thread count. The threads inherit the worker's idle
+  scheduling, and its `RLIMIT_CPU` budget counts them all. Private compiles
+  stay single-threaded to bound memory.
 
 `Operation::kControl` accepts one command line through a pipe from root, system
 or shell and replies with a JSON document in a memfd. `berberis_aot ctl` is the

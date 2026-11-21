@@ -5,10 +5,12 @@
 #include <unistd.h>
 
 #include <algorithm>
+#include <atomic>
 #include <cstring>
 #include <map>
 #include <optional>
 #include <set>
+#include <thread>
 
 #include "berberis/lite_translator/shared_fp_helper.h"
 #include "format.h"
@@ -388,9 +390,9 @@ bool BuildMappedAot(int source_fd,
   };
   std::set<uint64_t> visited;
   uint64_t polled = 0;
-  auto cancelled = [&] {
+  auto cancelled = [&](bool now = false) {
     // A unit takes about a millisecond; checking every 16 bounds the delay.
-    if (options.cancel_fd < 0 || ++polled % 16) return false;
+    if (options.cancel_fd < 0 || (!now && ++polled % 16)) return false;
     pollfd cancel{options.cancel_fd, POLLIN, 0};
     return poll(&cancel, 1, 0) > 0;
   };
@@ -445,7 +447,14 @@ bool BuildMappedAot(int source_fd,
         if (offset >= options.source_range.offset)
           if (auto pc = elf.Address(offset - options.source_range.offset)) elf.Seed(*pc);
     }
-    std::map<uint64_t, uint64_t> compiled;  // Function windows done: start -> end.
+    // Plan every function window first. A window depends only on the function
+    // table, the windows planned before it and their statically decoded
+    // successors, never on compiled code, so this is the sequential order.
+    struct Window {
+      uint64_t start, end, offset;
+    };
+    std::vector<Window> windows;
+    std::map<uint64_t, uint64_t> compiled;  // Function windows planned: start -> end.
     auto inside = [&](uint64_t pc) {
       auto it = compiled.upper_bound(pc);
       return it != compiled.begin() && pc < std::prev(it)->second;
@@ -465,26 +474,71 @@ bool BuildMappedAot(int source_fd,
         end = std::min<uint64_t>(*next, start + (remaining & ~uint64_t{3}));
       else
         end = start + std::min<uint64_t>(remaining & ~uint64_t{3}, options.region_bytes);
-      // Never into a window compiled before.
+      // Never into a window planned before.
       if (auto later = compiled.upper_bound(start); later != compiled.end())
         end = std::min(end, later->first);
       if (end <= start) continue;
       compiled[start] = end;
-      auto local = params;
-      local.source = GuestCodeView{start, std::span(input).subspan(offset, end - start)};
-      local.symbolic_references = true;
-      local.diagnostics = options.diagnostics;
-      FunctionUnitStats unit_stats;
-      auto units_of_function = CompileFunctionUnits(start, end, local, &unit_stats);
-      if (units_of_function.empty()) ++stats->rejected;
-      for (auto& u : units_of_function) {
-        if (!u.code->install_size()) continue;
-        const uint64_t kept = stats->units;
-        if (!add_unit(u.start, offset + (u.start - start), u.end - u.start, u.end, u.code.get()))
-          return fail("chunk emission failed");
-        if (u.diagnostics && stats->units > kept) options.diagnostics->Add(*u.diagnostics);
-      }
+      windows.push_back({start, end, offset});
       if (!profiled) elf.Successors(start, end);
+    }
+    // Compile the windows in batches on compile_threads threads and append the
+    // units in window order. Which FP helpers are shared depends on the order
+    // units are compiled in, so every window of a batch starts from the plan of
+    // the batches before it, and their additions join the plan in window order
+    // afterwards: the artifact depends on the batch size, not the thread count.
+    constexpr size_t kBatch = 64;
+    const size_t threads = std::clamp(options.compile_threads, 1u, 64u);
+    struct Compiled {
+      FpHelperSharingContext sharing;
+      std::vector<FunctionUnit> units;
+    };
+    for (size_t first = 0; first < windows.size(); first += kBatch) {
+      if (cancelled(true)) return fail("cancelled");
+      const size_t count = std::min(kBatch, windows.size() - first);
+      std::vector<Compiled> batch(count);
+      std::atomic<size_t> next{0};
+      auto work = [&] {
+        for (;;) {
+          const size_t i = next.fetch_add(1, std::memory_order_relaxed);
+          if (i >= count) return;
+          const auto& w = windows[first + i];
+          batch[i].sharing = fp_sharing;
+          auto local = params;
+          local.fp_helper_sharing_context = &batch[i].sharing;
+          local.source =
+              GuestCodeView{w.start, std::span(input).subspan(w.offset, w.end - w.start)};
+          local.symbolic_references = true;
+          local.diagnostics = options.diagnostics;
+          FunctionUnitStats unit_stats;
+          batch[i].units = CompileFunctionUnits(w.start, w.end, local, &unit_stats);
+        }
+      };
+      std::vector<std::thread> helpers;
+      for (size_t t = 1; t < std::min(threads, count); ++t) helpers.emplace_back(work);
+      work();
+      for (auto& helper : helpers) helper.join();
+      const size_t planned = fp_sharing.entries.size();
+      for (size_t i = 0; i < count; ++i) {
+        const auto& w = windows[first + i];
+        for (size_t e = planned; e < batch[i].sharing.entries.size(); ++e) {
+          const auto& entry = batch[i].sharing.entries[e];
+          if (fp_sharing.entries.size() < kFpPlanningEntries &&
+              std::none_of(fp_sharing.entries.begin(),
+                           fp_sharing.entries.end(),
+                           [&](const auto& known) { return known.key == entry.key; }))
+            fp_sharing.entries.push_back(entry);
+        }
+        if (batch[i].units.empty()) ++stats->rejected;
+        for (auto& u : batch[i].units) {
+          if (!u.code->install_size()) continue;
+          const uint64_t kept = stats->units;
+          if (!add_unit(
+                  u.start, w.offset + (u.start - w.start), u.end - u.start, u.end, u.code.get()))
+            return fail("chunk emission failed");
+          if (u.diagnostics && stats->units > kept) options.diagnostics->Add(*u.diagnostics);
+        }
+      }
     }
   }
   if (!flush()) return fail("final chunk emission failed");

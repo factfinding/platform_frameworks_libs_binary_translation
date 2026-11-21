@@ -51,6 +51,11 @@ uint64_t CompileCpuBudget(uint64_t source_bytes, unsigned failures);
 // compile time follows the `executable_bytes` of the range's executable
 // segments rather than the size of the input.
 uint64_t FunctionUnitCpuBudget(uint64_t executable_bytes, unsigned failures);
+// berberis.aot_compile_threads: threads a system worker compiles one version 2
+// artifact with, in [1, kMaxCompileThreads], default 4. They inherit the
+// worker's idle scheduling; the artifact does not depend on the count.
+inline constexpr unsigned kMaxCompileThreads = 8;
+unsigned AotCompileThreads();
 
 // Delay before the next attempt after `failures` (>= 1) consecutive failures:
 // `first` seconds, times four per further failure, at most `cap` seconds.

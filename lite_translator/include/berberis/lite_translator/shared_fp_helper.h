@@ -10,6 +10,8 @@ namespace berberis {
 // exhausted cache budget. Entries and published code live for the process.
 uint64_t ResolveSharedFpHelper(uint64_t key);
 bool IsValidSharedFpHelperKey(uint64_t key);
+// Distinct helpers a plan records at most, in a context or process-wide.
+inline constexpr unsigned kFpPlanningEntries = 512;
 // Owned by one compilation (not shared between threads). Fresh AOT contexts
 // make selection independent of process history and address-space layout.
 struct FpHelperSharingContext {

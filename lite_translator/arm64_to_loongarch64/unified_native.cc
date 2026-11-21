@@ -5173,7 +5173,6 @@ struct SharedFpEntry {
 std::atomic<SharedFpEntry*> shared_fp_entries{};
 std::atomic<uint64_t> shared_fp_installed_bytes{};
 constexpr uint64_t kSharedFpCodeBudget = 64 * 1024 * 1024;
-constexpr unsigned kFpPlanningEntries = 512;
 struct FpPlanningEntry {
   FpHelperSharingContext::Entry value;
   FpPlanningEntry* next;

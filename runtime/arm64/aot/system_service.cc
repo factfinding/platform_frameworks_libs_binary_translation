@@ -1148,6 +1148,7 @@ int Worker(int argc, char** argv) {
   options.entry_vaddrs = {values[6]};
   options.cancel_fd = values[8];
   options.complete_function_bytes = ProfileMinBytes();
+  options.compile_threads = AotCompileThreads();
   if (argc == 13 && strcmp(argv[12], "-")) {
     uint64_t descriptor;
     Profile profile;

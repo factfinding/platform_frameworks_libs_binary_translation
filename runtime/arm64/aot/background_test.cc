@@ -113,6 +113,31 @@ TEST(AotBackgroundTest, FunctionUnitBudgetFollowsExecutableBytes) {
   EXPECT_EQ(FunctionUnitCpuBudget(UINT64_MAX / 2, 0), kMaxCompileCpuSeconds);
 }
 
+TEST(AotBackgroundTest, CompileThreadsDefaultAndClamp) {
+  constexpr const char* kKey = "BERBERIS_AOT_COMPILE_THREADS";
+  struct RestoreEnv {
+    bool present = getenv(kKey) != nullptr;
+    std::string value = present ? getenv(kKey) : "";
+    ~RestoreEnv() {
+      if (present)
+        setenv(kKey, value.c_str(), 1);
+      else
+        unsetenv(kKey);
+    }
+  } restore;
+  // An empty value hides a device property and selects the default.
+  for (const char* invalid : {"", "0", "x", "2x", "-1"}) {
+    ASSERT_EQ(setenv(kKey, invalid, 1), 0);
+    EXPECT_EQ(AotCompileThreads(), 4u) << invalid;
+  }
+  ASSERT_EQ(setenv(kKey, "1", 1), 0);
+  EXPECT_EQ(AotCompileThreads(), 1u);
+  ASSERT_EQ(setenv(kKey, "3", 1), 0);
+  EXPECT_EQ(AotCompileThreads(), 3u);
+  ASSERT_EQ(setenv(kKey, "100", 1), 0);
+  EXPECT_EQ(AotCompileThreads(), kMaxCompileThreads);
+}
+
 TEST(AotBackgroundTest, RetryDelayGrowsToCap) {
   EXPECT_EQ(RetryDelaySeconds(30, 1, 86400), 30u);
   EXPECT_EQ(RetryDelaySeconds(30, 2, 86400), 120u);

@@ -18,6 +18,7 @@
 #include <cstdint>
 #include <cstring>
 
+#include "berberis/base/config_globals.h"
 #include "berberis/base/logging.h"
 #include "berberis/base/scoped_errno.h"
 
@@ -114,6 +115,17 @@ uint64_t FunctionUnitCpuBudget(uint64_t executable_bytes, unsigned failures) {
   return ScaledBudget(std::max(kMinCompileCpuSeconds,
                                (executable_bytes / kMiB + 1) * kFunctionUnitCpuSecondsPerMiB),
                       failures);
+}
+
+unsigned AotCompileThreads() {
+  constexpr unsigned kDefault = 4;
+  ConfigStr config("BERBERIS_AOT_COMPILE_THREADS", "berberis.aot_compile_threads");
+  const char* value = config.get();
+  if (!value || !*value) return kDefault;
+  unsigned threads = 0;
+  auto [end, error] = std::from_chars(value, value + strlen(value), threads);
+  if (error != std::errc() || *end || !threads) return kDefault;
+  return std::min(threads, kMaxCompileThreads);
 }
 
 uint64_t RetryDelaySeconds(uint64_t first, unsigned failures, uint64_t cap) {

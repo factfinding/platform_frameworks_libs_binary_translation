@@ -14,7 +14,10 @@
 //                                   version 1 and version 2 (function units),
 //                                   kept as /data/local/tmp/aot-bench-v<N>.aot;
 //                                   =2 builds only version 2
-//   BERBERIS_COMPILE_BENCH_UNITS=1   each listed window is a function (up to
+//   BERBERIS_COMPILE_BENCH_THREADS  compile_threads of those builds (default 1);
+//                                   cpu_s then counts every thread, wall_s is
+//                                   the elapsed time
+//   BERBERIS_COMPILE_BENCH_UNITS=1  each listed window is a function (up to
 //                                   128 KiB), compiled as second-tier P1
 //                                   function-level units instead
 //   BERBERIS_COMPILE_BENCH_VARIANTS comma-separated variants (default "0,1"):
@@ -54,10 +57,13 @@
 namespace berberis {
 namespace {
 
-uint64_t ThreadCpuNs() {
+uint64_t ClockNs(clockid_t clock) {
   timespec ts;
-  clock_gettime(CLOCK_THREAD_CPUTIME_ID, &ts);
+  clock_gettime(clock, &ts);
   return uint64_t(ts.tv_sec) * 1000000000 + ts.tv_nsec;
+}
+uint64_t ThreadCpuNs() {
+  return ClockNs(CLOCK_THREAD_CPUTIME_ID);
 }
 
 struct Window {
@@ -377,18 +383,22 @@ TEST(CompileTimeBenchmark, RealLibraries) {
         options.params.enable_aot_function_units = version == 2;
         TranslationDiagnostics diagnostics;
         if (version == 2) options.diagnostics = &diagnostics;
+        if (const char* threads = getenv("BERBERIS_COMPILE_BENCH_THREADS"))
+          options.compile_threads = std::max(1, atoi(threads));
         AotBuildStats stats;
         std::string error;
-        const uint64_t begin = ThreadCpuNs();
+        const uint64_t begin = ClockNs(CLOCK_PROCESS_CPUTIME_ID);
+        const uint64_t wall_begin = ClockNs(CLOCK_MONOTONIC);
         const bool ok = BuildMappedAot(source.Get(), output.Get(), options, &stats, &error);
-        const uint64_t ns = ThreadCpuNs() - begin;
+        const uint64_t ns = ClockNs(CLOCK_PROCESS_CPUTIME_ID) - begin;
+        const uint64_t wall_ns = ClockNs(CLOCK_MONOTONIC) - wall_begin;
         aot::Header header{};
         aot::ReadAt(output.Get(), &header, sizeof(header), 0);
         printf(
             "{\"file\":\"%s\",\"mode\":\"aot\",\"version\":%d,\"ok\":%d,\"error\":\"%s\""
             ",\"units\":%" PRIu64 ",\"entries\":%" PRIu64 ",\"rejected\":%" PRIu64
             ",\"guest_bytes\":%" PRIu64 ",\"code_bytes\":%" PRIu64 ",\"file_bytes\":%" PRIu64
-            ",\"cpu_s\":%.1f}\n",
+            ",\"threads\":%u,\"cpu_s\":%.1f,\"wall_s\":%.1f}\n",
             path.c_str(),
             version,
             ok,
@@ -399,7 +409,9 @@ TEST(CompileTimeBenchmark, RealLibraries) {
             stats.guest_bytes,
             stats.code_bytes,
             stats.file_bytes,
-            ns / 1e9);
+            options.compile_threads,
+            ns / 1e9,
+            wall_ns / 1e9);
         fflush(stdout);
         if (!ok) continue;
         PrintArtifactBreakdown(path, version, output.Get());

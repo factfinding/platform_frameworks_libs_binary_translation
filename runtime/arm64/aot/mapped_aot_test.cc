@@ -647,6 +647,37 @@ TEST_F(MappedAotTest, ProfileSelectsOnlyProfiledFunctions) {
   EXPECT_TRUE(image->Lookup(4096, Pc(1), &code, &coverage));
 }
 
+// berberis.aot_compile_threads only changes how fast a version 2 artifact is
+// built: the units, their order and the shared FP helper plan are the same.
+TEST_F(MappedAotTest, CompileThreadsDoNotChangeTheArtifact) {
+  const int library = open("/system/lib64/arm64/libm.so", O_RDONLY | O_CLOEXEC);
+  if (library < 0) GTEST_SKIP() << "no guest libm";
+  auto params = aot::SystemCompileParams();
+  params.enable_unified_native = true;
+  params.enable_aot_function_units = true;
+  std::vector<uint8_t> artifacts[2];
+  AotBuildStats stats[2];
+  const unsigned threads[2]{1, 4};
+  for (int i = 0; i < 2; ++i) {
+    AotBuildOptions options;
+    options.params = params;
+    options.entry_vaddrs = {0};
+    options.compile_threads = threads[i];
+    ASSERT_TRUE(BuildMappedAot(library, output_, options, &stats[i], &error_)) << error_;
+    struct stat st{};
+    ASSERT_EQ(fstat(output_, &st), 0);
+    artifacts[i].resize(st.st_size);
+    ASSERT_TRUE(aot::ReadAt(output_, artifacts[i].data(), st.st_size, 0));
+  }
+  close(library);
+  // Several batches of windows, so later ones share helpers planned earlier.
+  EXPECT_GT(stats[0].units, 128u);
+  EXPECT_EQ(stats[0].units, stats[1].units);
+  EXPECT_EQ(stats[0].rejected, stats[1].rejected);
+  EXPECT_EQ(stats[0].code_bytes, stats[1].code_bytes);
+  EXPECT_TRUE(artifacts[0] == artifacts[1]);
+}
+
 TEST_F(MappedAotTest, UnifiedNativeIntegerExtensionRelocatesAndRecovers) {
   const uint32_t words[]{0xca010000, 0x93c01c03, 0x38a9c942, 0x91000400};
   ASSERT_TRUE(aot::WriteAt(source_, words, sizeof(words), 4096));
@@ -1975,18 +2006,26 @@ TEST_F(MappedAotTest, DynamicSegmentSuppliesRootsWithoutSectionHeaders) {
 // The broker cannot signal a worker that runs under another UID; closing the
 // cancellation pipe stops the build within a few units.
 TEST_F(MappedAotTest, ClosedCancellationPipeStopsTheBuild) {
-  int fds[2];
-  ASSERT_EQ(pipe(fds), 0);
-  AotBuildOptions options;
-  options.params = params_;
-  for (uint64_t i = 0; i < 64; ++i) options.entry_vaddrs.push_back(0x11000 + i * 4);
-  options.cancel_fd = fds[0];
-  ASSERT_TRUE(BuildMappedAot(source_, output_, options, &stats_, &error_)) << error_;
-  close(fds[1]);  // The broker cancels.
-  EXPECT_FALSE(BuildMappedAot(source_, output_, options, &stats_, &error_));
-  EXPECT_EQ(error_, "cancelled");
-  EXPECT_FALSE(stats_.no_entry_points);
-  close(fds[0]);
+  for (bool function_units : {false, true}) {
+    SCOPED_TRACE(function_units ? "version 2" : "version 1");
+    int fds[2];
+    ASSERT_EQ(pipe(fds), 0);
+    AotBuildOptions options;
+    options.params = params_;
+    if (function_units) {
+      options.params.enable_unified_native = true;
+      options.params.enable_aot_function_units = true;
+    }
+    options.compile_threads = 2;
+    for (uint64_t i = 0; i < 64; ++i) options.entry_vaddrs.push_back(0x11000 + i * 4);
+    options.cancel_fd = fds[0];
+    ASSERT_TRUE(BuildMappedAot(source_, output_, options, &stats_, &error_)) << error_;
+    close(fds[1]);  // The broker cancels.
+    EXPECT_FALSE(BuildMappedAot(source_, output_, options, &stats_, &error_));
+    EXPECT_EQ(error_, "cancelled");
+    EXPECT_FALSE(stats_.no_entry_points);
+    close(fds[0]);
+  }
 }
 
 TEST_F(MappedAotTest, NoEntryPointsIsReportedAndAnEntryStillCompiles) {
