@@ -48,6 +48,7 @@
 #include "berberis/lite_translator/shared_fp_helper.h"
 #include "berberis/runtime_primitives/hot_profile.h"
 #include "berberis/runtime_primitives/mapped_aot.h"
+#include "berberis/runtime_primitives/source_identity.h"
 #include "berberis/runtime_primitives/translation_cache.h"
 #include "persistent_cache_order.h"
 #include "runtime_image_identity.h"
@@ -180,7 +181,7 @@ bool FileIdentity(GuestAddr pc,
   struct stat before{}, after{};
   Bytes file_bytes(source.size());
   bool ok = fstat(fd, &before) == 0 && S_ISREG(before.st_mode) &&
-            before.st_dev == captured.mapping_device && before.st_ino == captured.mapping_inode &&
+            MappedFileMatches(fd, before, captured.mapping_device, captured.mapping_inode) &&
             captured.file_offset <= static_cast<uint64_t>(before.st_size) &&
             source.size() <= static_cast<uint64_t>(before.st_size) - captured.file_offset &&
             pread(fd, file_bytes.data(), file_bytes.size(), captured.file_offset) ==
@@ -190,10 +191,11 @@ bool FileIdentity(GuestAddr pc,
             before.st_mtim.tv_nsec == after.st_mtim.tv_nsec &&
             before.st_ctim.tv_sec == after.st_ctim.tv_sec &&
             before.st_ctim.tv_nsec == after.st_ctim.tv_nsec;
+  const uint64_t device = ok ? PersistentDevice(fd, before) : 0;
   close(fd);
   if (!ok) return false;
   Blob(identity, captured.path.data(), captured.path.size());
-  for (uint64_t n : {uint64_t(before.st_dev),
+  for (uint64_t n : {device,
                      uint64_t(before.st_ino),
                      uint64_t(before.st_size),
                      uint64_t(before.st_mtim.tv_sec),

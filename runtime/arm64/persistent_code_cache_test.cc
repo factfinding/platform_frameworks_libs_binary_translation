@@ -4,6 +4,7 @@
 #include "berberis/runtime_primitives/persistent_code_cache.h"
 
 #include <dirent.h>
+#include <elf.h>
 #include <fcntl.h>
 #include <openssl/sha.h>
 #include <sched.h>
@@ -37,6 +38,7 @@
 #include "berberis/lite_translator/shared_fp_helper.h"
 #include "berberis/runtime/berberis.h"
 #include "berberis/runtime/execute_guest.h"
+#include "berberis/runtime_primitives/source_identity.h"
 #include "berberis/runtime_primitives/translation_cache.h"
 #include "berberis/test_utils/scoped_exec_region.h"
 #include "gtest/gtest.h"
@@ -101,7 +103,7 @@ class PersistentCodeCacheTest : public ::testing::Test {
     ASSERT_EQ(pwrite(fd_, words_.data(), words_.size() * 4, 256),
               static_cast<ssize_t>(words_.size() * 4));
   }
-  GuestAddr Pc(unsigned mapping = 0) { return ToGuestAddr(maps_[mapping]) + 256; }
+  GuestAddr Pc(unsigned mapping = 0) { return ToGuestAddr(maps_[mapping]) + pc_offset_; }
   LiteTranslateParams Params(unsigned mapping = 0) {
     LiteTranslateParams p;
     p.end_pc = Pc(mapping) + words_.size() * 4;
@@ -274,6 +276,7 @@ class PersistentCodeCacheTest : public ::testing::Test {
   std::string file_, cache_dir_;
   int fd_ = -1;
   std::array<void*, 2> maps_{MAP_FAILED, MAP_FAILED};
+  size_t pc_offset_ = 256;  // Of Pc() in its mapped page.
   std::vector<uint32_t> words_;
 };
 
@@ -774,6 +777,54 @@ TEST_F(PersistentCodeCacheTest, ReopensOnDiskAndExecutesAtAnotherGuestAndHostAdd
   EXPECT_EQ(state.cpu.x[1], 126u);
   EXPECT_EQ(state.cpu.x[2], 250u);
   EXPECT_EQ(state.cpu.insn_addr, Pc(1) + size);
+}
+
+// Waydroid's /system is an overlay over the erofs system image: a mapping of
+// a guest library there reports the erofs device, fstat of its path the
+// overlay's pseudo device. Its records must still be written and found.
+TEST_F(PersistentCodeCacheTest, OverlaySourceRecordsSurviveReopen) {
+  constexpr const char* kPath = "/system/lib64/arm64/libc.so";
+  constexpr uint32_t kRet = 0xd65f03c0;
+  int source = open(kPath, O_RDONLY | O_CLOEXEC);
+  if (source < 0 || !IsOverlayFile(source)) {
+    if (source >= 0) close(source);
+    GTEST_SKIP() << kPath << " is not on overlayfs";
+  }
+  // A RET in the first executable segment: a one-instruction region.
+  uint64_t offset = 0;
+  Elf64_Ehdr h{};
+  ASSERT_EQ(pread(source, &h, sizeof(h), 0), static_cast<ssize_t>(sizeof(h)));
+  for (unsigned i = 0; i < h.e_phnum && !offset; ++i) {
+    Elf64_Phdr p{};
+    ASSERT_EQ(pread(source, &p, sizeof(p), h.e_phoff + i * sizeof(p)),
+              static_cast<ssize_t>(sizeof(p)));
+    if (p.p_type != PT_LOAD || !(p.p_flags & PF_X)) continue;
+    std::vector<uint32_t> words(std::min<uint64_t>(p.p_filesz, 1 << 20) / 4);
+    ASSERT_EQ(pread(source, words.data(), words.size() * 4, p.p_offset),
+              static_cast<ssize_t>(words.size() * 4));
+    for (size_t w = 0; w < words.size() && !offset; ++w)
+      if (words[w] == kRet) offset = p.p_offset + w * 4;
+  }
+  ASSERT_NE(offset, 0u);
+  const uint64_t page = getpagesize();
+  for (auto& map : maps_) {
+    ASSERT_EQ(munmap(map, page), 0);
+    map = mmap(nullptr, page, PROT_READ | PROT_EXEC, MAP_PRIVATE, source, offset & ~(page - 1));
+    ASSERT_NE(map, MAP_FAILED);
+  }
+  close(source);
+  pc_offset_ = offset & (page - 1);
+  words_ = {kRet};
+  {
+    PersistentCodeCache writer(cache_dir_);
+    Save(writer, Params());
+  }
+  PersistentCodeCache reader(cache_dir_);
+  reader.WaitForIdle();
+  MachineCode code;
+  size_t size = 0;
+  ASSERT_TRUE(LoadResident(reader, reader.Prepare(Pc(1), Params(1)), Params(1), &code, &size));
+  EXPECT_EQ(size, 4u);
 }
 
 TEST_F(PersistentCodeCacheTest, ValueIrDefinitionsSurviveDiskRelocation) {

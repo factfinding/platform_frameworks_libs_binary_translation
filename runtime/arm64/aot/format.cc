@@ -17,6 +17,7 @@
 #include "berberis/base/config.h"
 #include "berberis/guest_state/guest_state.h"
 #include "berberis/lite_translator/lite_codegen_options.h"
+#include "berberis/runtime_primitives/source_identity.h"
 
 namespace berberis::aot {
 Hash Digest(std::span<const uint8_t> bytes) {
@@ -177,7 +178,9 @@ const RuntimeIdentity& ProcessRuntimeIdentity() {
 namespace {
 // FileKey() is a pure function of the file's fstat identity, the range and
 // the normalized parameters. The consumer asks for it on every translation
-// in a file-backed module, so the digests are remembered per process.
+// in a file-backed module, so the digests are remembered per process. The
+// digest takes PersistentDevice(): an overlayfs pseudo device changes with
+// every mount, so keys of files on overlayfs leave it out.
 std::mutex g_file_keys_mutex;
 std::map<std::array<uint64_t, 12>, std::string> g_file_keys;
 constexpr size_t kMaxRememberedFileKeys = 4096;
@@ -206,7 +209,9 @@ std::string FileKey(int fd, const LiteTranslateParams& params, AotSourceRange ra
   }
   auto config = Configuration(normalized, ProcessRuntimeIdentity());
   Bytes bytes(config.begin(), config.end());
-  for (uint64_t value : file)
+  auto persistent = file;
+  persistent[0] = PersistentDevice(fd, st);
+  for (uint64_t value : persistent)
     for (unsigned i = 0; i < 8; ++i) bytes.push_back(value >> (i * 8));
   std::string key = Hex(Digest(bytes));
   std::lock_guard lock(g_file_keys_mutex);

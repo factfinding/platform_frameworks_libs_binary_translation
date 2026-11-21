@@ -115,6 +115,14 @@ region stops earlier. Guest remaps, source changes and configuration mismatches
 fall back to JIT. Publication remains inside `TranslationCache`; a concurrent
 invalidator can reject a prepared result.
 
+Backing-file identity means the inode the mapping reports and the device too,
+except on overlayfs (`source_identity.h`, `berberis.overlay_identity`, default
+on; 0 compares devices exactly). Waydroid's `/system` and `/vendor` are overlays
+over erofs images: a mapping reports the erofs layer's device, while fstat of the
+path reports a per-layer pseudo device that every mount allocates anew. Keys
+(`FileKey`, `ProfileKey`) and persistent JIT identities therefore leave the
+device out for files on overlayfs, and a unit still compares the bytes.
+
 Normal fork inherits immutable code and private COW bindings. The existing libc
 and raw guest-fork hooks also quiesce the AOT registry. The combined libc hooks
 are registered when the runtime is loaded, before Zygote's first fork, even if

@@ -17,6 +17,7 @@
 #include "berberis/lite_translator/shared_fp_helper.h"
 #include "berberis/runtime_primitives/code_pool.h"
 #include "berberis/runtime_primitives/hot_profile.h"
+#include "berberis/runtime_primitives/source_identity.h"
 #include "berberis/runtime_primitives/translation_cache.h"
 #include "format.h"
 #include "selinux.h"
@@ -199,8 +200,7 @@ bool MappedAotImage::Lookup(uint64_t file_offset,
   struct stat source_stat{};
   if (!CaptureCodeSourceRecord(pc, u.source_size, &captured) ||
       captured.file_offset != file_offset || fstat(p.source_fd, &source_stat) ||
-      captured.mapping_device != uint64_t(source_stat.st_dev) ||
-      captured.mapping_inode != uint64_t(source_stat.st_ino))
+      !MappedFileMatches(p.source_fd, source_stat, captured.mapping_device, captured.mapping_inode))
     return false;
   Bytes backing(u.source_size);
   if (!ReadAt(p.source_fd, backing.data(), backing.size(), file_offset) ||

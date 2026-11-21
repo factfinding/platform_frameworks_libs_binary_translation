@@ -21,6 +21,7 @@
 #include "berberis/base/scoped_errno.h"
 #include "berberis/base/scoped_fd.h"
 #include "berberis/runtime_primitives/hot_profile.h"
+#include "berberis/runtime_primitives/source_identity.h"
 #include "berberis/runtime_primitives/translation_cache.h"
 
 namespace berberis {
@@ -110,8 +111,7 @@ bool TryMappedAot(GuestAddr pc,
   if (source.Get() < 0) aot::LogAotAccessFailure(aot::AotAccessOperation::kSourceOpen, errno);
   struct stat st{};
   if (source.Get() < 0 || fstat(source.Get(), &st) ||
-      uint64_t(st.st_dev) != captured.mapping_device ||
-      uint64_t(st.st_ino) != captured.mapping_inode)
+      !MappedFileMatches(source.Get(), st, captured.mapping_device, captured.mapping_inode))
     return false;
   const std::string source_key = aot::FileKey(source.Get(), params);
   auto [ranges, inserted] = g_source_ranges.try_emplace(source_key);

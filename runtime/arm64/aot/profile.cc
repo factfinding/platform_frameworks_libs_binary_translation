@@ -9,6 +9,7 @@
 #include <iterator>
 
 #include "berberis/base/config_globals.h"
+#include "berberis/runtime_primitives/source_identity.h"
 
 namespace berberis::aot {
 namespace {
@@ -66,7 +67,7 @@ std::string ProfileKey(int fd, AotSourceRange range) {
   struct stat st{};
   if (fstat(fd, &st) || !S_ISREG(st.st_mode)) return {};
   const uint64_t values[]{kProfileMagic,
-                          uint64_t(st.st_dev),
+                          PersistentDevice(fd, st),
                           uint64_t(st.st_ino),
                           uint64_t(st.st_size),
                           uint64_t(st.st_mtim.tv_sec),
