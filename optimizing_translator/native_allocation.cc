@@ -10,6 +10,28 @@
 #include <queue>
 #include <set>
 namespace berberis::opt {
+std::vector<int8_t> HomeSlots(const Region& r) {
+  std::vector<int8_t> home(r.values.size(), -1);
+  // Optimistic: every parameter equals its slot's home, until an edge passes
+  // it anything else (loops reach the fixed point from above).
+  for (const auto& b : r.blocks)
+    for (unsigned s = 0; s < kStateSlots; ++s) home[b.parameters[s]] = static_cast<int8_t>(s);
+  for (bool changed = true; changed;) {
+    changed = false;
+    for (const auto& b : r.blocks)
+      for (const auto& e : b.successors) {
+        if (e.target == kInvalid) continue;
+        const auto& parameters = r.blocks[e.target].parameters;
+        for (unsigned s = 0; s < kStateSlots; ++s)
+          if (home[parameters[s]] == int(s) && home[e.arguments[s]] != int(s)) {
+            home[parameters[s]] = -1;
+            changed = true;
+          }
+      }
+  }
+  return home;
+}
+
 std::vector<unsigned> EstimateBlockFrequencies(const Region& r) {
   constexpr unsigned kMaxLoopDepth = 3;
   const unsigned n = r.blocks.size();
@@ -754,6 +776,44 @@ std::optional<NativeAllocation> AllocateNative(const Region& r,
       out.locations[v] = out.locations[root_of(v)];
       if (out.locations[v]->kind == LocationKind::kSpill) ++out.spilled_values;
     }
+  if (options.home_values) {
+    auto home = HomeSlots(r);
+    // A home value must stay equal to its home while it is live. Inside a
+    // region a home is written only by an edge into a parameter kept in its
+    // home, and the FPSR home by settling deferred host Flags: drop every
+    // value of such a slot.
+    std::array<bool, kStateSlots> written{};
+    written[kFpsrSlot] = true;
+    for (const auto& b : r.blocks)
+      for (const auto& e : b.successors) {
+        if (e.target == kInvalid) continue;
+        const auto& parameters = r.blocks[e.target].parameters;
+        for (unsigned s = 0; s < kStateSlots; ++s) {
+          const auto& loc = out.locations[parameters[s]];
+          if (loc && loc->kind == LocationKind::kHome && loc->index == s &&
+              home[e.arguments[s]] != int(s))
+            written[s] = true;
+        }
+      }
+    for (auto& slot : home)
+      if (slot >= 0 && written[slot]) slot = -1;
+    // A spilled home value is already in its home: no slot, no store.
+    for (ValueId v = 0; v < count; ++v) {
+      auto& loc = out.locations[v];
+      if (loc && loc->kind == LocationKind::kSpill && home[v] >= 0)
+        loc = ValueLocation{LocationKind::kHome, loc->type, unsigned(home[v]), {}};
+    }
+    scalar_spill_bytes = vector_spill_bytes = 0;
+    out.spilled_values = 0;
+    for (const auto& loc : out.locations)
+      if (loc && loc->kind == LocationKind::kSpill) {
+        ++out.spilled_values;
+        const bool vector = loc->type == Type::kV128;
+        auto& total = vector ? vector_spill_bytes : scalar_spill_bytes;
+        total = std::max(total, loc->index + (vector ? 16u : 8u));
+      }
+    out.home_slots = std::move(home);
+  }
   uint32_t vector_base = (scalar_spill_bytes + 15) & ~15u;
   for (auto& loc : out.locations)
     if (loc && loc->kind == LocationKind::kSpill && loc->type == Type::kV128)

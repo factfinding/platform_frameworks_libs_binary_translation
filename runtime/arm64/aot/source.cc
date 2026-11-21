@@ -128,6 +128,15 @@ LiteTranslateParams SystemCompileParams() {
       enabled("BERBERIS_NATIVE_FP_VCONVERT", "berberis.native_fp_vconvert", false);
   p.enable_data_recovery =
       p.enable_unified_native && enabled("BERBERIS_DATA_RECOVERY", "berberis.data_recovery", false);
+  // Second-tier P1.4 experiments, as read by the consumers.
+  p.enable_region_optimization =
+      enabled("BERBERIS_REGION_OPTIMIZATION", "berberis.region_optimization", false);
+  p.enable_machine_ir = enabled("BERBERIS_MACHINE_IR", "berberis.machine_ir", false);
+  p.enable_machine_scheduling =
+      enabled("BERBERIS_MACHINE_SCHEDULING", "berberis.machine_scheduling", false);
+  p.enable_live_range_splitting =
+      enabled("BERBERIS_LIVE_RANGE_SPLITTING", "berberis.live_range_splitting", false);
+  p.enable_home_values = enabled("BERBERIS_HOME_VALUES", "berberis.home_values", false);
   {
     ConfigStr config("BERBERIS_FAST_ESTIMATE", "berberis.fast_estimate");
     const char* value = config.get();

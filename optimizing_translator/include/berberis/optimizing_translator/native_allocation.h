@@ -10,6 +10,9 @@ struct NativeAllocation {
   std::vector<int> last_use;
   uint32_t spill_bytes = 0;
   uint32_t spilled_values = 0;
+  // home_values: per value, the architectural slot whose ThreadState home
+  // holds the same bits wherever the value is live, or -1. Empty when off.
+  std::vector<int8_t> home_slots;
 };
 // GPR and vector banks are disjoint. V128 spills are 16-byte aligned.
 // An empty vector bank spills vector results; it never aliases scalar locations.
@@ -42,6 +45,13 @@ struct NativeAllocationOptions {
   // priority queue instead of a scan of all candidates per simplified value,
   // and bit sets instead of ordered sets for register and slot selection.
   bool scalable = true;
+  // Values equal to their architectural register's home: the parameters of a
+  // register the region has not changed on any path into them (HomeSlots).
+  // A spilled one lives in its home, with no import, store or slot, and
+  // home_slots lets the emitter skip writing them back. A function-level unit
+  // keeps registers such as LR or callee-saved ones it only passes through,
+  // and entering or leaving it moved all of them.
+  bool home_values = false;
   // With scalable: candidates up to which interference is a bit matrix
   // (2 MiB at 4096); a larger region keeps sorted adjacency vectors.
   uint32_t matrix_limit = 4096;
@@ -51,6 +61,12 @@ struct NativeAllocationOptions {
 // the same or an earlier block; its loop is the header plus the blocks at or
 // after the header that reach the latch without passing through the header.
 std::vector<unsigned> EstimateBlockFrequencies(const Region& region);
+// Per value: the slot s if the value is a parameter of slot s that every path
+// into its block leaves equal to the entry value of s (the external entry
+// parameters and their unchanged forwardings), else -1. This is about the IR
+// only; whether the home still holds it also depends on where the allocation
+// keeps parameters (AllocateNative with home_values).
+std::vector<int8_t> HomeSlots(const Region& region);
 // GPRs r23..r31 ($s0..$s8) are callee-saved: values spanning calls prefer
 // them, like the vector registers that the shared FP bodies leave alone.
 std::optional<NativeAllocation> AllocateNative(const Region& region,

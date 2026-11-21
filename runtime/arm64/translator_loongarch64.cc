@@ -119,6 +119,13 @@ bool g_native_fp_vconvert_enabled = false;
 bool g_wide_hot_regions_enabled = false;
 bool g_aot_function_units_enabled = false;
 bool g_data_recovery_enabled = false;
+// Second-tier P1.4: optimizations measured slower in small regions, to be
+// measured again in function-level units. Off unless set to 1.
+bool g_region_optimization_enabled = false;
+bool g_machine_ir_enabled = false;
+bool g_machine_scheduling_enabled = false;
+bool g_live_range_splitting_enabled = false;
+bool g_home_values_enabled = false;
 bool g_fast_estimate = false;
 bool g_memory_ir_enabled = true;
 bool g_address_folding_enabled = true;
@@ -560,6 +567,20 @@ void UpdateIntegerIRMode() {
   const char* data_recovery = data_recovery_config.get();
   g_data_recovery_enabled =
       g_unified_native_enabled && data_recovery && strcmp(data_recovery, "1") == 0;
+  // Same conditions as SystemCompileParams().
+  auto on = [](const char* env, const char* property) {
+    const char* value = ConfigStr(env, property).get();
+    return value && strcmp(value, "1") == 0;
+  };
+  g_region_optimization_enabled =
+      on("BERBERIS_REGION_OPTIMIZATION", "berberis.region_optimization");
+  g_machine_ir_enabled = on("BERBERIS_MACHINE_IR", "berberis.machine_ir");
+  g_machine_scheduling_enabled = on("BERBERIS_MACHINE_SCHEDULING", "berberis.machine_scheduling");
+  g_live_range_splitting_enabled =
+      on("BERBERIS_LIVE_RANGE_SPLITTING", "berberis.live_range_splitting");
+  static ConfigStr home_values_config("BERBERIS_HOME_VALUES", "berberis.home_values");
+  const char* home_values = home_values_config.get();
+  g_home_values_enabled = home_values && strcmp(home_values, "1") == 0;
   // berberis.fast_estimate: inexact like fz_ignore and fast_nan, with the same
   // default (unset or empty means on) and per-app lookup.
   static ConfigStr estimate_config("BERBERIS_FAST_ESTIMATE", "berberis.fast_estimate");
@@ -651,6 +672,11 @@ LiteTranslateParams OptimizedCodegenParams() {
   params.enable_wide_hot_regions = g_wide_hot_regions_enabled;
   params.enable_aot_function_units = g_aot_function_units_enabled;
   params.enable_data_recovery = g_data_recovery_enabled;
+  params.enable_region_optimization = g_region_optimization_enabled;
+  params.enable_machine_ir = g_machine_ir_enabled;
+  params.enable_machine_scheduling = g_machine_scheduling_enabled;
+  params.enable_live_range_splitting = g_live_range_splitting_enabled;
+  params.enable_home_values = g_home_values_enabled;
   params.enable_fast_estimate = g_fast_estimate;
   params.enable_memory_ir = g_memory_ir_enabled;
   params.enable_address_folding = g_address_folding_enabled;

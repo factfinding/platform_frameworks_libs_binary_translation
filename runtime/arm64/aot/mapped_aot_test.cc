@@ -68,6 +68,7 @@ class MappedAotTest : public ::testing::Test {
       params_.enable_fp_class_analysis = strcmp(fp_classes, "0") != 0;
     params_.enable_live_range_splitting = getenv("BERBERIS_TEST_LIVE_RANGE_SPLITTING") != nullptr;
     params_.enable_data_recovery = getenv("BERBERIS_TEST_DATA_RECOVERY") != nullptr;
+    params_.enable_home_values = getenv("BERBERIS_TEST_HOME_VALUES") != nullptr;
     if (const char* shared = getenv("BERBERIS_TEST_SHARED_FP_HELPERS")) {
       params_.enable_shared_fp_helpers = strcmp(shared, "0") != 0;
       params_.enable_fp_helper_cost_model = false;
@@ -1754,6 +1755,7 @@ TEST(AotCrossExecTest, Child) {
     params.enable_fp_class_analysis = strcmp(fp_classes, "0") != 0;
   params.enable_live_range_splitting = getenv("BERBERIS_TEST_LIVE_RANGE_SPLITTING") != nullptr;
   params.enable_data_recovery = getenv("BERBERIS_TEST_DATA_RECOVERY") != nullptr;
+  params.enable_home_values = getenv("BERBERIS_TEST_HOME_VALUES") != nullptr;
   if (const char* shared = getenv("BERBERIS_TEST_SHARED_FP_HELPERS")) {
     params.enable_shared_fp_helpers = strcmp(shared, "0") != 0;
     params.enable_fp_helper_cost_model = false;

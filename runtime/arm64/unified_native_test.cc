@@ -74,6 +74,12 @@ std::optional<bool> g_data_recovery;
 bool TestDataRecovery() {
   return g_data_recovery.value_or(getenv("BERBERIS_TEST_DATA_RECOVERY") != nullptr);
 }
+// berberis.home_values under test: BERBERIS_TEST_HOME_VALUES, unless a test
+// sets it.
+std::optional<bool> g_home_values;
+bool TestHomeValues() {
+  return g_home_values.value_or(getenv("BERBERIS_TEST_HOME_VALUES") != nullptr);
+}
 void Compile(const std::vector<uint32_t>& words,
              MachineCode& code,
              TranslationMetrics& m,
@@ -83,6 +89,7 @@ void Compile(const std::vector<uint32_t>& words,
   InitHostEntries();
   LiteTranslateParams p;
   p.enable_data_recovery = TestDataRecovery();
+  p.enable_home_values = TestHomeValues();
   p.allow_dispatch = false;
   p.enable_integer_ir = true;
   p.enable_unified_native = true;
@@ -1785,6 +1792,25 @@ TEST(UnifiedNativeTest, MixedPureOperationsPreserveSnapshotLiveAndSpilledValues)
     }
     Differential(words, 8);
   }
+}
+// berberis.home_values: registers the region never changes (here x26..x30,
+// LR read by the return) stay in their homes when spilled and are not written
+// back at exits; the results still match the interpreter, with less code.
+TEST(UnifiedNativeTest, HomeValuesMatchTheInterpreterWithLessCode) {
+  auto words = Pressure(false);
+  words.push_back(0xd65f03c0);  // ret
+  uint32_t sizes[2];
+  for (bool home : {false, true}) {
+    SCOPED_TRACE(home);
+    g_home_values = home;
+    MachineCode code;
+    TranslationMetrics m;
+    Compile(words, code, m);
+    sizes[home] = code.install_size();
+    Differential(words, 32);
+  }
+  g_home_values.reset();
+  EXPECT_LT(sizes[1], sizes[0]);
 }
 TEST(UnifiedNativeTest, RealSpillsPreserveAllLiveValues) {
   auto words = Pressure(false);

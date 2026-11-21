@@ -783,7 +783,7 @@ class Emitter {
         ScopedEmissionCost dispatch(costs_, CodeCost::kDispatch);
         Read(*plan_.locations[block.runtime_operand], A::t0);
         as_.StD(A::t0, A::sp, plan_.spill_bytes + 24);
-        Materialize(Locations(block.successors[0].arguments));
+        Materialize(ExitLocations(block.successors[0].arguments));
         as_.LdD(A::a1, A::sp, plan_.spill_bytes + 24);
         LiteRuntimeOperation operation = LiteRuntimeOperation::kSyscall;
         if (block.runtime == RuntimeOperation::kReadCounter)
@@ -818,7 +818,7 @@ class Emitter {
         // s7 is reserved for the dispatch PC; state copies and FP restoration
         // never use it, so no activation store/reload is needed here.
         Read(*plan_.locations[block.dynamic_target], A::s7);
-        Materialize(Locations(block.successors[0].arguments));
+        Materialize(ExitLocations(block.successors[0].arguments));
         FoldHostFpFlags();
         RestoreFpEnvironment();
         if (frame_) as_.AddiD(A::sp, A::sp, frame_);
@@ -1213,8 +1213,38 @@ class Emitter {
   void Transfer(const std::array<ValueLocation, kStateSlots>& sources, BlockId target) {
     ParallelCopy(sources, Locations(region_.blocks[target].parameters));
   }
+  // home_values (NativeAllocation::home_slots): `v` equals the home of slot
+  // `s` wherever it is live, so a copy of it into that home writes nothing new.
+  bool HomeEqual(ValueId v, unsigned s) const {
+    return v < plan_.home_slots.size() && plan_.home_slots[v] == int(s);
+  }
+  static ValueLocation OwnHome(unsigned s) { return {LocationKind::kHome, SlotType(s), s, {}}; }
+  // What a region exit writes to the homes: a slot whose value is still its
+  // home is skipped.
+  std::array<ValueLocation, kStateSlots> ExitLocations(const StateValues& values) {
+    auto result = Locations(values);
+    for (unsigned s = 0; s < kStateSlots; ++s)
+      if (HomeEqual(values[s], s)) result[s] = OwnHome(s);
+    return result;
+  }
+  // An internal edge: a home value passed to a parameter kept in that home
+  // needs no copy.
+  void TransferValues(const StateValues& values, BlockId target) {
+    auto sources = Locations(values);
+    const auto targets = Locations(region_.blocks[target].parameters);
+    for (unsigned s = 0; s < kStateSlots; ++s)
+      if (targets[s].kind == LocationKind::kHome && targets[s].index == s &&
+          HomeEqual(values[s], s))
+        sources[s] = targets[s];
+    ParallelCopy(sources, targets);
+  }
+  // A recovery record reads a home value from its home: fewer stub stores and
+  // table entries.
+  void UseHomes(RecoveryRecord& record, uint32_t snapshot) const {
+    for (unsigned s = 0; s < kStateSlots; ++s)
+      if (HomeEqual(region_.snapshots[snapshot].values[s], s)) record.slots[s] = OwnHome(s);
+  }
   void EdgeExit(const Block& block, const Edge& edge, bool fallthrough = false) {
-    const auto values = Locations(edge.arguments);
     if (edge.target == kInvalid) {
       // An exit ending a block (not a side exit) is its own area.
       const bool inline_exit = costs_.area() == CodeArea::kBody;
@@ -1222,7 +1252,7 @@ class Emitter {
         costs_.Area(CodeArea::kExit);
         costs_.Piece();
       }
-      Materialize(values);
+      Materialize(ExitLocations(edge.arguments));
       Exit(edge.exit_pc, true);
       if (inline_exit) costs_.Area(CodeArea::kBody);
       return;
@@ -1237,9 +1267,9 @@ class Emitter {
       as_.LdBU(A::t0, A::s8, offsetof(ThreadState, pending_signals_status));
       as_.AddiD(A::t1, A::zero, kPendingSignalsPresent);
       as_.Beq(A::t0, A::t1, *pending);
-      pending_exits_.push_back({pending, edge.exit_pc, values});
+      pending_exits_.push_back({pending, edge.exit_pc, ExitLocations(edge.arguments)});
     }
-    Transfer(values, edge.target);
+    TransferValues(edge.arguments, edge.target);
     if (!fallthrough) as_.B(*labels_[edge.target]);
   }
   void Condition(const Node& n, R dst) {
@@ -1391,6 +1421,7 @@ class Emitter {
                                 {32, 32, frame_},
                                 /*verified=*/true);
     CHECK(record);
+    UseHomes(*record, n.snapshot);
     FaultRecovery(*record);
   }
   // A recovery point that only a host fault at the next instruction reaches:
@@ -4515,6 +4546,7 @@ class Emitter {
                                 {32, 32, frame_},
                                 /*verified=*/true);
     CHECK(record);
+    UseHomes(*record, n.snapshot);
     auto* recover = as_.MakeLabel();
     recoveries_.push_back({recover, *record});
     Read(*locations[n.inputs[0]], A::t0);
@@ -4650,6 +4682,7 @@ class Emitter {
                                 {32, 32, frame_},
                                 /*verified=*/true);
     CHECK(record);
+    UseHomes(*record, n.snapshot);
     auto* recover = as_.MakeLabel();
     recoveries_.push_back({recover, *record});
     auto* fail = as_.MakeLabel();
@@ -4815,6 +4848,7 @@ class Emitter {
                                   {32, 32, frame_},
                                   /*verified=*/true);
       CHECK(record);
+      UseHomes(*record, n.snapshot);
       auto* label = as_.MakeLabel();
       recoveries_.push_back({label, *record});
       as_.Bnez(A::t0, *label);
@@ -4897,6 +4931,7 @@ class Emitter {
                                   {32, 32, frame_},
                                   /*verified=*/true);
       CHECK(record);
+      UseHomes(*record, n.snapshot);
       FaultRecovery(*record);
       if (n.op == Op::kLoad) {
         // t1 is disjoint from address t0 and all allocated values.
@@ -5579,7 +5614,8 @@ std::tuple<bool, GuestAddr> TryUnifiedNative(GuestAddr start,
       .coalesce_spill_slots = p.enable_spill_slot_coalescing,
       .loop_frequency = p.enable_loop_frequency_allocation,
       .george_coalescing = p.enable_george_coalescing,
-      .scalable = p.enable_scalable_allocation};
+      .scalable = p.enable_scalable_allocation,
+      .home_values = p.enable_home_values};
   if (machine)
     for (const auto& block : machine->blocks)
       for (const auto& instruction : block)

@@ -228,6 +228,12 @@ struct LiteTranslateParams {
   // remain where generated code itself branches to the recovery (alignment
   // checks, atomics, exclusive stores).
   bool enable_data_recovery = false;
+  // berberis.home_values (second-tier P1.4): values still equal to their
+  // architectural register's home (unchanged parameters such as LR or
+  // callee-saved registers a function only passes through) stay there when
+  // spilled, and region exits, edges and recovery records do not write them
+  // back (NativeAllocationOptions::home_values).
+  bool enable_home_values = false;
   // Not serialized. Receives the [begin, end) guest ranges that were inlined;
   // the caller publishes them as code dependencies of the translation, so
   // invalidating them also invalidates it. Set only on the foreground JIT
