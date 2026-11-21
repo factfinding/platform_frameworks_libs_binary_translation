@@ -12,12 +12,13 @@ namespace berberis {
 
 // Identity of the file behind a guest code mapping.
 //
-// /proc/PID/maps and PROCMAP_QUERY report the device and inode of the file a
-// VMA maps. For a file on overlayfs that is the layer's own file, while fstat
-// of the overlay path reports a per-layer pseudo device and, with xino off,
-// the layer's inode. Waydroid's /system and /vendor are such overlays over an
-// erofs image, so an exact device comparison rejects every guest library in
-// them.
+// /proc/PID/maps and PROCMAP_QUERY report a device and inode for the file a
+// VMA maps. For a file on overlayfs whose layers are on different filesystems
+// (xino off) that is the overlay's own device and the layer file's inode, while
+// fstat of the overlay path reports the same inode but a pseudo device of the
+// layer. Waydroid's /system and /vendor are such overlays (an erofs image under
+// an ext4 upper layer), so an exact device comparison rejects every guest
+// library in them.
 
 // berberis.overlay_identity: default on, 0 restores the exact comparison.
 bool OverlayIdentityEnabled();
@@ -41,8 +42,8 @@ inline bool MappedFileMatches(int fd,
 }
 
 // st_dev for identities that persist across mounts (AOT keys, persistent JIT
-// records): 0 on overlayfs, whose pseudo devices every mount allocates anew.
-// The inode, size and times still identify the file.
+// records): 0 on overlayfs, whose devices every mount allocates anew. The
+// inode, size and times still identify the file.
 uint64_t PersistentDevice(int fd, const struct stat& st);
 
 }  // namespace berberis

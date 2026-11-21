@@ -118,8 +118,9 @@ invalidator can reject a prepared result.
 Backing-file identity means the inode the mapping reports and the device too,
 except on overlayfs (`source_identity.h`, `berberis.overlay_identity`, default
 on; 0 compares devices exactly). Waydroid's `/system` and `/vendor` are overlays
-over erofs images: a mapping reports the erofs layer's device, while fstat of the
-path reports a per-layer pseudo device that every mount allocates anew. Keys
+of an erofs image under an ext4 upper layer: a mapping reports the overlay's own
+device, while fstat of the path reports a pseudo device of the file's layer, and
+every mount allocates both anew. Keys
 (`FileKey`, `ProfileKey`) and persistent JIT identities therefore leave the
 device out for files on overlayfs, and a unit still compares the bytes.
 

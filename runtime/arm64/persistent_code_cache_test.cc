@@ -780,8 +780,9 @@ TEST_F(PersistentCodeCacheTest, ReopensOnDiskAndExecutesAtAnotherGuestAndHostAdd
 }
 
 // Waydroid's /system is an overlay over the erofs system image: a mapping of
-// a guest library there reports the erofs device, fstat of its path the
-// overlay's pseudo device. Its records must still be written and found.
+// a guest library there reports the overlay's device, fstat of its path a
+// pseudo device of the erofs layer. Its records must still be written and
+// found.
 TEST_F(PersistentCodeCacheTest, OverlaySourceRecordsSurviveReopen) {
   constexpr const char* kPath = "/system/lib64/arm64/libc.so";
   constexpr uint32_t kRet = 0xd65f03c0;
