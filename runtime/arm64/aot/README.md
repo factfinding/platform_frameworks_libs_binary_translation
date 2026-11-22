@@ -277,6 +277,21 @@ For private test brokers and their consumers, the environment (only) lowers
 the limits: `BERBERIS_AOT_PROFILE_MIN_BYTES` (32 MiB), `_MIN_OFFSETS` (1024)
 and `_BATCH` (4096).
 
+### Guest system libraries
+
+Every ARM64 application loads the native bridge's guest system libraries: the
+ARM64 builds of libc, libm, libdl, liblog, libz, libc++ and the other
+`/system/lib64/arm64/*.so` files, and the guest linker
+`/system/bin/arm64/linker64` (the proxy libraries' stubs are among them too).
+They belong to no package, so the package inventory never listed them, and
+each application translated them again into its own JIT cache. The broker adds
+them to every inventory itself (`kSystemSourceDirectory`; the linker is named
+because system cannot list `/system/bin/arm64`, root:shell 0751). Their
+artifacts live in the same store and serve any UID, since every application
+can read the libraries; all processes map the same artifact pages. A new
+system image changes their file identities and a new library their keys, so
+both rebuild them. They follow the `system` policy below and compile first.
+
 ### Compile policy and control
 
 A library update invalidates the whole system store, and compiling every installed
@@ -291,6 +306,9 @@ narrows that work and survives library updates:
   permissive package. Package names come from `/data/system/packages.list`.
 - Off stops new compiles only; existing artifacts keep serving lookups until
   they are cleared. Consumer lookups follow the same policy.
+- `system on|off` (on by default) covers the guest system libraries (below),
+  in either mode and before everything else. Only `system off` is written, so
+  a library that predates the line still reads a default policy.
 - `workers N` (1–4, default 1) runs N system compilers at once. Each compiles
   one source (an ELF or an APK slice), so an application's libraries compile
   side by side. Compilers only use idle CPU but share SMT siblings, caches and
@@ -317,14 +335,18 @@ berberis_aot ctl mode all|selected
 berberis_aot ctl pause|resume
 berberis_aot ctl workers 1-4
 berberis_aot ctl app PACKAGE on|off|default
+berberis_aot ctl system on|off               # the guest system libraries
 berberis_aot ctl clear PACKAGE [aot|jit|all] [stop]
-berberis_aot ctl rebuild PACKAGE             # clear, then compile first
+berberis_aot ctl clear system                # their artifacts only
+berberis_aot ctl rebuild PACKAGE|system      # clear, then compile first
 ```
 
 Status lists, per package, its sources, compile jobs, published artifacts and
 bytes, queued, failed and no-entry-point jobs with their reasons, and private
-artifacts; globally the store size, free space, queues and the running system
-and private jobs with CPU time and budget. The broker reads a compiler's CPU
+artifacts; the same for the guest system libraries under `system`, with its
+policy; globally the store size, free space, queues and the running system
+and private jobs with CPU time and budget (`system` marks a running guest
+system library). The broker reads a compiler's CPU
 time from its process CPU-time clock (all threads): Android mounts /proc with
 `hidepid=invisible`, so outside the readproc group `/proc/PID/stat` of a child
 running as nobody does not exist. Run as root, the client also reports

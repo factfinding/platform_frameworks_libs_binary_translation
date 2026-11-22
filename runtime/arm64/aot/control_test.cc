@@ -67,6 +67,31 @@ TEST(AotControlTest, PolicyRoundTripsAndRejectsUnknownText) {
     EXPECT_FALSE(ParseWorkers(bad, &workers)) << bad;
 }
 
+TEST(AotControlTest, PolicySystemLibraries) {
+  AotPolicy policy;
+  EXPECT_TRUE(policy.system);
+  // On, the default, is not written, so older libraries still read the policy.
+  EXPECT_EQ(FormatAotPolicy(policy), "BERBERIS-AOT-POLICY-1\nmode all\npaused no\nworkers 1\n");
+  policy.system = false;
+  const std::string text = FormatAotPolicy(policy);
+  EXPECT_EQ(text, "BERBERIS-AOT-POLICY-1\nmode all\npaused no\nworkers 1\nsystem off\n");
+  AotPolicy parsed;
+  ASSERT_TRUE(ParseAotPolicy(text, &parsed));
+  EXPECT_FALSE(parsed.system);
+  ASSERT_TRUE(ParseAotPolicy("BERBERIS-AOT-POLICY-1\nsystem on\n", &parsed));
+  EXPECT_TRUE(parsed.system);
+  for (const char* bad : {"BERBERIS-AOT-POLICY-1\nsystem maybe\n",
+                          "BERBERIS-AOT-POLICY-1\nsystem off\nsystem on\n",
+                          "BERBERIS-AOT-POLICY-1\nsystem\n"})
+    EXPECT_FALSE(ParseAotPolicy(bad, &parsed)) << bad;
+  ControlCommand command;
+  ASSERT_TRUE(ParseControlCommand("system off", &command));
+  EXPECT_EQ(command.verb, "system");
+  EXPECT_EQ(command.args, std::vector<std::string>{"off"});
+  ASSERT_TRUE(ParseControlCommand("rebuild system", &command));
+  EXPECT_EQ(command.args, std::vector<std::string>{"system"});
+}
+
 TEST(AotControlTest, PackagesListMapsAppIds) {
   const auto map = ParsePackagesList(
       "com.example.one 10123 0 /data/user/0/com.example.one default:targetSdkVersion=34 3003\n"

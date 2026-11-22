@@ -37,6 +37,8 @@
 #include <cstring>
 #include <ctime>
 #include <deque>
+#include <functional>
+#include <iterator>
 #include <map>
 #include <set>
 #include <sstream>
@@ -54,6 +56,12 @@ constexpr size_t kMaxManifest = 8 * 1024 * 1024;  // Control metadata, never cod
 constexpr size_t kMaxPendingJobs = 1024;          // Bound broker memory, not artifact size.
 constexpr size_t kMaxPolicy = 256 * 1024;
 constexpr uid_t kShellUid = 2000;
+// Guest system libraries of the native bridge: every ARM64 application loads
+// them, so they are sources of their own (policy `system`) whose artifacts
+// serve any UID. /system/bin/arm64 is not listable by system (root:shell
+// 0751), so its guest linker is named.
+constexpr const char* kSystemSourceDirectory = "/system/lib64/arm64";
+constexpr const char* kSystemSourceFiles[] = {"/system/bin/arm64/linker64"};
 bool Number(std::string_view text, uint64_t* value) {
   auto [end, error] = std::from_chars(text.data(), text.data() + text.size(), *value);
   return error == std::errc() && end == text.data() + text.size();
@@ -97,6 +105,7 @@ bool StoreText(const std::string& path, const std::string& text) {
 }
 struct Source {
   std::string path;
+  bool system = false;  // A guest system library (kSystemSourceDirectory).
   std::set<uid_t> users;
   std::vector<AotSourceRange> ranges;
   std::vector<std::string> profile_keys;  // ProfileKey() of each range.
@@ -110,6 +119,34 @@ struct Job {
 };
 bool ProfileUnits(const LiteTranslateParams& params) {
   return params.enable_aot_function_units && AotProfileUnitsEnabled();
+}
+// Adds the guest system libraries (kSystemSourceDirectory, kSystemSourceFiles)
+// to an inventory. They belong to no package; an application that lists one of
+// them too does not change that.
+void AddSystemSources(std::map<std::string, Source>* sources) {
+  std::vector<std::string> paths(std::begin(kSystemSourceFiles), std::end(kSystemSourceFiles));
+  if (DIR* directory = opendir(kSystemSourceDirectory)) {
+    while (auto* entry = readdir(directory)) {
+      const std::string name = entry->d_name;
+      if (name.ends_with(".so")) paths.push_back(std::string(kSystemSourceDirectory) + "/" + name);
+    }
+    closedir(directory);
+  }
+  std::sort(paths.begin(), paths.end());
+  for (const auto& path : paths) {
+    auto source = OpenSource(path);
+    if (source < 0) continue;
+    auto ranges = SourceRanges(source);  // Empty unless an ARM64 ELF file.
+    const std::string id = ranges.empty() ? std::string() : SourceId(source);
+    if (id.empty()) continue;
+    auto& record = (*sources)[id];
+    if (record.path.empty()) {
+      record.path = path;
+      record.ranges = std::move(ranges);
+      for (auto range : record.ranges) record.profile_keys.push_back(ProfileKey(source, range));
+    }
+    record.system = true;
+  }
 }
 
 class Broker {
@@ -142,6 +179,7 @@ class Broker {
       }
       record.users.insert(uid);
     }
+    AddSystemSources(&next);
     if (persist && !StoreText(store_ + "/packages", manifest)) return false;
     sources_ = std::move(next);
     // Package/source generations prevent reuse after uninstall, UID recycling or
@@ -173,7 +211,7 @@ class Broker {
     // Two passes so that the pending-job bound never crowds out preferred work.
     for (bool first : {true, false}) {
       for (const auto& [id, source] : sources_) {
-        const AotDecision decision = DecideCompile(policy_, PackagesOf(source));
+        const AotDecision decision = Decide(source);
         if (first != (decision == AotDecision::kPriority || rebuilding.contains(id))) continue;
         for (auto range : source.ranges) Queue(id, source, range, params, 0, decision);
       }
@@ -184,8 +222,7 @@ class Broker {
     });
     // A policy change can withdraw running jobs; that is not a failure.
     for (auto& slot : slots_)
-      if (slot.child > 0 && !slot.job.rebuild &&
-          DecideCompile(policy_, PackagesOfId(slot.job.id)) == AotDecision::kSkip)
+      if (slot.child > 0 && !slot.job.rebuild && DecideId(slot.job.id) == AotDecision::kSkip)
         Cancel(slot);
     fprintf(stderr,
             "berberis-aotd: %s sources=%zu priority=%zu queued=%zu retries=%zu\n",
@@ -272,7 +309,7 @@ class Broker {
       return respond(Status::kInvalid);
     const std::string id = SourceId(source);
     auto record = sources_.find(id);
-    if (record == sources_.end() || !record->second.users.contains(peer.uid))
+    if (record == sources_.end() || !UsableBy(record->second, peer.uid))
       return respond(Status::kDenied);
     // Verify the installed pathname still resolves to the registered inode.
     // This also closes the interval before the package-change broadcast arrives.
@@ -296,12 +333,7 @@ class Broker {
     bool verity = false;
     auto artifact = OpenArtifact(key, id, &verity);
     if (artifact >= 0) return respond(Status::kHit, artifact, verity);
-    Queue(id,
-          record->second,
-          range,
-          params,
-          request.entry,
-          DecideCompile(policy_, PackagesOf(record->second)));
+    Queue(id, record->second, range, params, request.entry, Decide(record->second));
     respond(Status::kMiss);
   }
   void Tick() {
@@ -386,7 +418,7 @@ class Broker {
       return Status::kInvalid;
     const std::string id = SourceId(source);
     auto record = sources_.find(id);
-    if (record == sources_.end() || !record->second.users.contains(uid)) return Status::kDenied;
+    if (record == sources_.end() || !UsableBy(record->second, uid)) return Status::kDenied;
     auto current = OpenSource(record->second.path);
     if (current < 0 || SourceId(current) != id) return Status::kMiss;
     const AotSourceRange range{request.source_offset, request.source_size};
@@ -414,12 +446,7 @@ class Broker {
           !ProfileCompileDue(
               state.profile, std::max<time_t>(0, now - state.changed), ProfileMinOffsets()))
         continue;
-      Queue(state.id,
-            source->second,
-            state.range,
-            params,
-            0,
-            DecideCompile(policy_, PackagesOf(source->second)));
+      Queue(state.id, source->second, state.range, params, 0, Decide(source->second));
     }
   }
   // One concurrent system compiler.
@@ -792,6 +819,21 @@ class Broker {
     auto found = sources_.find(id);
     return found == sources_.end() ? std::vector<std::string>{} : PackagesOf(found->second);
   }
+  // Guest system libraries follow `system` and come first; the other sources
+  // follow their packages.
+  AotDecision Decide(const Source& source) const {
+    if (source.system) return policy_.system ? AotDecision::kPriority : AotDecision::kSkip;
+    return DecideCompile(policy_, PackagesOf(source));
+  }
+  AotDecision DecideId(const std::string& id) const {
+    auto found = sources_.find(id);
+    return found == sources_.end() ? DecideCompile(policy_, {}) : Decide(found->second);
+  }
+  // A guest system library is readable by every application, and so is its
+  // artifact; an installed package's sources serve only its own UIDs.
+  static bool UsableBy(const Source& source, uid_t uid) {
+    return source.system || source.users.contains(uid);
+  }
   bool KnownPackage(const std::string& package) const {
     for (const auto& [app, names] : packages_)
       if (std::find(names.begin(), names.end(), package) != names.end()) return true;
@@ -859,6 +901,18 @@ class Broker {
       Requeue("policy");
       return done(",\"package\":" + JsonString(args[0]) + ",\"policy\":" + JsonString(args[1]));
     }
+    if (verb == "system" && args.size() == 1 && (args[0] == "on" || args[0] == "off")) {
+      policy_.system = args[0] == "on";
+      if (!SavePolicy(error)) return false;
+      Requeue("policy");
+      return done(",\"system\":" + JsonString(args[0]));
+    }
+    if ((verb == "clear" || verb == "rebuild") && args.size() == 1 && args[0] == "system") {
+      std::string fields =
+          ClearSources([](const Source& source) { return source.system; }, verb == "rebuild");
+      Requeue(verb == "rebuild" ? "rebuild" : "cleared");
+      return done(",\"system\":true" + fields);
+    }
     if ((verb == "clear" || verb == "rebuild") && args.size() == 1 && ValidPackageName(args[0])) {
       if (!KnownPackage(args[0])) {
         *error = "unknown package " + args[0];
@@ -874,13 +928,30 @@ class Broker {
   // Removes the system and private artifacts and failure records of every
   // source the package uses, including sources it shares with other packages.
   std::string ClearPackage(const std::string& package, bool rebuild) {
-    uint64_t bytes = 0, artifacts = 0, shared = 0, sources = 0, profiles = 0;
+    uint64_t shared = 0;
+    std::string fields = ClearSources(
+        [&](const Source& source) {
+          const auto packages = PackagesOf(source);
+          if (std::find(packages.begin(), packages.end(), package) == packages.end()) return false;
+          shared += packages.size() > 1;
+          return true;
+        },
+        rebuild);
+    uint64_t private_bytes = 0;
+    for (const auto& [app, names] : packages_)
+      if (std::find(names.begin(), names.end(), package) != names.end())
+        private_bytes += private_.ClearApp(app);
+    return fields + ",\"shared\":" + std::to_string(shared) +
+           ",\"private_bytes\":" + std::to_string(private_bytes);
+  }
+  // Removes the system artifacts and failure records of the sources `selected`
+  // picks, and their profiles unless rebuilding (a rebuild compiles them first).
+  std::string ClearSources(const std::function<bool(const Source&)>& selected, bool rebuild) {
+    uint64_t bytes = 0, artifacts = 0, sources = 0, profiles = 0;
     const auto params = SystemCompileParams();
     for (const auto& [id, source] : sources_) {
-      const auto packages = PackagesOf(source);
-      if (std::find(packages.begin(), packages.end(), package) == packages.end()) continue;
+      if (!selected(source)) continue;
       ++sources;
-      if (packages.size() > 1) ++shared;
       auto fd = OpenSource(source.path);
       if (fd < 0 || SourceId(fd) != id) continue;
       for (auto range : source.ranges) {
@@ -903,14 +974,9 @@ class Broker {
           profiles_.erase(profile);
         }
     }
-    uint64_t private_bytes = 0;
-    for (const auto& [app, names] : packages_)
-      if (std::find(names.begin(), names.end(), package) != names.end())
-        private_bytes += private_.ClearApp(app);
-    return ",\"sources\":" + std::to_string(sources) + ",\"shared\":" + std::to_string(shared) +
+    return ",\"sources\":" + std::to_string(sources) +
            ",\"artifacts\":" + std::to_string(artifacts) + ",\"bytes\":" + std::to_string(bytes) +
-           ",\"profiles\":" + std::to_string(profiles) +
-           ",\"private_bytes\":" + std::to_string(private_bytes);
+           ",\"profiles\":" + std::to_string(profiles);
   }
   std::string StatusJson() {
     struct App {
@@ -921,11 +987,15 @@ class Broker {
       std::vector<std::string> failures;
     };
     std::map<std::string, App> apps;
+    App system;  // The guest system libraries, apart from any package.
     const auto params = SystemCompileParams();
     for (const auto& [id, source] : sources_) {
-      auto packages = PackagesOf(source);
-      if (packages.empty())
-        for (uid_t uid : source.users) packages.push_back("uid:" + std::to_string(uid));
+      std::vector<std::string> packages;
+      if (!source.system) {
+        packages = PackagesOf(source);
+        if (packages.empty())
+          for (uid_t uid : source.users) packages.push_back("uid:" + std::to_string(uid));
+      }
       auto fd = OpenSource(source.path);
       const bool current = fd >= 0 && SourceId(fd) == id;
       std::vector<std::string> failures;
@@ -963,8 +1033,7 @@ class Broker {
           profile_compiled += compiled;
         }
       }
-      for (const auto& package : packages) {
-        auto& app = apps[package];
+      auto add = [&](App& app) {
         for (uid_t uid : source.users) app.uids.insert(uid);
         ++app.sources;
         app.profile_offsets += profile_offsets;
@@ -978,7 +1047,9 @@ class Broker {
         app.profile_waiting += profile_waiting;
         for (const auto& failure : failures)
           if (app.failures.size() < 32) app.failures.push_back(failure);
-      }
+      };
+      if (source.system) add(system);
+      for (const auto& package : packages) add(apps[package]);
     }
     for (const auto& [uid, usage] : private_.Stats()) {
       for (const auto& package : PackagesOfUid(uid)) {
@@ -1027,12 +1098,15 @@ class Broker {
     for (const auto& slot : slots_) {
       if (slot.child <= 0) continue;
       std::string packages;
-      for (const auto& name : PackagesOfId(slot.job.id))
-        packages += (packages.empty() ? "" : ",") + JsonString(name);
+      auto source = sources_.find(slot.job.id);
+      const bool system_source = source != sources_.end() && source->second.system;
+      if (!system_source)
+        for (const auto& name : PackagesOfId(slot.job.id))
+          packages += (packages.empty() ? "" : ",") + JsonString(name);
       const std::string entry =
           "{\"path\":" + JsonString(slot.job.path) +
           ",\"offset\":" + std::to_string(slot.job.options.source_range.offset) +
-          ",\"packages\":[" + packages + "]" +
+          ",\"packages\":[" + packages + "]" + ",\"system\":" + (system_source ? "true" : "false") +
           ",\"cpu\":" + std::to_string(CompilerCpuSeconds(slot.child)) +
           ",\"budget\":" + std::to_string(slot.budget) +
           ",\"elapsed\":" + std::to_string(uint64_t(time(nullptr) - slot.started)) +
@@ -1057,6 +1131,19 @@ class Broker {
     } else {
       json += "null";
     }
+    // The guest system libraries: shared by every application, so not in "apps".
+    std::string system_failures;
+    for (const auto& failure : system.failures)
+      system_failures += (system_failures.empty() ? "" : ",") + failure;
+    json += std::string(",\"system\":{\"policy\":") + (policy_.system ? "\"on\"" : "\"off\"") +
+            ",\"sources\":" + std::to_string(system.sources) +
+            ",\"jobs\":" + std::to_string(system.jobs) +
+            ",\"published\":" + std::to_string(system.published) +
+            ",\"bytes\":" + std::to_string(system.bytes) +
+            ",\"queued\":" + std::to_string(system.queued) +
+            ",\"failed\":" + std::to_string(system.failed) +
+            ",\"no_entry\":" + std::to_string(system.no_entry) + ",\"failures\":[" +
+            system_failures + "]}";
     json += ",\"apps\":[";
     bool first = true;
     for (const auto& [package, app] : apps) {
@@ -1309,10 +1396,13 @@ int ControlMain(int argc, char** argv) {
             "       berberis_aot ctl pause|resume\n"
             "       berberis_aot ctl workers 1-4\n"
             "       berberis_aot ctl app PACKAGE on|off|default\n"
+            "       berberis_aot ctl system on|off\n"
             "       berberis_aot ctl clear PACKAGE [aot|jit|all] [stop]\n"
-            "       berberis_aot ctl rebuild PACKAGE\n"
+            "       berberis_aot ctl clear system\n"
+            "       berberis_aot ctl rebuild PACKAGE|system\n"
             "Prints one JSON document. Clearing the JIT cache needs root and a\n"
-            "stopped application; \"stop\" force-stops it first.\n");
+            "stopped application; \"stop\" force-stops it first. \"system\" names\n"
+            "the guest system libraries (/system/lib64/arm64, the guest linker).\n");
     return 2;
   };
   if (argc < 3) return usage();
@@ -1331,6 +1421,12 @@ int ControlMain(int argc, char** argv) {
            document.c_str(),
            getuid() == 0 ? JitCacheStatus().c_str() : "null");
     return 0;
+  }
+  if (verb == "clear" && words.size() == 2 && words[1] == "system") {
+    // Only AOT artifacts: each application's JIT cache is its own.
+    const bool ok = ControlRequest("clear system\n", &document);
+    printf("{\"aot\":%s,\"jit\":null}\n", document.c_str());
+    return ok ? 0 : 1;
   }
   if (verb == "clear" && (words.size() == 2 || words.size() == 3 || words.size() == 4)) {
     const std::string& package = words[1];

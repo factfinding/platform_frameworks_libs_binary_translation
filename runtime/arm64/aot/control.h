@@ -21,6 +21,11 @@ namespace berberis::aot {
 // A source shared by several packages (shared UIDs, several users) follows the
 // most permissive of them. Applications set on are compiled first. Existing
 // artifacts keep serving lookups either way; clearing removes them.
+//
+// - system (on by default) compiles the guest system libraries of the native
+//   bridge (/system/lib64/arm64 and the guest linker), first and in either
+//   mode: every ARM64 application loads them. Only "system off" is written,
+//   so a library without this line still reads a default policy.
 enum class AotMode { kAll, kSelected };
 // Concurrent system compilers. Each compiles one source (an ELF or an APK
 // slice), so an application's libraries can compile side by side. Compilers
@@ -31,6 +36,7 @@ struct AotPolicy {
   AotMode mode = AotMode::kAll;
   bool paused = false;
   unsigned workers = 1;
+  bool system = true;
   std::map<std::string, bool> apps;  // true: on, false: off.
 };
 std::string FormatAotPolicy(const AotPolicy& policy);

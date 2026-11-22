@@ -68,6 +68,7 @@ std::string FormatAotPolicy(const AotPolicy& policy) {
   text += policy.mode == AotMode::kAll ? "all" : "selected";
   text += policy.paused ? "\npaused yes\n" : "\npaused no\n";
   text += "workers " + std::to_string(policy.workers) + "\n";
+  if (!policy.system) text += "system off\n";
   for (const auto& [package, on] : policy.apps)
     text += "app " + package + (on ? " on\n" : " off\n");
   return text;
@@ -76,7 +77,7 @@ std::string FormatAotPolicy(const AotPolicy& policy) {
 bool ParseAotPolicy(const std::string& text, AotPolicy* policy) {
   AotPolicy result;
   std::string_view rest(text);
-  bool header = false;
+  bool header = false, system = false;
   while (!rest.empty()) {
     const size_t end = rest.find('\n');
     if (end == std::string_view::npos) return false;  // Complete lines only.
@@ -96,6 +97,10 @@ bool ParseAotPolicy(const std::string& text, AotPolicy* policy) {
       result.paused = fields[1] == "yes";
     else if (fields.size() == 2 && fields[0] == "workers") {
       if (!ParseWorkers(fields[1], &result.workers)) return false;
+    } else if (fields.size() == 2 && fields[0] == "system" && !system &&
+               (fields[1] == "on" || fields[1] == "off")) {
+      result.system = fields[1] == "on";
+      system = true;
     } else if (fields.size() == 3 && fields[0] == "app" && ValidPackageName(fields[1]) &&
                (fields[2] == "on" || fields[2] == "off")) {
       if (!result.apps.emplace(std::string(fields[1]), fields[2] == "on").second) return false;
