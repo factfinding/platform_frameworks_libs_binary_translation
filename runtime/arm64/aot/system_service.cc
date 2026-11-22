@@ -198,8 +198,9 @@ class Broker {
     Requeue("reconciled");
     return true;
   }
-  // Rebuilds the queues from the inventory and the policy: applications set on
-  // and requested rebuilds first, then other allowed sources, then due retries.
+  // Rebuilds the queues from the inventory and the policy: the guest system
+  // libraries, applications set on and requested rebuilds first, then other
+  // allowed sources, then due retries.
   void Requeue(const char* why) {
     queued_.clear();
     priority_.clear();
@@ -209,13 +210,17 @@ class Broker {
     std::set<std::string> rebuilding;
     for (const auto& [key, id] : rebuild_) rebuilding.insert(id);
     // Two passes so that the pending-job bound never crowds out preferred work.
-    for (bool first : {true, false}) {
-      for (const auto& [id, source] : sources_) {
-        const AotDecision decision = Decide(source);
-        if (first != (decision == AotDecision::kPriority || rebuilding.contains(id))) continue;
-        for (auto range : source.ranges) Queue(id, source, range, params, 0, decision);
-      }
-    }
+    // Within each, the guest system libraries go ahead of the applications'
+    // sources: every application loads them (sources_ is ordered by id, which
+    // otherwise interleaved them with the applications set on).
+    for (bool first : {true, false})
+      for (bool system : {true, false})
+        for (const auto& [id, source] : sources_) {
+          if (source.system != system) continue;
+          const AotDecision decision = Decide(source);
+          if (first != (decision == AotDecision::kPriority || rebuilding.contains(id))) continue;
+          for (auto range : source.ranges) Queue(id, source, range, params, 0, decision);
+        }
     // Sources that never failed come first; a retry never delays new work.
     std::stable_sort(retries_.begin(), retries_.end(), [](const Job& a, const Job& b) {
       return a.failures < b.failures;
