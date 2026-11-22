@@ -209,9 +209,15 @@ void GuestMapShadow::SetExecutable(GuestAddr start, size_t size) {
 void GuestMapShadow::ClearExecutable(GuestAddr start, size_t size) {
 #if defined(__loongarch__) && defined(NATIVE_BRIDGE_GUEST_ARCH_ARM64)
   NotifyCodeSourceMappingChange(start, size);
-#endif
-#if defined(__loongarch__) && defined(NATIVE_BRIDGE_GUEST_ARCH_ARM64)
-  TranslationCache::GetInstance()->NotifyGuestMappingChange();
+  // Every guest mmap, munmap and mprotect without PROT_EXEC gets here, most
+  // of them for memory that holds no guest code (heaps, stacks, data files).
+  // Such a change cannot affect a translation, an AOT lookup or a disk cache
+  // load, so it leaves the invalidation epoch alone: advancing it failed every
+  // AOT lookup it raced with, whose entry then stayed in JIT, and discarded
+  // the units' kept source checks (Genshin makes dozens of such calls per
+  // second). Removing executable pages still notifies, before clearing them.
+  if (GetExecutable(start, size) != kBitUnset)
+    TranslationCache::GetInstance()->NotifyGuestMappingChange();
 #endif
   if (!IsConfigFlagSet(kDeterministicTracing)) {
     TRACE("ClearExecutable: %zx..%zx", start, start + size);

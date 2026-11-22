@@ -553,6 +553,32 @@ TEST_F(MappedAotTest, FunctionUnitEntriesLookUpAndRun) {
   EXPECT_EQ(state.cpu.insn_addr, Pc(1) + 8 + 12);
 }
 
+// Mapping changes of memory without guest code (heaps, stacks, data files)
+// leave the invalidation epoch alone: an AOT lookup racing with one failed,
+// and its entry stayed in JIT. Changes of executable memory still advance it.
+TEST(GuestMapShadowEpochTest, OnlyChangesOfExecutableMemoryAdvanceTheEpoch) {
+  auto* shadow = GuestMapShadow::GetInstance();
+  auto* cache = TranslationCache::GetInstance();
+  const size_t page = getpagesize();
+  void* memory =
+      mmap(nullptr, 2 * page, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+  ASSERT_NE(memory, MAP_FAILED);
+  const GuestAddr data = ToGuestAddr(memory), code = data + page;
+  shadow->ClearExecutable(data, 2 * page);  // Whatever an earlier test left there.
+  uint64_t epoch = cache->invalidation_epoch();
+  shadow->ClearExecutable(data, 2 * page);
+  EXPECT_EQ(cache->invalidation_epoch(), epoch);
+  shadow->SetExecutable(code, page);
+  EXPECT_GT(cache->invalidation_epoch(), epoch);
+  epoch = cache->invalidation_epoch();
+  shadow->ClearExecutable(data, page);  // The data page holds no code.
+  EXPECT_EQ(cache->invalidation_epoch(), epoch);
+  shadow->ClearExecutable(data, 2 * page);  // Also the code page.
+  EXPECT_GT(cache->invalidation_epoch(), epoch);
+  EXPECT_FALSE(shadow->IsExecutable(code, page));
+  munmap(memory, 2 * page);
+}
+
 // A call's return point is an entry also where a branch of the unit targets
 // it (the join of `if (x) f();`): the callee returns through the dispatcher.
 // A leader that is only a branch target is no entry.
