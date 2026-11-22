@@ -90,6 +90,7 @@ void Compile(const std::vector<uint32_t>& words,
   LiteTranslateParams p;
   p.enable_data_recovery = TestDataRecovery();
   p.enable_home_values = TestHomeValues();
+  p.enable_home_residency = getenv("BERBERIS_TEST_HOME_RESIDENCY") != nullptr;
   p.allow_dispatch = false;
   p.enable_integer_ir = true;
   p.enable_unified_native = true;

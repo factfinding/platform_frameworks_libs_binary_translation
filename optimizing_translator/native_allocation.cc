@@ -139,6 +139,80 @@ std::optional<NativeAllocation> AllocateNative(const Region& r,
   std::vector<std::vector<ValueId>> conflict(count), affinity(count);
   const auto frequency =
       options.loop_frequency ? EstimateBlockFrequencies(r) : std::vector<unsigned>{};
+  // home_residency (NativeAllocationOptions). Not GPR/vector slots: NZCV and
+  // the FP control and status words have special lowerings, and the exclusive
+  // monitor is rarely live.
+  std::vector<bool> resident(count);
+  if (options.home_residency) {
+    const auto freq = frequency.empty() ? EstimateBlockFrequencies(r) : frequency;
+    const auto homes = HomeSlots(r);
+    std::vector<bool> computed(count);
+    for (const auto& b : r.blocks) {
+      for (const auto& n : b.nodes)
+        if (observable(n))
+          for (auto v : Inputs(n))
+            if (v != kInvalid) computed[v] = true;
+      for (auto v : {b.condition, b.dynamic_target, b.runtime_operand})
+        if (v != kInvalid) computed[v] = true;
+    }
+    auto forwarding = [&](unsigned bi, unsigned s) {
+      return bi >= r.entry_count && s < kNzcvSlot && scores[s] &&
+             !computed[r.blocks[bi].parameters[s]];
+    };
+    std::vector<ValueId> chain(count);
+    std::iota(chain.begin(), chain.end(), 0);
+    auto find = [&](ValueId v) {
+      while (chain[v] != v) {
+        chain[v] = chain[chain[v]];
+        v = chain[v];
+      }
+      return v;
+    };
+    for (unsigned bi = r.entry_count; bi < r.blocks.size(); ++bi)
+      for (const auto& e : r.blocks[bi].successors)
+        if (e.target != kInvalid)
+          for (unsigned s = 0; s < kNzcvSlot; ++s)
+            if (forwarding(bi, s) && forwarding(e.target, s) &&
+                e.arguments[s] == r.blocks[bi].parameters[s])
+              chain[find(r.blocks[e.target].parameters[s])] = find(r.blocks[bi].parameters[s]);
+    // Per chain: what residency saves (exit write-backs of values not equal
+    // to their homes, and entry imports) against what it costs (stores where
+    // another value enters the chain, loads where the chain's value leaves it
+    // for a candidate), each at its block's estimated frequency.
+    std::vector<uint64_t> gain(count), cost(count);
+    std::vector<bool> entered(r.blocks.size());
+    for (unsigned e = 0; e < r.entry_count; ++e) entered[r.blocks[e].successors[0].target] = true;
+    for (unsigned bi = r.entry_count; bi < r.blocks.size(); ++bi) {
+      const auto& b = r.blocks[bi];
+      unsigned exits = b.runtime != RuntimeOperation::kNone || b.dynamic_target != kInvalid;
+      if (!exits)
+        for (const auto& e : b.successors) exits += e.target == kInvalid;
+      for (unsigned s = 0; s < kNzcvSlot; ++s) {
+        const auto p = b.parameters[s];
+        if (forwarding(bi, s)) {
+          const auto root = find(p);
+          if (homes[p] != int(s) || !options.home_values) gain[root] += uint64_t(exits) * freq[bi];
+          if (entered[bi]) gain[root] += freq[bi];
+          for (const auto& e : b.successors)
+            if (e.target != kInvalid && e.arguments[s] == p && !forwarding(e.target, s))
+              cost[root] += freq[bi];
+        }
+        for (const auto& e : b.successors) {
+          if (e.target == kInvalid || !forwarding(e.target, s)) continue;
+          const auto a = e.arguments[s];
+          const bool inside = a == p && forwarding(bi, s);
+          if (!inside && !(options.home_values && homes[a] == int(s)))
+            cost[find(r.blocks[e.target].parameters[s])] += freq[bi];
+        }
+      }
+    }
+    for (unsigned bi = r.entry_count; bi < r.blocks.size(); ++bi)
+      for (unsigned s = 0; s < kNzcvSlot; ++s)
+        if (forwarding(bi, s)) {
+          const auto root = find(r.blocks[bi].parameters[s]);
+          resident[r.blocks[bi].parameters[s]] = gain[root] > cost[root];
+        }
+  }
   // Dying-operand reuse inside a block, weighted like a forward edge copy of
   // the same frequency: either way a missed preference costs one move there.
   std::map<std::pair<ValueId, ValueId>, unsigned> reuse_weights;
@@ -181,7 +255,7 @@ std::optional<NativeAllocation> AllocateNative(const Region& r,
       // forwarding an untouched architectural register keeps its existing home.
       // There is no fixed half-bank reservation; pressure decides which values spill.
       // Entry blocks receive the guest state from outside, in its homes.
-      if (bi >= r.entry_count && scores[s] && out.last_use[id] >= 0) {
+      if (bi >= r.entry_count && scores[s] && out.last_use[id] >= 0 && !resident[id]) {
         candidate[id] = true;
         ordered.push_back(id);
       }

@@ -137,6 +137,7 @@ LiteTranslateParams SystemCompileParams() {
   p.enable_live_range_splitting =
       enabled("BERBERIS_LIVE_RANGE_SPLITTING", "berberis.live_range_splitting", false);
   p.enable_home_values = enabled("BERBERIS_HOME_VALUES", "berberis.home_values", false);
+  p.enable_home_residency = enabled("BERBERIS_HOME_RESIDENCY", "berberis.home_residency", false);
   {
     ConfigStr config("BERBERIS_FAST_ESTIMATE", "berberis.fast_estimate");
     const char* value = config.get();

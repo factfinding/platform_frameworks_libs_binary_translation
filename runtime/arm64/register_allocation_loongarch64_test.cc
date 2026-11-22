@@ -493,6 +493,46 @@ TEST(RegisterAllocationQuality, ScalableAllocationIsIdentical) {
     EXPECT_NE(option, &LiteTranslateParams::enable_scalable_allocation);
 }
 
+// home_residency: a value set before a loop that calls out of a
+// function-level unit and used after it stays in its home through the loop,
+// so the call's exit and the return point's entry move nothing for it.
+TEST(RegisterAllocationQuality, HomeResidencyKeepsAValueAcrossCallsInItsHome) {
+  const uint32_t words[]{
+      0x1e612808,  // 0x1000 fadd d8, d0, d1
+      0xd2800213,  //        mov x19, #16
+      0x940003fe,  // 0x1008 bl 0x2000 (exits; 0x100c is an entry)
+      0xf1000673,  // 0x100c subs x19, x19, #1
+      0x54ffffc1,  //        b.ne 0x1008
+      0x1e682900,  // 0x1014 fadd d0, d8, d8
+      0xd65f03c0,  //        ret
+  };
+  const uint64_t entries[]{0x100c};
+  auto built = opt::BuildArm64Region(words, 0x1000, 256, {}, entries);
+  ASSERT_TRUE(built.region);
+  const auto& region = *built.region;
+  constexpr unsigned kD8 = 32 + 8;
+  for (bool residency : {false, true}) {
+    SCOPED_TRACE(residency);
+    opt::NativeAllocationOptions options{.loop_frequency = true, .home_residency = residency};
+    auto plan = opt::AllocateNative(region, kGprs, kVectors, options);
+    ASSERT_TRUE(plan);
+    unsigned loop_blocks = 0;
+    for (unsigned b = region.entry_count; b < region.blocks.size(); ++b) {
+      const auto& block = region.blocks[b];
+      if (block.pc != 0x1008 && block.pc != 0x100c) continue;
+      ++loop_blocks;
+      const auto& loc = plan->locations[block.parameters[kD8]];
+      ASSERT_TRUE(loc);
+      EXPECT_EQ(loc->kind == opt::LocationKind::kHome && loc->index == kD8, residency)
+          << "block 0x" << std::hex << block.pc;
+    }
+    EXPECT_EQ(loop_blocks, 2u);
+    for (unsigned snap = 0; snap < region.snapshots.size(); ++snap)
+      EXPECT_TRUE(
+          opt::LowerRecovery(region, snap, plan->locations, 1, 0, 4, {32, 32, plan->spill_bytes}));
+  }
+}
+
 TEST(RegisterAllocationQuality, SwitchesDisabledByDefaultAndKeyedSeparately) {
   LiteTranslateParams p;
   EXPECT_FALSE(p.enable_spill_slot_coalescing);

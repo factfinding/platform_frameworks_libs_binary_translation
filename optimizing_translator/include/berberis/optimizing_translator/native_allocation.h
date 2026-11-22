@@ -52,6 +52,14 @@ struct NativeAllocationOptions {
   // keeps registers such as LR or callee-saved ones it only passes through,
   // and entering or leaving it moved all of them.
   bool home_values = false;
+  // Leaves a chain of forwarding parameters of one GPR or vector slot in its
+  // home (no candidate) when the region exits and entries along it would move
+  // the value more often than entering and leaving the chain does. A
+  // forwarding parameter has no computation use in its block; the chain links
+  // the ones an edge passes on unchanged. A value used before and after a loop
+  // that calls out of a function-level unit otherwise went back to its home
+  // at every call and came back at every return.
+  bool home_residency = false;
   // With scalable: candidates up to which interference is a bit matrix
   // (2 MiB at 4096); a larger region keeps sorted adjacency vectors.
   uint32_t matrix_limit = 4096;

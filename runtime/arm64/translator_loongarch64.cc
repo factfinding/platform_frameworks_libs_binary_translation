@@ -126,6 +126,7 @@ bool g_machine_ir_enabled = false;
 bool g_machine_scheduling_enabled = false;
 bool g_live_range_splitting_enabled = false;
 bool g_home_values_enabled = false;
+bool g_home_residency_enabled = false;
 bool g_fast_estimate = false;
 bool g_memory_ir_enabled = true;
 bool g_address_folding_enabled = true;
@@ -581,6 +582,9 @@ void UpdateIntegerIRMode() {
   static ConfigStr home_values_config("BERBERIS_HOME_VALUES", "berberis.home_values");
   const char* home_values = home_values_config.get();
   g_home_values_enabled = home_values && strcmp(home_values, "1") == 0;
+  static ConfigStr home_residency_config("BERBERIS_HOME_RESIDENCY", "berberis.home_residency");
+  const char* home_residency = home_residency_config.get();
+  g_home_residency_enabled = home_residency && strcmp(home_residency, "1") == 0;
   // berberis.fast_estimate: inexact like fz_ignore and fast_nan, with the same
   // default (unset or empty means on) and per-app lookup.
   static ConfigStr estimate_config("BERBERIS_FAST_ESTIMATE", "berberis.fast_estimate");
@@ -677,6 +681,7 @@ LiteTranslateParams OptimizedCodegenParams() {
   params.enable_machine_scheduling = g_machine_scheduling_enabled;
   params.enable_live_range_splitting = g_live_range_splitting_enabled;
   params.enable_home_values = g_home_values_enabled;
+  params.enable_home_residency = g_home_residency_enabled;
   params.enable_fast_estimate = g_fast_estimate;
   params.enable_memory_ir = g_memory_ir_enabled;
   params.enable_address_folding = g_address_folding_enabled;

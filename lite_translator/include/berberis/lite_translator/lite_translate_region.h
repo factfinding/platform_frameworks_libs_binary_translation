@@ -234,6 +234,10 @@ struct LiteTranslateParams {
   // spilled, and region exits, edges and recovery records do not write them
   // back (NativeAllocationOptions::home_values).
   bool enable_home_values = false;
+  // berberis.home_residency (second-tier P1.4): a GPR or vector value that
+  // region exits and entries would move more often than its uses need stays
+  // in its home (NativeAllocationOptions::home_residency).
+  bool enable_home_residency = false;
   // Not serialized. Receives the [begin, end) guest ranges that were inlined;
   // the caller publishes them as code dependencies of the translation, so
   // invalidating them also invalidates it. Set only on the foreground JIT
