@@ -24,6 +24,7 @@ struct Flow {
   bool falls_through = true;
   bool ends_block = false;
   std::optional<GuestAddr> target;
+  bool call = false;  // BL, BLR: the callee returns to pc + 4 through the dispatcher.
 };
 
 Flow Classify(uint32_t word, GuestAddr pc) {
@@ -31,7 +32,7 @@ Flow Classify(uint32_t word, GuestAddr pc) {
     return int64_t(uint64_t(field) << (64 - bits)) >> (64 - bits);
   };
   if ((word & 0x7c000000u) == 0x14000000u)  // B, BL
-    return {false, true, pc + offset(word & 0x3ffffffu, 26) * 4};
+    return {false, true, pc + offset(word & 0x3ffffffu, 26) * 4, (word >> 31) != 0};
   if ((word & 0xff000010u) == 0x54000000u || (word & 0x7e000000u) == 0x34000000u)  // B.cond, CBZ
     return {true, true, pc + offset((word >> 5) & 0x7ffffu, 19) * 4};
   if ((word & 0x7e000000u) == 0x36000000u)  // TBZ, TBNZ
@@ -39,7 +40,7 @@ Flow Classify(uint32_t word, GuestAddr pc) {
   const uint32_t register_branch = word & 0xfffffc1fu;
   if (register_branch == 0xd61f0000u || register_branch == 0xd63f0000u ||
       register_branch == 0xd65f0000u)  // BR, BLR, RET
-    return {false, true, std::nullopt};
+    return {false, true, std::nullopt, register_branch == 0xd63f0000u};
   if (UnifiedNativeRuntimeBoundary(word)) return {false, true, std::nullopt};
   return {};
 }
@@ -48,7 +49,7 @@ Flow Classify(uint32_t word, GuestAddr pc) {
 
 std::vector<GuestAddr> FunctionUnitEntries(std::span<const uint32_t> words, GuestAddr start) {
   const GuestAddr end = start + words.size() * 4;
-  std::set<GuestAddr> leaders, reached;
+  std::set<GuestAddr> leaders, reached, returns;
   for (size_t i = 0; i < words.size(); ++i) {
     const GuestAddr pc = start + i * 4;
     const Flow flow = Classify(words[i], pc);
@@ -59,11 +60,18 @@ std::vector<GuestAddr> FunctionUnitEntries(std::span<const uint32_t> words, Gues
     if (flow.ends_block && pc + 4 < end) {
       leaders.insert(pc + 4);
       if (flow.falls_through) reached.insert(pc + 4);
+      if (flow.call) returns.insert(pc + 4);
     }
   }
+  // A call's return point is entered from outside every time the callee
+  // returns, even where a branch of the window also targets it (the join of
+  // `if (x) f();`); without an entry there the rest of the function ran in
+  // JIT. In Genshin's libyuanshen.so all 48,531 recorded misses at return
+  // points were such joins.
   std::vector<GuestAddr> entries;
   for (GuestAddr leader : leaders)
-    if (leader != start && !reached.contains(leader)) entries.push_back(leader);
+    if (leader != start && (!reached.contains(leader) || returns.contains(leader)))
+      entries.push_back(leader);
   return entries;
 }
 

@@ -17,11 +17,12 @@ namespace berberis::aot {
 
 // Second-tier P1 function-level units (LiteTranslateParams::unit_entries).
 
-// The further entries of a unit over `words` at `start`: the leaders (direct
-// branch targets inside the window and instructions after a branch, call,
-// return or runtime boundary) that no instruction of the window falls through
-// into or branches to, such as the return points of calls and code after a
-// RET reached only through a register branch. Sorted, without `start`.
+// The further entries of a unit over `words` at `start`: every return point
+// of a call (BL, BLR), and the other leaders (direct branch targets inside
+// the window and instructions after a branch, return or runtime boundary)
+// that no instruction of the window falls through into or branches to, such
+// as code after a RET reached only through a register branch. Sorted,
+// without `start`.
 std::vector<GuestAddr> FunctionUnitEntries(std::span<const uint32_t> words, GuestAddr start);
 
 struct FunctionUnit {

@@ -21,6 +21,7 @@
 #include "berberis/runtime_primitives/recovery_code.h"
 #include "berberis/runtime_primitives/translation_cache.h"
 #include "format.h"
+#include "function_units.h"
 #include "gtest/gtest.h"
 #include "private_service.h"
 
@@ -550,6 +551,25 @@ TEST_F(MappedAotTest, FunctionUnitEntriesLookUpAndRun) {
   EXPECT_EQ(state.cpu.x[1], 22u);
   EXPECT_EQ(state.cpu.x[0], 11u);
   EXPECT_EQ(state.cpu.insn_addr, Pc(1) + 8 + 12);
+}
+
+// A call's return point is an entry also where a branch of the unit targets
+// it (the join of `if (x) f();`): the callee returns through the dispatcher.
+// A leader that is only a branch target is no entry.
+TEST(FunctionUnitEntriesTest, ReturnPointsAreEntriesAlsoWhenBranchedTo) {
+  const uint32_t words[]{
+      0xb4000040,  // 0: cbz x0, 2
+      0x94000063,  // 1: bl 100 (outside the window)
+      0x91000421,  // 2: add x1, x1, #1 (return point and cbz target: an entry)
+      0xb4000042,  // 3: cbz x2, 5
+      0xd63f0060,  // 4: blr x3
+      0x91000484,  // 5: add x4, x4, #1 (return point and cbz target: an entry)
+      0x54ffffa1,  // 6: b.ne 3 (word 3 is only a branch target: no entry)
+      0xd65f03c0,  // 7: ret
+  };
+  constexpr GuestAddr kStart = 0x10000;
+  EXPECT_EQ(aot::FunctionUnitEntries(words, kStart),
+            (std::vector<GuestAddr>{kStart + 2 * 4, kStart + 5 * 4}));
 }
 
 // A function-level unit larger than the 1 KiB of hot-profile records looks
