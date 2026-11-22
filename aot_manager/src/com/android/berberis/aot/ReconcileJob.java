@@ -29,7 +29,10 @@ import java.util.concurrent.Executors;
 /** Reconciles all users, shared UIDs, split APKs and extracted native libraries. */
 public final class ReconcileJob extends JobService {
     private static final String TAG = "BerberisAotManager";
-    private static final long PROTOCOL = 0x325359534f544142L;
+    // kSystemProtocol and sizeof(SystemRequest) in runtime/arm64/aot/system_service.h.
+    // The broker also accepts the protocol 2 request (56 bytes) of older system images.
+    private static final long PROTOCOL = 0x335359534f544142L;
+    private static final int REQUEST_BYTES = 64;
     private final ExecutorService executor = Executors.newSingleThreadExecutor();
 
     @Override
@@ -117,7 +120,7 @@ public final class ReconcileJob extends JobService {
                 int uid = socket.getPeerCredentials().getUid();
                 if (uid != 1000 && uid != 0) throw new IOException("Unexpected compiler service owner");
                 socket.setSoTimeout(30000);
-                ByteBuffer request = ByteBuffer.allocate(56).order(ByteOrder.LITTLE_ENDIAN);
+                ByteBuffer request = ByteBuffer.allocate(REQUEST_BYTES).order(ByteOrder.LITTLE_ENDIAN);
                 request.putLong(PROTOCOL).putLong(2);
                 socket.setFileDescriptorsForSend(new FileDescriptor[]{descriptor.getFileDescriptor()});
                 socket.getOutputStream().write(request.array());

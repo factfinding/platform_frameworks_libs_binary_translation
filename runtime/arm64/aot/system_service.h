@@ -8,6 +8,13 @@ namespace berberis::aot {
 // Fixed-width little-endian protocol; Android/LoongArch64 and the Java client
 // use the same layout. Every request carries exactly one read-only regular fd.
 constexpr uint64_t kSystemProtocol = 0x335359534f544142;  // B A T O S Y S 3
+// Protocol 2 requests had no flags_high (56 bytes). The package manager app
+// (aot_manager, ReconcileJob.java) ships with the system image, not with this
+// library, so the broker keeps accepting its protocol 2 kReconcile request and
+// answers it in protocol 2. When the protocol changes again, update the app and
+// keep accepting the previous kReconcile request.
+constexpr uint64_t kLegacySystemProtocol = 0x325359534f544142;  // B A T O S Y S 2
+constexpr size_t kLegacySystemRequestSize = 56;
 constexpr const char* kSystemSocket = "/dev/socket/berberis_aot";
 // kControl carries a pipe with one command line (control.h) from root, system
 // or shell; the reply carries a memfd with a JSON document. kProfile
@@ -36,6 +43,10 @@ struct SystemReply {
 static_assert(sizeof(SystemRequest) == 64 && sizeof(SystemReply) == 32);
 bool SendDescriptor(int socket, const void* data, size_t size, int fd);
 bool ReceiveDescriptor(int socket, void* data, size_t size, int* fd);
+// Receives a request and its descriptor. A protocol 2 kReconcile request comes
+// back in protocol 3 form with *legacy set; its reply must carry
+// kLegacySystemProtocol. Other protocol 2 requests are rejected.
+bool ReceiveSystemRequest(int socket, SystemRequest* request, int* fd, bool* legacy);
 // Returns a caller-owned read-only artifact fd, or -1 without delaying the JIT
 // for compilation. Private-store mode continues to use the legacy local adapter.
 int LookupSystemArtifact(int source,

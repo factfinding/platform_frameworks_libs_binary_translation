@@ -53,6 +53,46 @@ TEST(AotVerityTest, AutoWorksOnTheActualFilesystemOrReportsUnsupported) {
   close(readonly);
   EXPECT_EQ(unlink(path.c_str()), 0);
 }
+TEST(AotTransportTest, ProtocolTwoReconcileRequests) {
+  int sockets[2];
+  ASSERT_EQ(socketpair(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC, 0, sockets), 0);
+  int fd = open("/dev/null", O_RDONLY | O_CLOEXEC);
+  ASSERT_GE(fd, 0);
+  auto receive = [&](const void* data, size_t size, SystemRequest* request, bool* legacy) {
+    EXPECT_TRUE(SendDescriptor(sockets[0], data, size, fd));
+    int received = -1;
+    const bool ok = ReceiveSystemRequest(sockets[1], request, &received, legacy);
+    EXPECT_EQ(ok, received >= 0);
+    if (received >= 0) close(received);
+    return ok;
+  };
+  // What the system image's BerberisAotManager (ReconcileJob.java) sends.
+  uint64_t old_request[7]{kLegacySystemProtocol, uint64_t(Operation::kReconcile)};
+  static_assert(sizeof(old_request) == kLegacySystemRequestSize);
+  SystemRequest request;
+  bool legacy = false;
+  EXPECT_TRUE(receive(old_request, sizeof(old_request), &request, &legacy));
+  EXPECT_TRUE(legacy);
+  EXPECT_EQ(request.magic, kSystemProtocol);
+  EXPECT_EQ(request.operation, Operation::kReconcile);
+  EXPECT_EQ(request.flags_high, 0u);
+  // Protocol 2 only for kReconcile, and only at its own size and magic.
+  old_request[1] = uint64_t(Operation::kLookup);
+  EXPECT_FALSE(receive(old_request, sizeof(old_request), &request, &legacy));
+  uint64_t short_request[7]{kSystemProtocol, uint64_t(Operation::kReconcile)};
+  EXPECT_FALSE(receive(short_request, sizeof(short_request), &request, &legacy));
+  // Protocol 3 requests pass unchanged.
+  SystemRequest current;
+  current.operation = Operation::kLookup;
+  current.flags_high = 7;
+  EXPECT_TRUE(receive(&current, sizeof(current), &request, &legacy));
+  EXPECT_FALSE(legacy);
+  EXPECT_EQ(request.operation, Operation::kLookup);
+  EXPECT_EQ(request.flags_high, 7u);
+  close(fd);
+  close(sockets[0]);
+  close(sockets[1]);
+}
 TEST(AotTransportTest, TruncatedPacketsCloseReceivedDescriptors) {
   int sockets[2];
   ASSERT_EQ(socketpair(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC, 0, sockets), 0);

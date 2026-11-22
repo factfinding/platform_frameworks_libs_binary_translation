@@ -32,7 +32,11 @@ bool SendDescriptor(int socket, const void* data, size_t size, int fd) {
   }
   return sendmsg(socket, &message, MSG_NOSIGNAL | MSG_DONTWAIT) == ssize_t(size);
 }
-bool ReceiveDescriptor(int socket, void* data, size_t size, int* fd) {
+namespace {
+// Receives one message of at most `size` bytes and at most one descriptor.
+// Returns its length, or -1 without a descriptor if it was truncated or
+// carried more descriptors.
+ssize_t ReceiveMessage(int socket, void* data, size_t size, int* fd) {
   *fd = -1;
   iovec iov{data, size};
   alignas(cmsghdr) char control[CMSG_SPACE(sizeof(int) * 16)]{};
@@ -54,11 +58,33 @@ bool ReceiveDescriptor(int socket, void* data, size_t size, int* fd) {
         close(descriptors[i]);
     }
   }
-  if (n != ssize_t(size) || (message.msg_flags & (MSG_TRUNC | MSG_CTRUNC)) || count > 1) {
+  if (n < 0 || (message.msg_flags & (MSG_TRUNC | MSG_CTRUNC)) || count > 1) {
     if (*fd >= 0) close(*fd);
     *fd = -1;
-    return false;
+    return -1;
   }
+  return n;
+}
+bool Reject(int* fd) {
+  if (*fd >= 0) close(*fd);
+  *fd = -1;
+  return false;
+}
+}  // namespace
+bool ReceiveDescriptor(int socket, void* data, size_t size, int* fd) {
+  return ReceiveMessage(socket, data, size, fd) == ssize_t(size) || Reject(fd);
+}
+bool ReceiveSystemRequest(int socket, SystemRequest* request, int* fd, bool* legacy) {
+  *request = {};
+  *legacy = false;
+  const ssize_t n = ReceiveMessage(socket, request, sizeof(*request), fd);
+  if (n == ssize_t(sizeof(*request))) return true;
+  if (n != ssize_t(kLegacySystemRequestSize) || request->magic != kLegacySystemProtocol ||
+      request->operation != Operation::kReconcile)
+    return Reject(fd);
+  request->magic = kSystemProtocol;
+  request->flags_high = 0;
+  *legacy = true;
   return true;
 }
 namespace {

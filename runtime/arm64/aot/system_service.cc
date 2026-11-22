@@ -267,9 +267,11 @@ class Broker {
     if (poll(&ready, 1, 40) <= 0) return;
     SystemRequest request;
     int received = -1;
-    if (!ReceiveDescriptor(client, &request, sizeof(request), &received)) return;
+    bool legacy = false;
+    if (!ReceiveSystemRequest(client, &request, &received, &legacy)) return;
     unique_fd source(received);
     SystemReply reply;
+    if (legacy) reply.magic = kLegacySystemProtocol;
     auto respond = [&](Status status, int artifact = -1, bool verity = false) {
       reply.status = status;
       reply.verity = verity;
