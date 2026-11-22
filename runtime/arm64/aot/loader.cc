@@ -166,13 +166,25 @@ std::unique_ptr<MappedAotImage> MappedAotImage::Open(int artifact_fd,
   return std::unique_ptr<MappedAotImage>(new MappedAotImage(std::move(p)));
 }
 
+namespace {
+thread_local const char* g_lookup_failure = "";
+bool LookupFails(const char* why) {
+  g_lookup_failure = why;
+  return false;
+}
+}  // namespace
+
+const char* MappedAotImage::LastLookupFailure() {
+  return g_lookup_failure;
+}
+
 bool MappedAotImage::Lookup(uint64_t file_offset,
                             GuestAddr pc,
                             HostCodePiece* code,
                             size_t* coverage,
                             std::pair<GuestAddr, GuestAddr>* unit_range) {
   auto& p = *impl_;
-  if (file_offset < p.source_range.offset) return false;
+  if (file_offset < p.source_range.offset) return LookupFails("before the source range");
   const uint64_t relative_offset = file_offset - p.source_range.offset;
   std::lock_guard lock(p.mutex);
   // Version 2 looks up the entry, then validates, binds and maps its whole
@@ -186,7 +198,8 @@ bool MappedAotImage::Lookup(uint64_t file_offset,
         p.entries + p.header.entries,
         relative_offset,
         [](const Entry& entry, uint64_t offset) { return entry.file_offset < offset; });
-    if (e == p.entries + p.header.entries || e->file_offset != relative_offset) return false;
+    if (e == p.entries + p.header.entries || e->file_offset != relative_offset)
+      return LookupFails("not an entry");
     it = p.units + e->unit;
     delta = e->file_offset - it->file_offset;
     host = e->host_offset;
@@ -195,25 +208,27 @@ bool MappedAotImage::Lookup(uint64_t file_offset,
         p.units, p.units + p.header.units, relative_offset, [](const Unit& u, uint64_t offset) {
           return u.file_offset < offset;
         });
-    if (it == p.units + p.header.units || it->file_offset != relative_offset) return false;
+    if (it == p.units + p.header.units || it->file_offset != relative_offset)
+      return LookupFails("not an entry");
   }
   const auto& u = *it;
-  if (pc < delta) return false;
+  if (pc < delta) return LookupFails("entry before its unit");
   pc -= delta;
   file_offset -= delta;
-  if ((pc & 4095) != (u.vaddr & 4095) || pc > UINT64_MAX - u.source_size) return false;
+  if ((pc & 4095) != (u.vaddr & 4095) || pc > UINT64_MAX - u.source_size)
+    return LookupFails("page offset");
   const uint64_t bias = pc - u.vaddr;
-  if (p.bias && *p.bias != bias) return false;
+  if (p.bias && *p.bias != bias) return LookupFails("load bias");
   auto [executable, available] =
       GuestMapShadow::GetInstance()->GetExecutableRegionSize(pc, u.source_size);
-  if (!executable || available < u.source_size) return false;
+  if (!executable || available < u.source_size) return LookupFails("unit not executable");
   const uint64_t number = it - p.units;
   // The whole unit's live, file and artifact bytes agree. A function-level
   // unit has up to kMaxUnitSourceBytes and each of its entries looks it up,
   // so the check is kept while nothing it read can have changed.
   const uint64_t epoch = TranslationCache::GetInstance()->invalidation_epoch();
   struct stat source_stat{};
-  if (fstat(p.source_fd, &source_stat)) return false;
+  if (fstat(p.source_fd, &source_stat)) return LookupFails("source fstat");
   auto same = [&](const timespec& a, const timespec& b) {
     return a.tv_sec == b.tv_sec && a.tv_nsec == b.tv_nsec;
   };
@@ -225,12 +240,12 @@ bool MappedAotImage::Lookup(uint64_t file_offset,
         captured.file_offset != file_offset ||
         !MappedFileMatches(
             p.source_fd, source_stat, captured.mapping_device, captured.mapping_inode))
-      return false;
+      return LookupFails("source capture");
     Bytes backing(u.source_size);
     if (!ReadAt(p.source_fd, backing.data(), backing.size(), file_offset) ||
         captured.bytes != backing ||
         memcmp(backing.data(), p.index + u.source_offset, backing.size()))
-      return false;
+      return LookupFails("source bytes");
     // A write within the timestamp granularity may keep the modification
     // time: a file modified in the last two seconds is checked every time.
     timespec now{};
@@ -241,13 +256,14 @@ bool MappedAotImage::Lookup(uint64_t file_offset,
   const auto& c = p.chunks[u.chunk];
   // The artifact is immutable once open: its code is hashed when first bound.
   const auto bytes = std::span(p.index + c.file_offset + u.code_offset, u.code_size);
-  if (!p.bound.contains(number) && Digest(bytes) != u.code_hash) return false;
+  if (!p.bound.contains(number) && Digest(bytes) != u.code_hash) return LookupFails("code hash");
   auto refs = std::span(reinterpret_cast<const Reference*>(p.index + u.refs_offset), u.refs);
   auto recovery =
       std::span(reinterpret_cast<const Recovery*>(p.index + u.recovery_offset), u.recovery);
   std::vector<uint64_t> values;
   for (const auto& r : refs) {
-    if ((r.code_offset & 3) || !Range(r.code_offset, kBindingCodeBytes, u.code_size)) return false;
+    if ((r.code_offset & 3) || !Range(r.code_offset, kBindingCodeBytes, u.code_size))
+      return LookupFails("reference offset");
     uint64_t value = 0;
     switch (static_cast<CodeReferenceKind>(r.kind)) {
       case CodeReferenceKind::kGuestPc:
@@ -255,22 +271,22 @@ bool MappedAotImage::Lookup(uint64_t file_offset,
         break;
       case CodeReferenceKind::kHostAddress:
         value = p.identity.anchor + r.value;
-        if (!p.identity.Contains(value)) return false;
+        if (!p.identity.Contains(value)) return LookupFails("host address");
         break;
       case CodeReferenceKind::kSharedFpHelper:
         value = ResolveSharedFpHelper(r.value);
-        if (!value) return false;
+        if (!value) return LookupFails("shared FP helper");
         break;
       case CodeReferenceKind::kDispatchSlot:
         value = reinterpret_cast<uintptr_t>(
             TranslationCache::GetInstance()->GetHostCodePtr(pc + r.value));
         break;
       case CodeReferenceKind::kDispatchTable:
-        if (r.value) return false;
+        if (r.value) return LookupFails("dispatch table");
         value = reinterpret_cast<uintptr_t>(TranslationCache::GetInstance()->main_table_ptr());
         break;
       default:
-        return false;
+        return LookupFails("reference kind");
     }
     values.push_back(value);
   }
@@ -278,13 +294,14 @@ bool MappedAotImage::Lookup(uint64_t file_offset,
   bool data_recovery = false;
   for (auto r : recovery) {
     const uint32_t target = r.target & ~1u;
-    if ((r.fault | target) % 4 || r.fault >= u.code_size || target >= u.code_size) return false;
+    if ((r.fault | target) % 4 || r.fault >= u.code_size || target >= u.code_size)
+      return LookupFails("recovery record");
     data_recovery |= r.target & 1;
   }
   if (!p.maps.contains(u.chunk)) {
     const uint64_t size = c.code_bytes + c.binding_bytes;
     void* reservation = mmap(nullptr, size, PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
-    if (reservation == MAP_FAILED) return false;
+    if (reservation == MAP_FAILED) return LookupFails("code reservation");
     auto* base = static_cast<uint8_t*>(reservation);
     if (mmap(base,
              c.code_bytes,
@@ -301,7 +318,7 @@ bool MappedAotImage::Lookup(uint64_t file_offset,
       const int failure = errno;
       munmap(base, size);
       LogAotAccessFailure(AotAccessOperation::kCodeMap, failure);
-      return false;
+      return LookupFails("code map");
     }
     // MAP_FIXED only replaces our own PROT_NONE reservation, never another VMA.
     p.maps.emplace(u.chunk, base);
@@ -315,7 +332,7 @@ bool MappedAotImage::Lookup(uint64_t file_offset,
       uint32_t checked = 0;
       for (auto r : recovery) {
         if (!(r.target & 1) || r.target == checked) continue;
-        if (!ValidDataRecoveryTail(code, r.target & ~1u)) return false;
+        if (!ValidDataRecoveryTail(code, r.target & ~1u)) return LookupFails("recovery tail");
         checked = r.target;
       }
       EnableDataRecovery();

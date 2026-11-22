@@ -10,6 +10,7 @@
 #include <sys/stat.h>
 #include <unistd.h>
 #include <algorithm>
+#include <atomic>
 #include <chrono>
 #include <cstdio>
 #include <map>
@@ -19,6 +20,7 @@
 #include "berberis/base/config_globals.h"
 #include "berberis/base/forever_alloc.h"
 #include "berberis/base/gettid.h"
+#include "berberis/base/logging.h"
 #include "berberis/base/scoped_errno.h"
 #include "berberis/base/scoped_fd.h"
 #include "berberis/runtime_primitives/hot_profile.h"
@@ -72,6 +74,38 @@ void NoteProfileOffset(const std::string& key, int source, AotSourceRange range,
   batch.offsets.clear();
   batch.sent = now;
 }
+
+// berberis.aot_diagnostics: why lookups miss. Misses before the AOT mutex
+// (another process image after fork, the mutex busy) are atomic counts; the
+// others are counted by reason with the mutex held, and every 10 s a summary
+// goes to the log, in the same call.
+std::atomic<uint64_t> g_aot_fork_misses{0}, g_aot_busy_misses{0};
+auto& g_aot_miss_reasons = *NewForever<std::map<std::string, uint64_t>>();
+bool AotDiagnostics() {
+  static ConfigStr diagnostics("BERBERIS_AOT_DIAGNOSTICS", "berberis.aot_diagnostics");
+  return diagnostics.get() && *diagnostics.get() == '1';
+}
+// Called with g_aot_mutex held.
+void ReportAotLookups() {
+  static std::chrono::steady_clock::time_point next{};
+  const auto now = std::chrono::steady_clock::now();
+  if (now < next || !AotDiagnostics()) return;
+  next = now + std::chrono::seconds(10);
+  std::string text;
+  for (const auto& [reason, count] : g_aot_miss_reasons)
+    text += ", " + reason + " " + std::to_string(count);
+  ALOGI("berberis-aot: lookups hit %llu; missed: busy %llu, fork %llu%s",
+        static_cast<unsigned long long>(g_aot_hits),
+        static_cast<unsigned long long>(g_aot_busy_misses.load(std::memory_order_relaxed)),
+        static_cast<unsigned long long>(g_aot_fork_misses.load(std::memory_order_relaxed)),
+        text.c_str());
+}
+// Called with g_aot_mutex held.
+bool MissedBecause(const char* reason) {
+  ++g_aot_miss_reasons[reason];
+  ReportAotLookups();
+  return false;
+}
 }  // namespace
 void PrepareMappedAotForFork() {
   g_aot_mutex.lock();
@@ -93,10 +127,16 @@ bool TryMappedAot(GuestAddr pc,
   const char* directory = config.get();
   const bool private_store = directory && *directory;
   const pid_t pid = GetpidSyscall();
-  if (g_aot_pid != pid) return false;
+  if (g_aot_pid != pid) {
+    g_aot_fork_misses.fetch_add(1, std::memory_order_relaxed);
+    return false;
+  }
   // Do not delay another foreground translator while it binds a module.
   std::unique_lock lock(g_aot_mutex, std::try_to_lock);
-  if (!lock.owns_lock()) return false;
+  if (!lock.owns_lock()) {
+    g_aot_busy_misses.fetch_add(1, std::memory_order_relaxed);
+    return false;
+  }
   // One snapshot per consumer process, including children of a preloaded
   // zygote. It is diagnostic only: the kernel always decides access.
   static pid_t status_pid = 0;
@@ -107,16 +147,17 @@ bool TryMappedAot(GuestAddr pc,
   struct stat dir_stat{};
   if (private_store && (lstat(directory, &dir_stat) || !S_ISDIR(dir_stat.st_mode) ||
                         dir_stat.st_uid != getuid() || (dir_stat.st_mode & 0077)))
-    return false;
+    return MissedBecause("private store");
   const auto epoch = TranslationCache::GetInstance()->invalidation_epoch();
   HotProfileRecord captured;
-  if (!CaptureCodeSourceRecord(pc, 4, &captured) || captured.path.empty()) return false;
+  if (!CaptureCodeSourceRecord(pc, 4, &captured) || captured.path.empty())
+    return MissedBecause("no file mapping");
   ScopedFd source(open(captured.path.c_str(), O_RDONLY | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK));
   if (source.Get() < 0) aot::LogAotAccessFailure(aot::AotAccessOperation::kSourceOpen, errno);
   struct stat st{};
   if (source.Get() < 0 || fstat(source.Get(), &st) ||
       !MappedFileMatches(source.Get(), st, captured.mapping_device, captured.mapping_inode))
-    return false;
+    return MissedBecause("source identity");
   const std::string source_key = aot::FileKey(source.Get(), params);
   auto [ranges, inserted] = g_source_ranges.try_emplace(source_key);
   if (inserted) ranges->second = aot::SourceRanges(source.Get());
@@ -146,9 +187,9 @@ bool TryMappedAot(GuestAddr pc,
       break;
     }
   }
-  if (!vaddr) return false;
+  if (!vaddr) return MissedBecause("no source range");
   const std::string key = aot::FileKey(source.Get(), params, range);
-  if (key.empty()) return false;
+  if (key.empty()) return MissedBecause("file key");
   auto& module = g_modules[{key, pc - *vaddr}];
   // berberis.aot_profile_units: a miss in a large installed source range is a
   // JIT translation start that the range's artifact should cover next time.
@@ -156,13 +197,13 @@ bool TryMappedAot(GuestAddr pc,
   static const uint64_t profile_min_bytes = aot::ProfileMinBytes();
   const bool profiled = profile_units && !private_store && params.enable_aot_function_units &&
                         executable_bytes > profile_min_bytes;
-  auto miss = [&] {
+  auto miss = [&](const char* reason) {
     if (profiled) NoteProfileOffset(key, source.Get(), range, captured.file_offset);
-    return false;
+    return MissedBecause(reason);
   };
   if (!module.image) {
     const auto now = std::chrono::steady_clock::now();
-    if (now < module.retry) return miss();
+    if (now < module.retry) return miss("artifact retry wait");
     module.retry = now + std::chrono::seconds(1);
     bool verity = false;
     ScopedFd artifact(
@@ -181,13 +222,14 @@ bool TryMappedAot(GuestAddr pc,
     if (private_store && !module.image && !module.requested)
       module.requested = aot::RequestCompilation(directory, source.Get(), *vaddr, params, range);
   }
-  if (!module.image || !module.image->Lookup(captured.file_offset, pc, code, coverage, unit))
-    return miss();
-  if (epoch != TranslationCache::GetInstance()->invalidation_epoch()) return false;
+  if (!module.image) return miss("no artifact");
+  if (!module.image->Lookup(captured.file_offset, pc, code, coverage, unit))
+    return miss(MappedAotImage::LastLookupFailure());
+  if (epoch != TranslationCache::GetInstance()->invalidation_epoch())
+    return MissedBecause("epoch changed");
   ++g_aot_hits;
-  static ConfigStr diagnostics("BERBERIS_AOT_DIAGNOSTICS", "berberis.aot_diagnostics");
-  if (diagnostics.get() && *diagnostics.get() == '1' &&
-      (g_aot_hits <= 20 || g_aot_hits % 1000 == 0))
+  ReportAotLookups();
+  if (AotDiagnostics() && (g_aot_hits <= 20 || g_aot_hits % 1000 == 0))
     fprintf(stderr,
             "berberis-aot: hit=%llu file_offset=0x%llx mapped_code=%llu\n",
             (unsigned long long)g_aot_hits,

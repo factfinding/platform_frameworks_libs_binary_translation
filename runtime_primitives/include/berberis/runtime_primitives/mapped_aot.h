@@ -77,6 +77,8 @@ class MappedAotImage {
               HostCodePiece* code,
               size_t* coverage,
               std::pair<GuestAddr, GuestAddr>* unit = nullptr);
+  // Why this thread's last Lookup failed: a static string, for diagnostics.
+  static const char* LastLookupFailure();
   uint64_t mapped_code_bytes() const;
 
  private:
