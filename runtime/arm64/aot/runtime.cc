@@ -32,7 +32,14 @@ namespace {
 // Never destroyed: exit() runs static destructors while other threads (an
 // app's own after System.exit(), the background gear-up worker) may still
 // translate and look up AOT units. A destroyed mutex aborts in bionic.
-std::mutex& g_aot_mutex = *NewForever<std::mutex>();
+std::timed_mutex& g_aot_mutex = *NewForever<std::timed_mutex>();
+// A lookup that finds the mutex held waits this long for it. Giving up at
+// once left the entry to JIT for the rest of the process, and the function's
+// further execution there missed again: 12% of Genshin's lookups found the
+// mutex held, and a third of its first-gear JIT regions in libyuanshen.so
+// started at unit entries. A lookup holds it about a millisecond at most,
+// binding a large artifact longer; a lookup waiting past that still misses.
+constexpr auto kAotLookupWait = std::chrono::milliseconds(20);
 pid_t g_aot_pid = GetpidSyscall();
 struct Module {
   std::unique_ptr<MappedAotImage> image;
@@ -80,6 +87,8 @@ void NoteProfileOffset(const std::string& key, int source, AotSourceRange range,
 // others are counted by reason with the mutex held, and every 10 s a summary
 // goes to the log, in the same call.
 std::atomic<uint64_t> g_aot_fork_misses{0}, g_aot_busy_misses{0};
+// Lookups that waited for the mutex (kAotLookupWait), and how long in all.
+std::atomic<uint64_t> g_aot_waits{0}, g_aot_wait_us{0};
 auto& g_aot_miss_reasons = *NewForever<std::map<std::string, uint64_t>>();
 bool AotDiagnostics() {
   static ConfigStr diagnostics("BERBERIS_AOT_DIAGNOSTICS", "berberis.aot_diagnostics");
@@ -94,8 +103,10 @@ void ReportAotLookups() {
   std::string text;
   for (const auto& [reason, count] : g_aot_miss_reasons)
     text += ", " + reason + " " + std::to_string(count);
-  ALOGI("berberis-aot: lookups hit %llu; missed: busy %llu, fork %llu%s",
+  ALOGI("berberis-aot: lookups hit %llu, waited %llu (%llu us); missed: busy %llu, fork %llu%s",
         static_cast<unsigned long long>(g_aot_hits),
+        static_cast<unsigned long long>(g_aot_waits.load(std::memory_order_relaxed)),
+        static_cast<unsigned long long>(g_aot_wait_us.load(std::memory_order_relaxed)),
         static_cast<unsigned long long>(g_aot_busy_misses.load(std::memory_order_relaxed)),
         static_cast<unsigned long long>(g_aot_fork_misses.load(std::memory_order_relaxed)),
         text.c_str());
@@ -131,11 +142,18 @@ bool TryMappedAot(GuestAddr pc,
     g_aot_fork_misses.fetch_add(1, std::memory_order_relaxed);
     return false;
   }
-  // Do not delay another foreground translator while it binds a module.
   std::unique_lock lock(g_aot_mutex, std::try_to_lock);
   if (!lock.owns_lock()) {
-    g_aot_busy_misses.fetch_add(1, std::memory_order_relaxed);
-    return false;
+    const auto start = std::chrono::steady_clock::now();
+    const bool acquired = lock.try_lock_for(kAotLookupWait);
+    const auto waited = std::chrono::duration_cast<std::chrono::microseconds>(
+        std::chrono::steady_clock::now() - start);
+    g_aot_waits.fetch_add(1, std::memory_order_relaxed);
+    g_aot_wait_us.fetch_add(waited.count(), std::memory_order_relaxed);
+    if (!acquired) {
+      g_aot_busy_misses.fetch_add(1, std::memory_order_relaxed);
+      return false;
+    }
   }
   // One snapshot per consumer process, including children of a preloaded
   // zygote. It is diagnostic only: the kernel always decides access.
