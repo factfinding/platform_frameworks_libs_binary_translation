@@ -533,6 +533,62 @@ TEST(RegisterAllocationQuality, HomeResidencyKeepsAValueAcrossCallsInItsHome) {
   }
 }
 
+// call_return_frequency: an outer loop that calls out of a function-level
+// unit and comes back at the return entry is a loop, so the inner loop in it
+// is hotter than the outer blocks. Without it they looked equally hot, and
+// home_residency kept x11, reloaded at the top of the inner loop, in its home
+// across the outer loop: every inner iteration stored it (TSVC vas).
+TEST(RegisterAllocationQuality, CallReturnFrequencyNestsLoopsAroundCalls) {
+  const uint32_t words[]{
+      0x2a1f03f6,  // 0x1000 mov w22, wzr
+      0x52800088,  // 0x1004 mov w8, #4
+      0xb880454b,  // 0x1008 ldrsw x11, [x10], #4
+      0xf1000508,  //        subs x8, x8, #1
+      0xbc404520,  //        ldr s0, [x9], #4
+      0xbc2b7a80,  //        str s0, [x20, x11, lsl #2]
+      0x54ffff81,  //        b.ne 0x1008
+      0x940003f9,  // 0x101c bl 0x2000 (exits; 0x1020 is an entry)
+      0x110006d6,  // 0x1020 add w22, w22, #1
+      0x710042df,  //        cmp w22, #16
+      0x54fffeeb,  //        b.lt 0x1004
+      0xd65f03c0,  // 0x102c ret
+  };
+  const uint64_t entries[]{0x1020};
+  auto built = opt::BuildArm64Region(words, 0x1000, 256, {}, entries);
+  ASSERT_TRUE(built.region);
+  const auto& region = *built.region;
+  auto block_at = [&](uint64_t pc) {
+    for (unsigned b = region.entry_count; b < region.blocks.size(); ++b)
+      if (region.blocks[b].pc == pc) return b;
+    ADD_FAILURE() << std::hex << pc;
+    return 0u;
+  };
+  const unsigned inner = block_at(0x1008), call = block_at(0x101c), back = block_at(0x1020);
+  for (bool call_returns : {false, true}) {
+    SCOPED_TRACE(call_returns);
+    const auto frequency = opt::EstimateBlockFrequencies(region, call_returns);
+    EXPECT_EQ(frequency[inner], call_returns ? 64u : 8u);
+    // The calling block keeps its own depth: a call in a loop may be rare.
+    EXPECT_EQ(frequency[call], 1u);
+    EXPECT_EQ(frequency[back], 8u);
+    opt::NativeAllocationOptions options{
+        .loop_frequency = true, .home_residency = true, .call_return_frequency = call_returns};
+    auto plan = opt::AllocateNative(region, kGprs, kVectors, options);
+    ASSERT_TRUE(plan);
+    const auto& x11 = plan->locations[region.blocks[inner].parameters[11]];
+    ASSERT_TRUE(x11);
+    EXPECT_EQ(x11->kind == opt::LocationKind::kHome, !call_returns);
+    for (unsigned snap = 0; snap < region.snapshots.size(); ++snap)
+      EXPECT_TRUE(
+          opt::LowerRecovery(region, snap, plan->locations, 1, 0, 4, {32, 32, plan->spill_bytes}));
+  }
+  // A region without return entries is unchanged.
+  auto plain = opt::BuildArm64Region(words, 0x1000);
+  ASSERT_TRUE(plain.region);
+  EXPECT_EQ(opt::EstimateBlockFrequencies(*plain.region, true),
+            opt::EstimateBlockFrequencies(*plain.region, false));
+}
+
 TEST(RegisterAllocationQuality, SwitchesDisabledByDefaultAndKeyedSeparately) {
   LiteTranslateParams p;
   EXPECT_FALSE(p.enable_spill_slot_coalescing);

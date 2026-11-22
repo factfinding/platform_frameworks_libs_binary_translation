@@ -32,7 +32,27 @@ std::vector<int8_t> HomeSlots(const Region& r) {
   return home;
 }
 
-std::vector<unsigned> EstimateBlockFrequencies(const Region& r) {
+namespace {
+// With call_returns (EstimateBlockFrequencies): the block a call that ends
+// block b returns to, or kInvalid. The call exits with x30 set by its own
+// kPcAddress node to the next instruction, which must be an entry.
+BlockId ReturnBlock(const Region& r, BlockId b) {
+  const auto& block = r.blocks[b];
+  for (const auto& e : block.successors) {
+    const ValueId link = e.arguments[30];
+    if (e.target != kInvalid || link == kInvalid || r.values[link].block != b ||
+        r.values[link].definition < 0)
+      continue;
+    const Node& n = block.nodes[r.values[link].definition];
+    if (n.op != Op::kPcAddress || n.immediate != 4) continue;
+    for (BlockId entry = 1; entry < r.entry_count; ++entry)
+      if (r.blocks[entry].pc == n.pc + 4) return r.blocks[entry].successors[0].target;
+  }
+  return kInvalid;
+}
+}  // namespace
+
+std::vector<unsigned> EstimateBlockFrequencies(const Region& r, bool call_returns) {
   constexpr unsigned kMaxLoopDepth = 3;
   const unsigned n = r.blocks.size();
   std::vector<std::vector<BlockId>> predecessors(n);
@@ -42,33 +62,58 @@ std::vector<unsigned> EstimateBlockFrequencies(const Region& r) {
   // One natural loop per header: the union over its back edges. Blocks before
   // the header are never part of it, so an entry that bypasses the header
   // (irreducible flow) cannot pull the whole region into the loop.
-  std::vector<unsigned> depth(n, 0);
-  std::vector<bool> body(n);
-  std::vector<BlockId> work;
-  for (BlockId h = 0; h < n; ++h) {
-    std::fill(body.begin(), body.end(), false);
-    body[h] = true;
-    work.clear();
-    bool loop = false;
-    for (auto p : predecessors[h])
-      if (p >= h) {
-        loop = true;
-        if (!body[p]) {
-          body[p] = true;
-          work.push_back(p);
+  auto loop_depths = [&] {
+    std::vector<unsigned> depth(n, 0);
+    std::vector<bool> body(n);
+    std::vector<BlockId> work;
+    for (BlockId h = 0; h < n; ++h) {
+      std::fill(body.begin(), body.end(), false);
+      body[h] = true;
+      work.clear();
+      bool loop = false;
+      for (auto p : predecessors[h])
+        if (p >= h) {
+          loop = true;
+          if (!body[p]) {
+            body[p] = true;
+            work.push_back(p);
+          }
         }
+      if (!loop) continue;
+      while (!work.empty()) {
+        const auto b = work.back();
+        work.pop_back();
+        for (auto p : predecessors[b])
+          if (p > h && !body[p]) {
+            body[p] = true;
+            work.push_back(p);
+          }
       }
-    if (!loop) continue;
-    while (!work.empty()) {
-      const auto b = work.back();
-      work.pop_back();
-      for (auto p : predecessors[b])
-        if (p > h && !body[p]) {
-          body[p] = true;
-          work.push_back(p);
-        }
+      for (BlockId b = h; b < n; ++b) depth[b] += body[b];
     }
-    for (BlockId b = h; b < n; ++b) depth[b] += body[b];
+    return depth;
+  };
+  auto depth = loop_depths();
+  if (call_returns) {
+    // A call leaves the region and comes back at its return address. When
+    // that is an entry (a function-level unit), the call's block precedes the
+    // entry's block, so a loop around the call is a loop and the loops inside
+    // it nest in it: an inner loop otherwise looked no hotter than the outer
+    // blocks around it. The calling block itself keeps its depth without
+    // these edges, as before: a call in a loop is often on a rare path (a
+    // buffer refill, an error), and weighing it like the loop body cost the
+    // loop's own values registers (lzma Bt4_MatchFinder_Skip, +12%).
+    std::vector<BlockId> calls;
+    for (BlockId b = r.entry_count; b < n; ++b)
+      if (const BlockId target = ReturnBlock(r, b); target != kInvalid && target < n) {
+        predecessors[target].push_back(b);
+        calls.push_back(b);
+      }
+    if (!calls.empty()) {
+      const auto plain = depth;
+      depth = loop_depths();
+      for (auto b : calls) depth[b] = plain[b];
+    }
   }
   std::vector<unsigned> frequency(n);
   for (BlockId b = 0; b < n; ++b) frequency[b] = 1u << (3 * std::min(depth[b], kMaxLoopDepth));
@@ -137,14 +182,16 @@ std::optional<NativeAllocation> AllocateNative(const Region& r,
           if (r.values[e.arguments[s]].definition >= 0) ++scores[s];
   std::vector<unsigned> weight(count, 1), clobbers(count);
   std::vector<std::vector<ValueId>> conflict(count), affinity(count);
-  const auto frequency =
-      options.loop_frequency ? EstimateBlockFrequencies(r) : std::vector<unsigned>{};
+  const auto frequency = options.loop_frequency
+                             ? EstimateBlockFrequencies(r, options.call_return_frequency)
+                             : std::vector<unsigned>{};
   // home_residency (NativeAllocationOptions). Not GPR/vector slots: NZCV and
   // the FP control and status words have special lowerings, and the exclusive
   // monitor is rarely live.
   std::vector<bool> resident(count);
   if (options.home_residency) {
-    const auto freq = frequency.empty() ? EstimateBlockFrequencies(r) : frequency;
+    const auto freq =
+        frequency.empty() ? EstimateBlockFrequencies(r, options.call_return_frequency) : frequency;
     const auto homes = HomeSlots(r);
     std::vector<bool> computed(count);
     for (const auto& b : r.blocks) {

@@ -60,6 +60,10 @@ struct NativeAllocationOptions {
   // that calls out of a function-level unit otherwise went back to its home
   // at every call and came back at every return.
   bool home_residency = false;
+  // Estimate block frequencies (loop_frequency, home_residency) with
+  // call_returns: a loop that calls out of a function-level unit and comes
+  // back at a return entry is a loop, and the loops inside it nest in it.
+  bool call_return_frequency = false;
   // With scalable: candidates up to which interference is a bit matrix
   // (2 MiB at 4096); a larger region keeps sorted adjacency vectors.
   uint32_t matrix_limit = 4096;
@@ -68,7 +72,11 @@ struct NativeAllocationOptions {
 // natural loops (capped at 3) containing the block. A back edge is an edge to
 // the same or an earlier block; its loop is the header plus the blocks at or
 // after the header that reach the latch without passing through the header.
-std::vector<unsigned> EstimateBlockFrequencies(const Region& region);
+// With call_returns, a block that calls (BL or BLR: it exits with x30 set to
+// the address after it) also precedes the block of the entry at that return
+// address, if there is one: the call comes back there. That block itself
+// keeps its depth without these edges (calls in loops are often rare paths).
+std::vector<unsigned> EstimateBlockFrequencies(const Region& region, bool call_returns = false);
 // Per value: the slot s if the value is a parameter of slot s that every path
 // into its block leaves equal to the entry value of s (the external entry
 // parameters and their unchanged forwardings), else -1. This is about the IR

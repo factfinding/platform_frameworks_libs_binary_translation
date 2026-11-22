@@ -238,6 +238,11 @@ struct LiteTranslateParams {
   // region exits and entries would move more often than its uses need stays
   // in its home (NativeAllocationOptions::home_residency).
   bool enable_home_residency = false;
+  // berberis.call_return_frequency (second-tier P1.4): block frequencies
+  // treat a call that comes back at an entry of the region as an edge to it,
+  // so loops around calls in function-level units count as loops
+  // (NativeAllocationOptions::call_return_frequency).
+  bool enable_call_return_frequency = false;
   // Not serialized. Receives the [begin, end) guest ranges that were inlined;
   // the caller publishes them as code dependencies of the translation, so
   // invalidating them also invalidates it. Set only on the foreground JIT
