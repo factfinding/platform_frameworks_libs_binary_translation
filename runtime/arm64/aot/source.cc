@@ -138,6 +138,8 @@ LiteTranslateParams SystemCompileParams() {
       enabled("BERBERIS_LIVE_RANGE_SPLITTING", "berberis.live_range_splitting", false);
   p.enable_home_values = enabled("BERBERIS_HOME_VALUES", "berberis.home_values", false);
   p.enable_home_residency = enabled("BERBERIS_HOME_RESIDENCY", "berberis.home_residency", false);
+  p.enable_forward_exit_no_poll =
+      enabled("BERBERIS_FORWARD_EXIT_NO_POLL", "berberis.forward_exit_no_poll", false);
   p.enable_call_return_frequency =
       enabled("BERBERIS_CALL_RETURN_FREQUENCY", "berberis.call_return_frequency", false);
   {

@@ -243,6 +243,11 @@ struct LiteTranslateParams {
   // so loops around calls in function-level units count as loops
   // (NativeAllocationOptions::call_return_frequency).
   bool enable_call_return_frequency = false;
+  // berberis.forward_exit_no_poll (second-tier P3): a direct region exit to a
+  // guest PC above the start of its block skips the pending-signal check, as
+  // forward edges inside a region do. Every cycle of executed blocks contains
+  // an edge to a start at or below its own, and those still check.
+  bool enable_forward_exit_no_poll = false;
   // Not serialized. Receives the [begin, end) guest ranges that were inlined;
   // the caller publishes them as code dependencies of the translation, so
   // invalidating them also invalidates it. Set only on the foreground JIT

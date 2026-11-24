@@ -973,7 +973,7 @@ class Emitter {
     } else
       as_.Li(reg, address);
   }
-  void Exit(uint64_t pc, bool dispatch) {
+  void Exit(uint64_t pc, bool dispatch, bool poll = true) {
     ScopedEmissionCost cost(costs_, CodeCost::kDispatch);
     FoldHostFpFlags();
     const int64_t delta = static_cast<int64_t>(pc - region_.source_begin);
@@ -984,10 +984,12 @@ class Emitter {
     RestoreFpEnvironment();
     if (frame_) as_.AddiD(A::sp, A::sp, frame_);
     if (dispatch && params_.allow_dispatch && config::kLinkJumpsBetweenRegions) {
-      auto* pending = as_.MakeLabel();
-      as_.LdBU(A::t0, A::s8, offsetof(ThreadState, pending_signals_status));
-      as_.AddiD(A::t1, A::zero, kPendingSignalsPresent);
-      as_.Beq(A::t0, A::t1, *pending);
+      auto* pending = poll ? as_.MakeLabel() : nullptr;
+      if (pending) {
+        as_.LdBU(A::t0, A::s8, offsetof(ThreadState, pending_signals_status));
+        as_.AddiD(A::t1, A::zero, kPendingSignalsPresent);
+        as_.Beq(A::t0, A::t1, *pending);
+      }
       uint64_t slot =
           params_.symbolic_references
               ? 0
@@ -995,6 +997,7 @@ class Emitter {
       Reference(A::t0, slot, CodeReferenceKind::kDispatchSlot, pc - region_.source_begin);
       as_.LdD(A::t0, A::t0, 0);
       as_.Jirl(A::zero, A::t0, 0);
+      if (!pending) return;
       as_.Bind(pending);
     }
     Reference(
@@ -1253,7 +1256,11 @@ class Emitter {
         costs_.Piece();
       }
       Materialize(ExitLocations(edge.arguments));
-      Exit(edge.exit_pc, true);
+      // A forward exit needs no pending-signal check under
+      // forward_exit_no_poll, for the same reason as a forward edge below.
+      Exit(edge.exit_pc,
+           true,
+           !params_.enable_forward_exit_no_poll || edge.exit_pc <= block.pc);
       if (inline_exit) costs_.Area(CodeArea::kBody);
       return;
     }

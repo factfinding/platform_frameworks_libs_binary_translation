@@ -72,6 +72,7 @@ class MappedAotTest : public ::testing::Test {
     params_.enable_home_values = getenv("BERBERIS_TEST_HOME_VALUES") != nullptr;
     params_.enable_home_residency = getenv("BERBERIS_TEST_HOME_RESIDENCY") != nullptr;
     params_.enable_call_return_frequency = getenv("BERBERIS_TEST_CALL_RETURN_FREQUENCY") != nullptr;
+    params_.enable_forward_exit_no_poll = getenv("BERBERIS_TEST_FORWARD_EXIT_NO_POLL") != nullptr;
     if (const char* shared = getenv("BERBERIS_TEST_SHARED_FP_HELPERS")) {
       params_.enable_shared_fp_helpers = strcmp(shared, "0") != 0;
       params_.enable_fp_helper_cost_model = false;
@@ -1806,6 +1807,7 @@ TEST(AotCrossExecTest, Child) {
   params.enable_home_values = getenv("BERBERIS_TEST_HOME_VALUES") != nullptr;
   params.enable_home_residency = getenv("BERBERIS_TEST_HOME_RESIDENCY") != nullptr;
   params.enable_call_return_frequency = getenv("BERBERIS_TEST_CALL_RETURN_FREQUENCY") != nullptr;
+  params.enable_forward_exit_no_poll = getenv("BERBERIS_TEST_FORWARD_EXIT_NO_POLL") != nullptr;
   if (const char* shared = getenv("BERBERIS_TEST_SHARED_FP_HELPERS")) {
     params.enable_shared_fp_helpers = strcmp(shared, "0") != 0;
     params.enable_fp_helper_cost_model = false;

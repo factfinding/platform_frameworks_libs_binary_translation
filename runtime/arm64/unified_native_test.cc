@@ -92,6 +92,7 @@ void Compile(const std::vector<uint32_t>& words,
   p.enable_home_values = TestHomeValues();
   p.enable_home_residency = getenv("BERBERIS_TEST_HOME_RESIDENCY") != nullptr;
   p.enable_call_return_frequency = getenv("BERBERIS_TEST_CALL_RETURN_FREQUENCY") != nullptr;
+  p.enable_forward_exit_no_poll = getenv("BERBERIS_TEST_FORWARD_EXIT_NO_POLL") != nullptr;
   p.allow_dispatch = false;
   p.enable_integer_ir = true;
   p.enable_unified_native = true;
@@ -1515,6 +1516,61 @@ TEST(UnifiedNativeTest, IndirectDispatchUsesLiveCacheAndHonorsPendingSignals) {
     EXPECT_EQ(invalidated.cpu.insn_addr, pc);
     cache->TestingClearStop(pc);
   }
+}
+TEST(UnifiedNativeTest, ForwardExitsSkipThePendingSignalPoll) {
+  // [0, 4): target below the caller; [4, 8): caller ending in B; [8, 12):
+  // target above it. Each target adds 1 to x0 four times.
+  static std::vector<uint32_t> words(12, 0x91000400);
+  auto* cache = TranslationCache::GetInstance();
+  const auto base = ToGuestAddr(words.data());
+  const GuestAddr below = base, caller = base + 16, above = base + 32;
+  cache->InvalidateGuestRange(base, base + words.size() * 4);
+  std::vector<std::unique_ptr<ScopedExecRegion>> targets;
+  std::vector<MachineCode> codes(2);
+  for (unsigned i = 0; i < 2; ++i) {
+    const GuestAddr pc = i ? above : below;
+    std::vector<uint32_t> body(4, 0x91000400);
+    TranslationMetrics m;
+    // Compile translates its own copy; the published code only adds and exits.
+    Compile(body, codes[i], m);
+    targets.push_back(std::make_unique<ScopedExecRegion>(&codes[i]));
+    auto* entry = cache->AddAndLockForTranslation(pc, 0);
+    ASSERT_NE(entry, nullptr);
+    cache->SetTranslatedAndUnlock(
+        pc,
+        entry,
+        16,
+        GuestCodeEntry::Kind::kLiteOptimized,
+        {targets.back()->GetHostCodeAddr(), static_cast<uint32_t>(codes[i].install_size())});
+  }
+  for (bool forward : {false, true})
+    for (bool skip : {false, true}) {
+      SCOPED_TRACE(testing::Message() << "forward " << forward << " skip " << skip);
+      // b +8 (to `above`) or b -28 (to `below`) from the caller's last word.
+      words[7] = forward ? 0x14000001 : 0x17fffff9;
+      LiteTranslateParams p;
+      p.enable_unified_native = true;
+      p.enable_integer_ir = true;
+      p.allow_dispatch = true;
+      p.enable_forward_exit_no_poll = skip;
+      p.end_pc = caller + 16;
+      MachineCode code;
+      ASSERT_TRUE(std::get<0>(TryUnifiedNative(caller, &code, p)));
+      ScopedExecRegion exec(&code);
+      const GuestAddr target = forward ? above : below;
+      const bool runs = forward && skip;
+      ThreadState state{};
+      state.pending_signals_status.store(kPendingSignalsPresent);
+      // Exits address guest PCs relative to the entry PC: enter at the caller.
+      state.cpu.insn_addr = caller;
+      SetResidence(state, kOutsideGeneratedCode);
+      berberis_RunGeneratedCode(&state, AsHostCode(exec.GetHostCodeAddr()));
+      // Without the poll the target runs, and stops at its own end (the
+      // published code was compiled without dispatch).
+      EXPECT_EQ(state.cpu.x[0], runs ? 7u : 3u);
+      EXPECT_EQ(state.cpu.insn_addr, runs ? target + 16 : target);
+    }
+  EXPECT_TRUE(cache->InvalidateGuestRange(base, base + words.size() * 4));
 }
 TEST(UnifiedNativeTest, BarriersAndNzcvSystemAccessPreserveExactState) {
   for (unsigned option = 0; option < 16; ++option) {
