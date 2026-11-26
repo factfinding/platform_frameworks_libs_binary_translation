@@ -1572,6 +1572,110 @@ TEST(UnifiedNativeTest, ForwardExitsSkipThePendingSignalPoll) {
     }
   EXPECT_TRUE(cache->InvalidateGuestRange(base, base + words.size() * 4));
 }
+TEST(UnifiedNativeTest, ShortDispatchWordsAddressTheSlot) {
+  // lu12i.w/ori/lu32i.d/lu52i.d $t0, then ld.d $t0, $t0, 0 and jirl $zero, $t0, 0.
+  const uint32_t exit[6] = {
+      0x1400'000c, 0x0380'018c, 0x1600'000c, 0x0300'018c, 0x28c0'018c, 0x4c00'0180};
+  const struct {
+    uint64_t slot;
+    bool shortened;
+  } cases[] = {
+      {0x7ff4'4171'7980, true},
+      {0x7ff4'4171'7800, true},  // negative low 12 bits
+      {0x7ff4'4171'77f8, true},
+      {0x0000'0000'1000, true},
+      {0x7fff'ffff'f7f8, true},  // bit 31 set: lu12i.w sign-extends it
+      {0x0007'ffff'fff7'f7f8, true},
+      {0x0007'ffff'ffff'f7f8, true},  // largest: rounded address below 2^51
+      {0x0007'ffff'ffff'f800, false},
+      {0xffff'ffff'ffff'f000, false},
+  };
+  for (const auto& c : cases) {
+    SCOPED_TRACE(testing::Message() << std::hex << c.slot);
+    MachineCode code;
+    code.AddSequence(exit, 6);
+    code.AddDispatchSlotLoad(0, c.slot);
+    uint32_t words[4];
+    ASSERT_EQ(code.ShortDispatchWords(0, words), c.shortened);
+    if (!c.shortened) continue;
+    EXPECT_EQ(words[0] & 0xfe00'001fu, 0x1400'000cu);  // lu12i.w $t0
+    EXPECT_EQ(words[1] & 0xfe00'001fu, 0x1600'000cu);  // lu32i.d $t0
+    EXPECT_EQ(words[2] & ~(0xfffu << 10), 0x28c0'018cu);
+    EXPECT_EQ(words[3], 0x4c00'0180u);
+    // Execute the encodings as the hardware does.
+    // lu12i.w: sign-extended si20 << 12. lu32i.d: bits 63:32 = sign-extended si20.
+    const int64_t high = static_cast<int32_t>(words[0] << 7) >> 12;
+    const int64_t middle = static_cast<int32_t>(words[1] << 7) >> 12;
+    uint64_t t0 = static_cast<uint64_t>(high * 4096);
+    t0 = (t0 & 0xffff'ffffu) | (static_cast<uint64_t>(middle) << 32);
+    const int64_t low = static_cast<int32_t>(words[2] << 10) >> 20;
+    EXPECT_EQ(t0 + low, c.slot);
+  }
+  // Anything but the expected exit stays a Li.
+  for (int word : {0, 4, 5}) {
+    uint32_t other[6];
+    memcpy(other, exit, sizeof(other));
+    other[word] ^= 1;  // $t0 -> $t1
+    MachineCode code;
+    code.AddSequence(other, 6);
+    code.AddDispatchSlotLoad(0, 0x7ff4'4171'7980);
+    uint32_t words[4];
+    EXPECT_FALSE(code.ShortDispatchWords(0, words));
+  }
+}
+TEST(UnifiedNativeTest, ShortDispatchExitsReachTheirTarget) {
+  // [0, 4): three adds and B to [4, 8); [4, 8) published: four adds.
+  static std::vector<uint32_t> words(8, 0x91000400);
+  words[3] = 0x14000001;
+  auto* cache = TranslationCache::GetInstance();
+  const auto base = ToGuestAddr(words.data());
+  const GuestAddr target = base + 16;
+  cache->InvalidateGuestRange(base, base + words.size() * 4);
+  const bool enabled = MachineCode::short_dispatch_enabled();
+  MachineCode target_code;
+  TranslationMetrics m;
+  Compile(std::vector<uint32_t>(4, 0x91000400), target_code, m);
+  ScopedExecRegion target_exec(&target_code);
+  auto* entry = cache->AddAndLockForTranslation(target, 0);
+  ASSERT_NE(entry, nullptr);
+  cache->SetTranslatedAndUnlock(
+      target,
+      entry,
+      16,
+      GuestCodeEntry::Kind::kLiteOptimized,
+      {target_exec.GetHostCodeAddr(), static_cast<uint32_t>(target_code.install_size())});
+  for (bool unified : {false, true})
+    for (bool shortened : {false, true}) {
+      SCOPED_TRACE(testing::Message() << "unified " << unified << " short " << shortened);
+      MachineCode::EnableShortDispatch(shortened);
+      LiteTranslateParams p;
+      p.enable_unified_native = unified;
+      p.enable_integer_ir = unified;
+      p.allow_dispatch = true;
+      p.end_pc = base + 16;
+      MachineCode code;
+      ASSERT_TRUE(std::get<0>(TryLiteTranslateRegion(base, &code, p)));
+      ASSERT_FALSE(code.dispatch_slot_loads().empty());
+      const auto before = MachineCode::short_dispatch_stats();
+      ScopedExecRegion exec(&code);
+      const auto after = MachineCode::short_dispatch_stats();
+      EXPECT_EQ(after.rewritten - before.rewritten,
+                shortened ? code.dispatch_slot_loads().size() : 0);
+      EXPECT_EQ(after.rejected, before.rejected);
+      // The second word is lu32i.d once shortened, the Li's ori otherwise.
+      const auto* installed = exec.get<uint32_t>();
+      const uint32_t second = installed[code.dispatch_slot_loads()[0].offset / 4 + 1];
+      EXPECT_EQ((second & 0xfe00'001fu) == 0x1600'000cu, shortened);
+      ThreadState state{};
+      state.cpu.insn_addr = base;
+      SetResidence(state, kOutsideGeneratedCode);
+      berberis_RunGeneratedCode(&state, AsHostCode(exec.GetHostCodeAddr()));
+      EXPECT_EQ(state.cpu.x[0], 7u);
+      EXPECT_EQ(state.cpu.insn_addr, target + 16);
+    }
+  MachineCode::EnableShortDispatch(enabled);
+  EXPECT_TRUE(cache->InvalidateGuestRange(base, base + words.size() * 4));
+}
 TEST(UnifiedNativeTest, BarriersAndNzcvSystemAccessPreserveExactState) {
   for (unsigned option = 0; option < 16; ++option) {
     Differential({0x91000400,

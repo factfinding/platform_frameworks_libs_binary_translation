@@ -82,6 +82,8 @@ std::tuple<bool, GuestAddr> TryLiteTranslateRegionBundle(GuestAddr start_pc,
         ref.value += guest_offset;
       machine_code->AddCodeReference(ref.offset + host_offset, ref.kind, ref.value);
     }
+    for (auto load : part->dispatch_slot_loads())
+      machine_code->AddDispatchSlotLoad(load.offset + host_offset, load.slot);
     machine_code->AddEntryPoint(
         {guest_offset, static_cast<uint32_t>(stop - pc), host_offset, part->install_size()});
     remaining -= (stop - pc) / 4;

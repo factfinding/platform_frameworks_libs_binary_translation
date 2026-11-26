@@ -2717,10 +2717,12 @@ class LiteTranslator {
       as_.AddiD(Assembler::t1, Assembler::zero, kPendingSignalsPresent);
       as_.Beq(Assembler::t0, Assembler::t1, *pending_signal);
 
-      LiReference(
-          Assembler::t0, DispatchSlotAddress(pc), CodeReferenceKind::kDispatchSlot, pc - start_pc_);
+      const uint32_t slot_load = as_.pc();
+      const uint64_t slot = DispatchSlotAddress(pc);
+      LiReference(Assembler::t0, slot, CodeReferenceKind::kDispatchSlot, pc - start_pc_);
       as_.LdD(Assembler::t0, Assembler::t0, 0);
       as_.Jirl(Assembler::zero, Assembler::t0, 0);
+      if (!symbolic_references_) machine_code_->AddDispatchSlotLoad(slot_load, slot);
 
       as_.Bind(pending_signal);
     }

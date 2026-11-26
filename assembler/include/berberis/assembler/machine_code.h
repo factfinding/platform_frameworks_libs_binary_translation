@@ -100,6 +100,30 @@ class MachineCode {
   void AddCodeReference(uint32_t offset, CodeReferenceKind kind, uint64_t value) {
     if (record_code_references_) code_references_.push_back({offset, kind, value});
   }
+  // LA64 direct region exit: the fixed four-word Li of a dispatch slot address
+  // at `offset`, then `ld.d $t0, $t0, 0` and `jirl $zero, $t0, 0`. With
+  // berberis.short_dispatch, installation rewrites the first four words to
+  // lu12i.w/lu32i.d/ld.d/jirl: a user-space slot needs no lu52i.d, and its
+  // low 12 bits fit the load offset. The last two words stay dead. The buffer
+  // itself is never rewritten, so persistent cache records keep the Li.
+  struct DispatchSlotLoad {
+    uint32_t offset;
+    uint64_t slot;
+  };
+  const auto& dispatch_slot_loads() const { return dispatch_slot_loads_; }
+  void AddDispatchSlotLoad(uint32_t offset, uint64_t slot) {
+    dispatch_slot_loads_.push_back({offset, slot});
+  }
+  static void EnableShortDispatch(bool enable);
+  [[nodiscard]] static bool short_dispatch_enabled();
+  struct ShortDispatchStats {
+    uint64_t rewritten;
+    uint64_t rejected;
+  };
+  [[nodiscard]] static ShortDispatchStats short_dispatch_stats();
+  // The four words that replace the Li, or false if the slot needs bits 63:51
+  // or the code there is not the expected exit.
+  [[nodiscard]] bool ShortDispatchWords(uint32_t index, uint32_t words[4]) const;
 
   MachineCode() : code_(&arena_), relocations_(&arena_) {
     // The amount is chosen according to the performance of spec2000 benchmarks.
@@ -146,6 +170,13 @@ class MachineCode {
   void Install(ExecRegionType* exec, const uint8_t* code, RecoveryMap* recovery_map) {
     PerformRelocations(code, recovery_map);
     exec->Write(code, AddrAs<uint8_t>(0), code_.size());
+    if (short_dispatch_enabled()) {
+      for (uint32_t i = 0; i < dispatch_slot_loads_.size(); ++i) {
+        uint32_t words[4];
+        const uint32_t offset = dispatch_slot_loads_[i].offset;
+        if (ShortDispatchWords(i, words)) exec->Write(code + offset, words, sizeof(words));
+      }
+    }
 #if defined(__riscv)
     __riscv_flush_icache((void*)code, (void*)(code + code_.size()), 0);
 #elif defined(__loongarch__)
@@ -158,6 +189,13 @@ class MachineCode {
   void InstallUnsafe(uint8_t* code, RecoveryMap* recovery_map) {
     PerformRelocations(code, recovery_map);
     memcpy(code, AddrAs<uint8_t>(0), code_.size());
+    if (short_dispatch_enabled()) {
+      for (uint32_t i = 0; i < dispatch_slot_loads_.size(); ++i) {
+        uint32_t words[4];
+        const uint32_t offset = dispatch_slot_loads_[i].offset;
+        if (ShortDispatchWords(i, words)) memcpy(code + offset, words, sizeof(words));
+      }
+    }
   }
 
   // Print generated code to stderr.
@@ -178,6 +216,7 @@ class MachineCode {
   RelocationList relocations_;
   bool record_code_references_ = false;
   std::vector<CodeReference> code_references_;
+  std::vector<DispatchSlotLoad> dispatch_slot_loads_;
   std::vector<EntryPoint> entry_points_;
 
   DISALLOW_COPY_AND_ASSIGN(MachineCode);

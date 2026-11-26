@@ -591,6 +591,8 @@ void UpdateIntegerIRMode() {
       on("BERBERIS_CALL_RETURN_FREQUENCY", "berberis.call_return_frequency");
   g_forward_exit_no_poll_enabled =
       on("BERBERIS_FORWARD_EXIT_NO_POLL", "berberis.forward_exit_no_poll");
+  // berberis.short_dispatch: install-time only, so not part of the codegen key.
+  MachineCode::EnableShortDispatch(on("BERBERIS_SHORT_DISPATCH", "berberis.short_dispatch"));
   // berberis.fast_estimate: inexact like fz_ignore and fast_nan, with the same
   // default (unset or empty means on) and per-app lookup.
   static ConfigStr estimate_config("BERBERIS_FAST_ESTIMATE", "berberis.fast_estimate");
@@ -834,6 +836,15 @@ std::tuple<bool, HostCodePiece, size_t> TryLiteTranslateAndInstallRegion(
     *optimized = cached || !params.enable_self_profiling;
     auto piece = InstallTranslated(code, origin, coverage, name);
     if (piece.code == kNullHostCodeAddr) return std::tuple{false, piece, coverage};
+    if (g_runtime_diagnostics_enabled && MachineCode::short_dispatch_enabled()) {
+      static std::atomic<uint64_t> installs{0};
+      if (++installs % 4096 == 0) {
+        const auto stats = MachineCode::short_dispatch_stats();
+        TRACE_AND_ALOGD("berberis-la64: short dispatch exits rewritten=%lu rejected=%lu",
+                        static_cast<unsigned long>(stats.rewritten),
+                        static_cast<unsigned long>(stats.rejected));
+      }
+    }
     if (!code->entry_points().empty()) {
       HostCodePiece selected{};
       for (const auto& e : code->entry_points()) {

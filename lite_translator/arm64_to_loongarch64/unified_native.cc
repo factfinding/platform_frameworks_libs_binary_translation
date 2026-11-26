@@ -994,9 +994,11 @@ class Emitter {
           params_.symbolic_references
               ? 0
               : reinterpret_cast<uint64_t>(TranslationCache::GetInstance()->GetHostCodePtr(pc));
+      const uint32_t slot_load = as_.pc();
       Reference(A::t0, slot, CodeReferenceKind::kDispatchSlot, pc - region_.source_begin);
       as_.LdD(A::t0, A::t0, 0);
       as_.Jirl(A::zero, A::t0, 0);
+      if (!params_.symbolic_references) code_->AddDispatchSlotLoad(slot_load, slot);
       if (!pending) return;
       as_.Bind(pending);
     }

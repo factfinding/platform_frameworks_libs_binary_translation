@@ -2019,6 +2019,10 @@ PersistentCodeLoadResult PersistentCodeCache::LoadWithStatus(const PersistentCod
       ++impl_->rejected;
       return PersistentCodeLoadResult::kInvalid;
     }
+    // Every recorded slot reference is a direct exit; installation checks the
+    // words before it shortens one (berberis.short_dispatch).
+    if (ref.kind == CodeReferenceKind::kDispatchSlot)
+      code->AddDispatchSlotLoad(ref.offset, address);
   }
   if (ticket.epoch != Epoch()) return PersistentCodeLoadResult::kInvalid;
   if (params.enable_self_profiling) {
