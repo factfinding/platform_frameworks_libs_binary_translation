@@ -40,6 +40,9 @@ namespace berberis {
 
 #if defined(__loongarch__)
 extern "C" void berberis_entry_WrappedHostCall();
+// runtime_library_loongarch64.cc: the berberis.leaf_host_calls trampoline for
+// a listed libc leaf registered under its own name, or nullptr.
+HostCode FindLeafHostCallEntry(HostCode function, const char* name);
 
 namespace {
 
@@ -81,6 +84,16 @@ bool HostMaskCacheEnabled() {
     return forced;
   static const bool enabled = [] {
     ConfigStr config("BERBERIS_HOST_MASK_CACHE", "berberis.host_mask_cache");
+    return config.get() && !strcmp(config.get(), "1");
+  }();
+  return enabled;
+}
+std::atomic<int> g_leaf_host_calls_override{-1};  // -1: use configuration.
+bool LeafHostCallsEnabled() {
+  if (int forced = g_leaf_host_calls_override.load(std::memory_order_relaxed); forced >= 0)
+    return forced;
+  static const bool enabled = [] {
+    ConfigStr config("BERBERIS_LEAF_HOST_CALLS", "berberis.leaf_host_calls");
     return config.get() && !strcmp(config.get(), "1");
   }();
   return enabled;
@@ -232,21 +245,25 @@ void MakeTrampolineCallable(GuestAddr pc,
   GuestCodeEntry* entry = cache->AddAndLockForWrapping(pc);
   if (entry) {
 #if defined(__loongarch__)
+    // Proxied libc symbols register their guest stub (pc != arg) with the
+    // standard generated marshaller for the listed function. Overrides pass a
+    // chain object as arg and never match the list.
+    const bool mask_neutral =
+        IsMaskNeutralMemoryCall(arg) && (!is_host_func || pc == ToGuestAddr(arg));
+    const bool changes_mask = ChangesSignalMask(name);
+    HostCode trampoline = AsHostCode(berberis_entry_WrappedHostCall);
+    // berberis.leaf_host_calls: the leaf's own trampoline replaces that
+    // marshaller and this boundary when dispatched from generated code. The
+    // registry entry below still serves RunHostCallFromGuest.
+    if (mask_neutral && !changes_mask && LeafHostCallsEnabled()) {
+      if (HostCode leaf = FindLeafHostCallEntry(arg, name)) trampoline = leaf;
+    }
     {
       std::lock_guard<std::mutex> lock(g_host_calls_mutex);
-      g_host_calls.insert_or_assign(
-          pc,
-          // Proxied libc symbols register their guest stub (pc != arg) with the
-          // standard generated marshaller for the listed function. Overrides
-          // pass a chain object as arg and never match the list.
-          HostCallData{func,
-                       arg,
-                       IsMaskNeutralMemoryCall(arg) && (!is_host_func || pc == ToGuestAddr(arg)),
-                       ChangesSignalMask(name)});
+      g_host_calls.insert_or_assign(pc, HostCallData{func, arg, mask_neutral, changes_mask});
       g_host_calls_generation.fetch_add(1, std::memory_order_release);
     }
-    cache->SetWrappedAndUnlock(
-        pc, entry, is_host_func, {AsHostCodeAddr(AsHostCode(berberis_entry_WrappedHostCall)), 0});
+    cache->SetWrappedAndUnlock(pc, entry, is_host_func, {AsHostCodeAddr(trampoline), 0});
 #else
     MachineCode mc;
     GenTrampolineAdaptor(&mc, pc, AsHostCode(func), arg, name);
@@ -320,6 +337,10 @@ void SetHostMaskCacheForTesting(bool enabled, bool verify) {
   g_host_mask_cache_override.store(enabled, std::memory_order_relaxed);
   g_host_mask_verify_override.store(verify, std::memory_order_relaxed);
   g_cached_host_mask.valid = false;
+}
+
+void SetLeafHostCallsForTesting(int enabled) {
+  g_leaf_host_calls_override.store(enabled < 0 ? -1 : enabled != 0, std::memory_order_relaxed);
 }
 
 bool IsHostCallFaultRecoveryActive() {

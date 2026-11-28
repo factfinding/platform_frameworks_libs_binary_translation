@@ -77,6 +77,11 @@ struct ThreadState {
   // remain unchanged. Guest signal delivery happens at synchronized exits;
   // host handlers must not mutate these hints during generated execution.
   ReturnCacheEntry return_cache{};
+
+  // berberis.leaf_host_calls: host $sp while a berberis_entry_LeafHostCall_*
+  // trampoline runs its host function, 0 otherwise. HandleHostSignal recovers
+  // a NULL-page fault of that call through it (RecoverLeafHostCallFault).
+  uintptr_t leaf_host_call_sp = 0;
 #endif
 };
 

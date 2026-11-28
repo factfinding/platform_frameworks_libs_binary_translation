@@ -16,10 +16,14 @@
 
 #include "berberis/runtime_primitives/runtime_library.h"
 
+#include <ucontext.h>
 #include <cstddef>
+#include <cstdint>
+#include <cstring>
 
 #include "berberis/guest_state/guest_state.h"
 #include "berberis/runtime_primitives/host_function_wrapper_impl.h"
+#include "berberis/runtime_primitives/translation_cache.h"
 
 extern "C" void berberis_HandleInterpret(berberis::ThreadState* state);
 extern "C" void berberis_HandleNotTranslated(berberis::ThreadState* state);
@@ -299,6 +303,181 @@ uint8_t berberis_configured_chained_fp_mode = kChainedFpModeDefault;
   // clang-format on
 }
 
+// berberis.leaf_host_calls: one trampoline per audited libc leaf
+// (IsMaskNeutralMemoryCall), installed instead of berberis_entry_WrappedHostCall
+// for the proxied symbol of that name (FindLeafHostCallEntry). It does what
+// RunHostCallFromGuest and the leaf's standard trampoline do, without C++:
+// - It passes x0..x2 by the C prototype (memset's int sign-extended) and
+//   stores the result as the trampoline does: a pointer or size_t in all of
+//   x0, an int in its low 32 bits. One difference: the generated arm64 libc
+//   table declares memcmp's size as int32_t, so the trampoline sign-extends
+//   w2, while the leaf passes all of x2, the guest's size_t. They agree below
+//   2 GiB. The proxied libc forwards memcpy, memset, memcmp and strlen; the
+//   other four are guest code today.
+// - FCSR keeps the guest mode and any pending Flags. The leaves have no FP or
+//   FCSR instructions (tests/leafcall-20261128/leafscan.sh), so this is the
+//   same as a transition between two regions, and no Flags need reconciling.
+// - During the call insn_addr is the wrapper's PC and the thread is outside
+//   generated code, as in berberis_entry_WrappedHostCall: an asynchronous
+//   signal stays pending, and the return exits generated code when one is.
+// - leaf_host_call_sp holds $sp during the call. The leaves never move $sp or
+//   write $s8, so RecoverLeafHostCallFault recognizes a fault inside the call
+//   by both and resumes at berberis_entry_LeafHostCallFault.
+// Then it dispatches to the guest LR like a region's indirect exit.
+struct LeafHostFunctions {
+  void* (*memcpy_fn)(void*, const void*, size_t);
+  void* (*memmove_fn)(void*, const void*, size_t);
+  void* (*memset_fn)(void*, int, size_t);
+  int (*memcmp_fn)(const void*, const void*, size_t);
+  size_t (*strlen_fn)(const char*);
+  size_t (*strnlen_fn)(const char*, size_t);
+  int (*strcmp_fn)(const char*, const char*);
+  int (*strncmp_fn)(const char*, const char*, size_t);
+};
+// Read by the trampolines' inline assembly. Relocated before any code runs.
+[[gnu::used]]
+__attribute__((visibility("hidden"))) LeafHostFunctions berberis_leaf_host_functions = {
+    std::memcpy,
+    std::memmove,
+    std::memset,
+    std::memcmp,
+    std::strlen,
+    ::strnlen,
+    std::strcmp,
+    std::strncmp};
+// TranslationCache::main_table_ptr(), set by FindLeafHostCallEntry before it
+// returns a trampoline for registration.
+[[gnu::used]] __attribute__((visibility("hidden"))) const void* berberis_leaf_dispatch_table =
+    nullptr;
+static_assert(offsetof(ThreadState, leaf_host_call_sp) < 2048);
+static_assert(offsetof(ThreadState, cpu.x) + 30 * 8 < 2048);
+
+// clang-format off
+#define LEAF_HOST_CALL_ENTRY(NAME, CONVERT, STORE)                                 \
+  [[gnu::naked]] [[gnu::noinline]] void berberis_entry_LeafHostCall_##NAME() {     \
+    asm("st.d $s7, $s8, %[InsnAddr]\n"                                             \
+        "addi.w $t0, $zero, %[OutsideGeneratedCode]\n"                             \
+        "st.b $t0, $s8, %[Residence]\n"                                            \
+        "st.d $sp, $s8, %[LeafSp]\n"                                               \
+        "ld.d $a0, $s8, %[X0]\n"                                                   \
+        "ld.d $a1, $s8, %[X1]\n"                                                   \
+        "ld.d $a2, $s8, %[X2]\n"                                                   \
+        CONVERT                                                                    \
+        "la.local $t0, berberis_leaf_host_functions\n"                             \
+        "ld.d $t0, $t0, %[Function]\n"                                             \
+        "jirl $ra, $t0, 0\n"                                                       \
+        STORE " $a0, $s8, %[X0]\n"                                                 \
+        "b berberis_LeafHostCallReturn\n"                                          \
+        ::[InsnAddr] "I"(offsetof(ThreadState, cpu.insn_addr)),                    \
+        [Residence] "I"(offsetof(ThreadState, residence)),                         \
+        [OutsideGeneratedCode] "I"(kOutsideGeneratedCode),                         \
+        [LeafSp] "I"(offsetof(ThreadState, leaf_host_call_sp)),                    \
+        [X0] "I"(offsetof(ThreadState, cpu.x)),                                    \
+        [X1] "I"(offsetof(ThreadState, cpu.x) + 8),                                \
+        [X2] "I"(offsetof(ThreadState, cpu.x) + 16),                               \
+        [Function] "I"(offsetof(LeafHostFunctions, NAME##_fn)));                   \
+  }
+// clang-format on
+
+LEAF_HOST_CALL_ENTRY(memcpy, "", "st.d")
+LEAF_HOST_CALL_ENTRY(memmove, "", "st.d")
+LEAF_HOST_CALL_ENTRY(memset, "addi.w $a1, $a1, 0\n", "st.d")
+LEAF_HOST_CALL_ENTRY(memcmp, "", "st.w")
+LEAF_HOST_CALL_ENTRY(strlen, "", "st.d")
+LEAF_HOST_CALL_ENTRY(strnlen, "", "st.d")
+LEAF_HOST_CALL_ENTRY(strcmp, "", "st.w")
+LEAF_HOST_CALL_ENTRY(strncmp, "", "st.w")
+#undef LEAF_HOST_CALL_ENTRY
+
+// The leaf trampolines' common tail: IndirectDispatch to LR (without the
+// return cache), or an exit from generated code when a signal is pending.
+// Hidden, so the trampolines' "b" reaches it directly rather than via the PLT;
+// used, because only inline assembly refers to it.
+[[gnu::used]] [[gnu::naked]] [[gnu::noinline]] __attribute__((visibility("hidden"))) void
+berberis_LeafHostCallReturn() {
+  // clang-format off
+  asm(
+      "st.d $zero, $s8, %[LeafSp]\n"
+      "ld.d $s7, $s8, %[X30]\n"
+      "ld.bu $t0, $s8, %[PendingSignals]\n"
+      "addi.d $t1, $zero, %[PendingSignalsPresent]\n"
+      "beq $t0, $t1, 1f\n"
+      "la.local $t0, berberis_leaf_dispatch_table\n"
+      "ld.d $t0, $t0, 0\n"
+      "bstrpick.d $t1, $s7, 47, 24\n"
+      "alsl.d $t0, $t1, $t0, 3\n"
+      "ld.d $t0, $t0, 0\n"
+      "bstrpick.d $t1, $s7, 23, 0\n"
+      "alsl.d $t0, $t1, $t0, 3\n"
+      "ld.d $t0, $t0, 0\n"
+      "addi.w $t1, $zero, %[InsideGeneratedCode]\n"
+      "st.b $t1, $s8, %[Residence]\n"
+      "jr $t0\n"
+      "1:\n"
+      "b berberis_entry_ExitGeneratedCode\n"
+      ::[LeafSp] "I"(offsetof(ThreadState, leaf_host_call_sp)),
+      [X30] "I"(offsetof(ThreadState, cpu.x) + 30 * 8),
+      [PendingSignals] "I"(offsetof(ThreadState, pending_signals_status)),
+      [PendingSignalsPresent] "I"(kPendingSignalsPresent),
+      [Residence] "I"(offsetof(ThreadState, residence)),
+      [InsideGeneratedCode] "I"(kInsideGeneratedCode));
+  // clang-format on
+}
+
+// Where RecoverLeafHostCallFault resumes a faulting leaf: $sp is the
+// trampoline's (berberis_RunGeneratedCode's frame) and $s8 the state. x0 keeps
+// the guest's value; the guest continues at LR through the C++ loop, which
+// also restores the callee-saved registers.
+[[gnu::naked]] [[gnu::noinline]] void berberis_entry_LeafHostCallFault() {
+  // clang-format off
+  asm(
+      "st.d $zero, $s8, %[LeafSp]\n"
+      "ld.d $s7, $s8, %[X30]\n"
+      "b berberis_entry_ExitGeneratedCode\n"
+      ::[LeafSp] "I"(offsetof(ThreadState, leaf_host_call_sp)),
+      [X30] "I"(offsetof(ThreadState, cpu.x) + 30 * 8));
+  // clang-format on
+}
+
 }  // extern "C"
+
+HostCode FindLeafHostCallEntry(HostCode function, const char* name) {
+  struct Leaf {
+    const char* name;
+    HostCode function;
+    void (*entry)();
+  };
+  const auto& f = berberis_leaf_host_functions;
+  const Leaf leaves[] = {
+      {"memcpy", AsHostCode(f.memcpy_fn), berberis_entry_LeafHostCall_memcpy},
+      {"memmove", AsHostCode(f.memmove_fn), berberis_entry_LeafHostCall_memmove},
+      {"memset", AsHostCode(f.memset_fn), berberis_entry_LeafHostCall_memset},
+      {"memcmp", AsHostCode(f.memcmp_fn), berberis_entry_LeafHostCall_memcmp},
+      {"strlen", AsHostCode(f.strlen_fn), berberis_entry_LeafHostCall_strlen},
+      {"strnlen", AsHostCode(f.strnlen_fn), berberis_entry_LeafHostCall_strnlen},
+      {"strcmp", AsHostCode(f.strcmp_fn), berberis_entry_LeafHostCall_strcmp},
+      {"strncmp", AsHostCode(f.strncmp_fn), berberis_entry_LeafHostCall_strncmp},
+  };
+  if (!name) return nullptr;
+  for (const Leaf& leaf : leaves) {
+    if (leaf.function != function || strcmp(leaf.name, name)) continue;
+    berberis_leaf_dispatch_table = TranslationCache::GetInstance()->main_table_ptr();
+    return AsHostCode(leaf.entry);
+  }
+  return nullptr;
+}
+
+bool RecoverLeafHostCallFault(ThreadState* state, void* context) {
+  if (!state || !state->leaf_host_call_sp) return false;
+  auto& mcontext = static_cast<ucontext_t*>(context)->uc_mcontext;
+  // $sp (r3) and $s8 (r31) as the trampoline left them: a fault inside the
+  // leaf, not one of a handler or other code running meanwhile.
+  if (mcontext.sc_regs[3] != state->leaf_host_call_sp ||
+      mcontext.sc_regs[31] != reinterpret_cast<uintptr_t>(state)) {
+    return false;
+  }
+  mcontext.sc_pc = reinterpret_cast<uintptr_t>(berberis_entry_LeafHostCallFault);
+  return true;
+}
 
 }  // namespace berberis

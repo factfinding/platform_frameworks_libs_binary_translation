@@ -191,6 +191,18 @@ void HandleHostSignal(int sig, siginfo_t* info, void* context) {
   bool attached;
   GuestThread* thread = AttachCurrentThread(false, &attached);
 
+#if defined(NATIVE_BRIDGE_GUEST_ARCH_ARM64) && defined(__loongarch__)
+  // The same NULL-page recovery for a berberis.leaf_host_calls trampoline,
+  // which calls its leaf from generated code without the boundary above.
+  if (!attached && (sig == SIGSEGV || sig == SIGBUS) &&
+      IsPendingSignalWithoutRecoveryCodeFatal(info) &&
+      reinterpret_cast<uintptr_t>(info->si_addr) < 4096 &&
+      RecoverLeafHostCallFault(thread->state(), context)) {
+    --g_handle_host_signal_depth;
+    return;
+  }
+#endif
+
   // If pending signals are enabled, just add this signal to currently pending.
   // If pending signals are disabled, run handlers for currently pending signals
   // and for this signal now. While running the handlers, enable nested signals

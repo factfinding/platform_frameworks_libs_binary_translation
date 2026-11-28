@@ -59,6 +59,19 @@ void PrepareHostCallsForFork();
 void FinishHostCallsFork();
 // Host-call mask cache (berberis.host_mask_cache, default off). Tests only.
 void SetHostMaskCacheForTesting(bool enabled, bool verify);
+
+// berberis.leaf_host_calls (default off, not keyed): a proxied libc leaf of
+// the audited memory list (memcpy, memmove, memset, memcmp, strlen, strnlen,
+// strcmp, strncmp) registered under its own name dispatches to a
+// berberis_entry_LeafHostCall_* trampoline instead of the C++ boundary. The
+// choice is made at registration. Tests: 1 or 0 forces it, -1 restores the
+// configuration.
+void SetLeafHostCallsForTesting(int enabled);
+// For a SIGSEGV/SIGBUS inside the host function of such a trampoline on the
+// thread of 'state', points 'context' at the trampoline's recovery, which
+// keeps x0 and continues at LR like RecoverHostCallFault. Returns false, and
+// leaves 'context' alone, for any other fault.
+bool RecoverLeafHostCallFault(ThreadState* state, void* context);
 #endif
 
 inline void WrapHostFunctionImpl(HostCode func, TrampolineFunc trampoline_func, const char* name) {

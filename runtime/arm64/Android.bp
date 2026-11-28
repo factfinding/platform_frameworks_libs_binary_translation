@@ -167,6 +167,7 @@ cc_test {
         "cache_order_loongarch64_test.cc",
         "compile_time_benchmark_test.cc",
         "host_bridge_cost_loongarch64_test.cc",
+        "leaf_host_call_loongarch64_test.cc",
         "integer_ir_loongarch64_test.cc",
         "value_ir_loongarch64_test.cc",
         "value_optimizer_test.cc",
