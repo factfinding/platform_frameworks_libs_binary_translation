@@ -252,6 +252,20 @@ struct LiteTranslateParams {
   // block entered by one edge share their arguments' locations
   // (NativeAllocationOptions::trivial_parameters).
   bool enable_trivial_parameters = false;
+  // berberis.compact_branches: a forward conditional branch of the unified
+  // backend reserves no second word for relaxation (an ori $zero, $zero, 0
+  // after every side exit and forward branch). Code in which a branch then
+  // misses its target is emitted again with the slots.
+  bool enable_compact_branches = false;
+  // berberis.narrow_results: the unified backend does not zero-extend the
+  // 32-bit results of flag, condition and comparison nodes (NZCV, 0 or 1).
+  bool enable_narrow_results = false;
+  // berberis.fp_memory_direct: on hosts with unaligned access (UAL), the
+  // unified backend loads D registers with FLD.D and clears the upper half
+  // with VINSGR2VR.D, and stores S, D and Q registers with FST.S, FST.D and
+  // VSTELM.D, instead of moving each doubleword through a GPR (a GPR-to-vector
+  // move takes 3 cycles on 3A6000, FLD.D plus the clear one less).
+  bool enable_fp_memory_direct = false;
   // Not serialized. Receives the [begin, end) guest ranges that were inlined;
   // the caller publishes them as code dependencies of the translation, so
   // invalidating them also invalidates it. Set only on the foreground JIT

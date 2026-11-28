@@ -676,6 +676,39 @@ TEST(LoongArch64AssemblerTest, RelaxesConditionalLabelsWithoutMovingCode) {
   }
 }
 
+// Without relaxation slots a forward branch is one word; one that does not
+// reach its target is reported, and Rewind discards the code.
+TEST(LoongArch64AssemblerTest, CompactConditionalLabelsReportOutOfRange) {
+  for (unsigned form = 0; form < 2; ++form) {
+    const unsigned width = form == 0 ? 16 : 21;
+    const int limit = 1 << (width + 1);
+    for (int distance : {8, limit - 4, limit}) {
+      SCOPED_TRACE(testing::Message() << "form=" << form << " distance=" << distance);
+      MachineCode code;
+      code.Add(uint32_t{0x03400000});
+      const auto mark = code.mark();
+      Assembler as(&code);
+      as.set_relaxation_slots(false);
+      auto* target = as.MakeLabel();
+      const unsigned pc = as.pc();
+      if (form == 0)
+        as.Bne(Assembler::t0, Assembler::t1, *target);
+      else
+        as.Bnez(Assembler::t0, *target);
+      EXPECT_EQ(as.pc(), pc + 4);
+      while (as.pc() < pc + static_cast<unsigned>(distance))
+        as.Ori(Assembler::zero, Assembler::zero, 0);
+      as.Bind(target);
+      as.Finalize();
+      const bool far = distance >= limit;
+      EXPECT_EQ(as.out_of_range(), far);
+      if (!far) EXPECT_EQ(BranchDistance(*code.AddrAs<const uint32_t>(pc), width), distance);
+      code.Rewind(mark);
+      EXPECT_EQ(code.install_size(), 4u);
+    }
+  }
+}
+
 TEST(LoongArch64AssemblerTest, EncodesVectorLogical) {
   MachineCode code;
   Assembler assembler(&code);
@@ -854,6 +887,23 @@ TEST(LoongArch64AssemblerTest, EncodesStoreConditionalQuadword) {
   constexpr uint32_t kExpected = 0x3857'35cc;
   ASSERT_EQ(code.install_size(), sizeof(kExpected));
   EXPECT_EQ(*code.AddrAs<const uint32_t>(0), kExpected);
+}
+
+TEST(LoongArch64AssemblerTest, EncodesScalarFpMemoryAccesses) {
+  MachineCode code;
+  Assembler assembler(&code);
+  assembler.FldD(Assembler::vr1, Assembler::t0, 0);
+  assembler.FstD(Assembler::vr1, Assembler::t0, 8);
+  assembler.FstS(Assembler::vr1, Assembler::t0, -4);
+  assembler.VstelmD(Assembler::vr1, Assembler::t0, 8, 1);
+  assembler.VstelmD(Assembler::vr1, Assembler::t0, 0, 0);
+  assembler.VstelmD(Assembler::vr2, Assembler::t1, -8, 1);
+  // GNU as 2.47 (AOSC OS, 2026-11-28).
+  constexpr uint32_t kExpected[] = {
+      0x2b800181, 0x2bc02181, 0x2b7ff181, 0x31140581, 0x31100181, 0x3117fda2};
+  ASSERT_EQ(code.install_size(), sizeof(kExpected));
+  for (size_t i = 0; i < std::size(kExpected); ++i)
+    EXPECT_EQ(*code.AddrAs<const uint32_t>(4 * i), kExpected[i]) << i;
 }
 
 TEST(LoongArch64AssemblerTest, EncodesLsxFloatingPointInstructions) {

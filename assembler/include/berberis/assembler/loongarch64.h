@@ -345,6 +345,24 @@ class Assembler : public AssemblerBase {
   void Vst(SimdRegister vd, Register rj, int32_t imm12) {
     Emit32(0x2c40'0000 | (EncodeSigned(imm12, 12) << 10) | EncodeRj(rj) | EncodeVd(vd));
   }
+  // Scalar FP accesses of the low 32 or 64 bits of a vector register (FLD.D
+  // leaves its upper 64 bits unspecified).
+  void FldD(SimdRegister fd, Register rj, int32_t imm12) {
+    Emit32(0x2b80'0000 | (EncodeSigned(imm12, 12) << 10) | EncodeRj(rj) | EncodeVd(fd));
+  }
+  void FstD(SimdRegister fd, Register rj, int32_t imm12) {
+    Emit32(0x2bc0'0000 | (EncodeSigned(imm12, 12) << 10) | EncodeRj(rj) | EncodeVd(fd));
+  }
+  void FstS(SimdRegister fd, Register rj, int32_t imm12) {
+    Emit32(0x2b40'0000 | (EncodeSigned(imm12, 12) << 10) | EncodeRj(rj) | EncodeVd(fd));
+  }
+  // Stores doubleword `lane` of vd at rj + offset (a multiple of 8).
+  void VstelmD(SimdRegister vd, Register rj, int32_t offset, uint32_t lane) {
+    CHECK_EQ(offset % 8, 0);
+    CHECK_LT(lane, 2u);
+    Emit32(0x3110'0000 | (lane << 18) | (EncodeSigned(offset / 8, 8) << 10) | EncodeRj(rj) |
+           EncodeVd(vd));
+  }
   void VfclassS(SimdRegister vd, SimdRegister vj) {
     Emit32(0x729cd400 | EncodeVj(vj) | EncodeVd(vd));
   }
@@ -1501,6 +1519,13 @@ class Assembler : public AssemblerBase {
   void Move(Register rd, Register rj) { Or(rd, rj, zero); }
   void Ret() { Jirl(zero, ra, 0); }
 
+  // Forward conditional branches reserve a second word for relaxation. With
+  // this off, Finalize leaves a branch that does not reach its target
+  // unpatched and out_of_range() returns true: the caller must discard the
+  // code and emit it again with slots.
+  void set_relaxation_slots(bool enable) { relaxation_slots_ = enable; }
+  [[nodiscard]] bool out_of_range() const { return out_of_range_; }
+
   void Finalize() {
     for (const Fixup& fixup : fixups_) {
       CHECK(fixup.label->IsBound());
@@ -1510,6 +1535,10 @@ class Assembler : public AssemblerBase {
       int32_t offset = static_cast<int32_t>(offset64);
       if (fixup.kind != FixupKind::kOffset26 &&
           !FitsBranchOffset(offset, fixup.kind == FixupKind::kOffset16 ? 16 : 21)) {
+        if (!fixup.slot) {
+          out_of_range_ = true;
+          continue;
+        }
         // The second word was reserved when the forward branch was emitted.
         // Relax in place: neither labels nor recovery/relocation PCs move.
         auto* branch = AddrAs<uint32_t>(fixup.pc);
@@ -1546,6 +1575,7 @@ class Assembler : public AssemblerBase {
     const Label* label;
     uint32_t pc;
     FixupKind kind;
+    bool slot = false;  // Followed by a reserved word.
   };
 
   static uint32_t EncodeRd(Register rd) { return rd.num_; }
@@ -1629,14 +1659,18 @@ class Assembler : public AssemblerBase {
     }
     AddFixup(label, kind);
     Emit32(opcode);
+    if (!relaxation_slots_) return;
     // Forward targets have unknown distance. Keep a slot for a long B so
     // finalization cannot invalidate published offsets or recovery points.
+    fixups_.back().slot = true;
     Ori(zero, zero, 0);
   }
 
   void AddFixup(const Label& label, FixupKind kind) { fixups_.push_back({&label, pc(), kind}); }
 
   ArenaVector<Fixup> fixups_;
+  bool relaxation_slots_ = true;
+  bool out_of_range_ = false;
 
   DISALLOW_COPY_AND_ASSIGN(Assembler);
 };

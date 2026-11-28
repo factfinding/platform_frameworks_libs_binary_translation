@@ -723,10 +723,17 @@ TEST(RegisterAllocationQuality, SwitchesDisabledByDefaultAndKeyedSeparately) {
   EXPECT_FALSE(p.enable_sink_pure_nodes);
   EXPECT_FALSE(p.enable_trivial_parameters);
   EXPECT_FALSE(opt::NativeAllocationOptions{}.trivial_parameters);
-  bool trivial_keyed = false;
-  for (auto option : kLiteCodegenOptions2)
-    trivial_keyed |= option == &LiteTranslateParams::enable_trivial_parameters;
-  EXPECT_TRUE(trivial_keyed);
+  EXPECT_FALSE(p.enable_compact_branches);
+  EXPECT_FALSE(p.enable_narrow_results);
+  EXPECT_FALSE(p.enable_fp_memory_direct);
+  for (auto member : {&LiteTranslateParams::enable_trivial_parameters,
+                      &LiteTranslateParams::enable_compact_branches,
+                      &LiteTranslateParams::enable_narrow_results,
+                      &LiteTranslateParams::enable_fp_memory_direct}) {
+    bool keyed = false;
+    for (auto option : kLiteCodegenOptions2) keyed |= option == member;
+    EXPECT_TRUE(keyed);
+  }
   const std::array<bool LiteTranslateParams::*, 5> switches = {
       &LiteTranslateParams::enable_spill_slot_coalescing,
       &LiteTranslateParams::enable_callee_saved_gprs,

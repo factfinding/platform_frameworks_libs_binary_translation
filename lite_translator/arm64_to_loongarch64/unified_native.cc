@@ -671,6 +671,7 @@ class Emitter {
         costs_(p.diagnostics, code, r.source_begin),
         frame_(FrameBytes(r, plan)) {
     const unsigned long hwcap = p.target_hwcap ? *p.target_hwcap : getauxval(AT_HWCAP);
+    as_.set_relaxation_slots(!p.enable_compact_branches);
     cache_fp_pair_ = HasRepeatedFpPair(r);
     if (p.enable_fp_class_analysis && HasFloatingPoint(r)) {
       // Avoid a whole-region dataflow pass for integer-only code and ordinary
@@ -712,7 +713,9 @@ class Emitter {
     data_recovery_ = p.enable_data_recovery;
     if (data_recovery_) EnableDataRecovery();
   }
-  void Run() {
+  // False when, with compact_branches, a forward conditional branch does not
+  // reach its target: the caller rewinds the code and emits it again.
+  [[nodiscard]] bool Run() {
     for (unsigned i = 0; i < region_.blocks.size(); ++i) labels_.push_back(as_.MakeLabel());
     EmitPrologue();
     costs_.Area(CodeArea::kBody);
@@ -723,7 +726,7 @@ class Emitter {
     CHECK_EQ(region_.blocks[0].successors[0].target, first);
     Transfer(Locations(region_.blocks[0].successors[0].arguments), first);
     EmitBlocks();
-    EmitColdPaths();
+    return EmitColdPaths();
   }
 
  private:
@@ -844,7 +847,7 @@ class Emitter {
         EdgeExit(block, block.successors[0], block.successors[0].target == b + 1);
     }
   }
-  void EmitColdPaths() {
+  [[nodiscard]] bool EmitColdPaths() {
     // Keep normal fallthrough contiguous. Side edges retain their own parallel
     // copies, while pending-signal materialization is always out of the hot path.
     costs_.Area(CodeArea::kEntryStub);
@@ -908,6 +911,7 @@ class Emitter {
     }
     EmitFaultPoints();
     as_.Finalize();
+    if (as_.out_of_range()) return false;
     costs_.Finish();
     if (region_.entry_count > 1) {
       // Each entry covers the rest of the window. Code entered there can also
@@ -919,6 +923,7 @@ class Emitter {
                               .host_offset = entry_hosts[e],
                               .host_size = code_->install_size() - entry_hosts[e]});
     }
+    return true;
   }
 
   struct Recovery {
@@ -1514,11 +1519,33 @@ class Emitter {
                                  ? VectorPhysical(output->index)
                                  : A::vr0)
                           : VectorInput(n.inputs[1], A::vr0);
+    // fp_memory_direct (UAL hosts only, like VLD above): a D load goes into the
+    // vector register itself and clears its upper half; S, D and Q stores
+    // write from it. Each access still faults before writing anything, and Q
+    // stores keep their two recovery points.
+    const bool direct = params_.enable_fp_memory_direct && unaligned_vector_load_;
     // Use two individually recoverable scalar accesses for Q. The memory
     // contract, including partial stores across a fault, matches the IR oracle.
     // A coalesced Q destination is committed only after BOTH accesses finish;
     // the dedicated scratch vector preserves its pre-access recovery source.
     for (unsigned offset = 0; offset < n.access_bytes; offset += 8) {
+      const unsigned bytes = std::min(8u, unsigned(n.access_bytes));
+      if (direct && load && n.access_bytes == 8) {
+        RecoveryPoint(n);
+        as_.FldD(vector, A::t0, 0);
+        as_.Vinsgr2vrD(vector, A::zero, 1);
+        continue;
+      }
+      if (direct && !load && (bytes == 4 || bytes == 8)) {
+        RecoveryPoint(n);
+        if (bytes == 4)
+          as_.FstS(vector, A::t0, 0);
+        else if (offset)
+          as_.VstelmD(vector, A::t0, offset, 1);
+        else
+          as_.FstD(vector, A::t0, 0);
+        continue;
+      }
       if (!load) {
         if (offset) {
           as_.VbsrlV(A::vr1, vector, 8);
@@ -5220,7 +5247,12 @@ class Emitter {
       }
     }
     if (output) {
-      if (n.width == 32) as_.BstrpickD(dst, dst, 31, 0);
+      // narrow_results: NZCV and Booleans are below 2^32 already.
+      const bool narrow =
+          params_.enable_narrow_results &&
+          (n.op == Op::kAddFlags || n.op == Op::kSubFlags || n.op == Op::kLogicalFlags ||
+           n.op == Op::kCondition || n.op == Op::kEqual || n.op == Op::kUlt);
+      if (n.width == 32 && !narrow) as_.BstrpickD(dst, dst, 31, 0);
       if (output->kind == LocationKind::kSpill) as_.StD(dst, A::sp, output->index);
     }
     if (n.op == Op::kWriteFpcr && eager_fp_environment_) {
@@ -5689,7 +5721,18 @@ std::tuple<bool, GuestAddr> TryUnifiedNative(GuestAddr start,
   }
   allocate.End();
   TranslationStageTimer emit(p.metrics ? &p.metrics->emit_ns : nullptr);
-  Emitter(*built.region, *allocation, code, p, machine ? &*machine : nullptr).Run();
+  const auto mark = code->mark();
+  std::optional<TranslationDiagnostics> diagnostics;
+  if (p.enable_compact_branches && p.diagnostics) diagnostics = *p.diagnostics;
+  if (!Emitter(*built.region, *allocation, code, p, machine ? &*machine : nullptr).Run()) {
+    // compact_branches: a forward branch was out of range without its
+    // relaxation slot (code above 128 KiB). Emit the region again with slots.
+    code->Rewind(mark);
+    if (diagnostics) *p.diagnostics = std::move(*diagnostics);
+    auto slots = p;
+    slots.enable_compact_branches = false;
+    CHECK(Emitter(*built.region, *allocation, code, slots, machine ? &*machine : nullptr).Run());
+  }
   if (p.metrics) {
     ++p.metrics->unified_native_regions;
     p.metrics->unified_native_instructions += words.size();

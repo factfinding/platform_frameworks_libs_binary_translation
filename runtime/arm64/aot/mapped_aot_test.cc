@@ -74,6 +74,9 @@ class MappedAotTest : public ::testing::Test {
     params_.enable_call_return_frequency = getenv("BERBERIS_TEST_CALL_RETURN_FREQUENCY") != nullptr;
     params_.enable_forward_exit_no_poll = getenv("BERBERIS_TEST_FORWARD_EXIT_NO_POLL") != nullptr;
     params_.enable_trivial_parameters = getenv("BERBERIS_TEST_TRIVIAL_PARAMETERS") != nullptr;
+    params_.enable_compact_branches = getenv("BERBERIS_TEST_COMPACT_BRANCHES") != nullptr;
+    params_.enable_narrow_results = getenv("BERBERIS_TEST_NARROW_RESULTS") != nullptr;
+    params_.enable_fp_memory_direct = getenv("BERBERIS_TEST_FP_MEMORY_DIRECT") != nullptr;
     if (const char* shared = getenv("BERBERIS_TEST_SHARED_FP_HELPERS")) {
       params_.enable_shared_fp_helpers = strcmp(shared, "0") != 0;
       params_.enable_fp_helper_cost_model = false;
@@ -1810,6 +1813,9 @@ TEST(AotCrossExecTest, Child) {
   params.enable_call_return_frequency = getenv("BERBERIS_TEST_CALL_RETURN_FREQUENCY") != nullptr;
   params.enable_forward_exit_no_poll = getenv("BERBERIS_TEST_FORWARD_EXIT_NO_POLL") != nullptr;
   params.enable_trivial_parameters = getenv("BERBERIS_TEST_TRIVIAL_PARAMETERS") != nullptr;
+  params.enable_compact_branches = getenv("BERBERIS_TEST_COMPACT_BRANCHES") != nullptr;
+  params.enable_narrow_results = getenv("BERBERIS_TEST_NARROW_RESULTS") != nullptr;
+  params.enable_fp_memory_direct = getenv("BERBERIS_TEST_FP_MEMORY_DIRECT") != nullptr;
   if (const char* shared = getenv("BERBERIS_TEST_SHARED_FP_HELPERS")) {
     params.enable_shared_fp_helpers = strcmp(shared, "0") != 0;
     params.enable_fp_helper_cost_model = false;

@@ -132,6 +132,26 @@ class MachineCode {
 
   Arena* arena() { return &arena_; }
 
+  // What an emitter has added since mark() can be discarded with Rewind().
+  struct Mark {
+    uint32_t code, relocations, references, slot_loads, entries;
+  };
+  [[nodiscard]] Mark mark() const {
+    return {uint32_t(code_.size()),
+            uint32_t(relocations_.size()),
+            uint32_t(code_references_.size()),
+            uint32_t(dispatch_slot_loads_.size()),
+            uint32_t(entry_points_.size())};
+  }
+  void Rewind(const Mark& mark) {
+    code_.erase(code_.begin() + mark.code, code_.end());
+    relocations_.erase(relocations_.begin() + mark.relocations, relocations_.end());
+    code_references_.erase(code_references_.begin() + mark.references, code_references_.end());
+    dispatch_slot_loads_.erase(dispatch_slot_loads_.begin() + mark.slot_loads,
+                               dispatch_slot_loads_.end());
+    entry_points_.erase(entry_points_.begin() + mark.entries, entry_points_.end());
+  }
+
   // TODO(eaeltsin): this will include const pool size when supported.
   [[nodiscard]] uint32_t install_size() const { return code_.size(); }
 

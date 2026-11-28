@@ -94,6 +94,9 @@ void Compile(const std::vector<uint32_t>& words,
   p.enable_call_return_frequency = getenv("BERBERIS_TEST_CALL_RETURN_FREQUENCY") != nullptr;
   p.enable_forward_exit_no_poll = getenv("BERBERIS_TEST_FORWARD_EXIT_NO_POLL") != nullptr;
   p.enable_trivial_parameters = getenv("BERBERIS_TEST_TRIVIAL_PARAMETERS") != nullptr;
+  p.enable_compact_branches = getenv("BERBERIS_TEST_COMPACT_BRANCHES") != nullptr;
+  p.enable_narrow_results = getenv("BERBERIS_TEST_NARROW_RESULTS") != nullptr;
+  p.enable_fp_memory_direct = getenv("BERBERIS_TEST_FP_MEMORY_DIRECT") != nullptr;
   p.allow_dispatch = false;
   p.enable_integer_ir = true;
   p.enable_unified_native = true;

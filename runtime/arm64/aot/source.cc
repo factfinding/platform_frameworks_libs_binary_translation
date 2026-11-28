@@ -144,6 +144,11 @@ LiteTranslateParams SystemCompileParams() {
       enabled("BERBERIS_CALL_RETURN_FREQUENCY", "berberis.call_return_frequency", false);
   p.enable_trivial_parameters =
       enabled("BERBERIS_TRIVIAL_PARAMETERS", "berberis.trivial_parameters", false);
+  p.enable_compact_branches =
+      enabled("BERBERIS_COMPACT_BRANCHES", "berberis.compact_branches", false);
+  p.enable_narrow_results = enabled("BERBERIS_NARROW_RESULTS", "berberis.narrow_results", false);
+  p.enable_fp_memory_direct =
+      enabled("BERBERIS_FP_MEMORY_DIRECT", "berberis.fp_memory_direct", false);
   {
     ConfigStr config("BERBERIS_FAST_ESTIMATE", "berberis.fast_estimate");
     const char* value = config.get();
