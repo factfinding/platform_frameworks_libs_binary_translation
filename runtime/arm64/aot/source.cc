@@ -142,6 +142,8 @@ LiteTranslateParams SystemCompileParams() {
       enabled("BERBERIS_FORWARD_EXIT_NO_POLL", "berberis.forward_exit_no_poll", false);
   p.enable_call_return_frequency =
       enabled("BERBERIS_CALL_RETURN_FREQUENCY", "berberis.call_return_frequency", false);
+  p.enable_trivial_parameters =
+      enabled("BERBERIS_TRIVIAL_PARAMETERS", "berberis.trivial_parameters", false);
   {
     ConfigStr config("BERBERIS_FAST_ESTIMATE", "berberis.fast_estimate");
     const char* value = config.get();

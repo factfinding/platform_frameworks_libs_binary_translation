@@ -248,6 +248,10 @@ struct LiteTranslateParams {
   // forward edges inside a region do. Every cycle of executed blocks contains
   // an edge to a start at or below its own, and those still check.
   bool enable_forward_exit_no_poll = false;
+  // berberis.trivial_parameters (second-tier allocation): the parameters of a
+  // block entered by one edge share their arguments' locations
+  // (NativeAllocationOptions::trivial_parameters).
+  bool enable_trivial_parameters = false;
   // Not serialized. Receives the [begin, end) guest ranges that were inlined;
   // the caller publishes them as code dependencies of the translation, so
   // invalidating them also invalidates it. Set only on the foreground JIT

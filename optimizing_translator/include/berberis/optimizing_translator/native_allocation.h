@@ -64,6 +64,18 @@ struct NativeAllocationOptions {
   // call_returns: a loop that calls out of a function-level unit and comes
   // back at a return entry is a loop, and the loops inside it nest in it.
   bool call_return_frequency = false;
+  // A block entered by a single edge has parameters that only copy that
+  // edge's arguments (every block has one parameter per slot). Merge each with
+  // its argument without the Briggs and George tests, in the same order of
+  // copy weights: values live only within their block, so the two never
+  // interfere (the merge still checks), and the merge is copy propagation,
+  // which adds no live value at any point. The conservative tests refused
+  // these merges where pressure was high, and the two sides then got separate
+  // colors: in the lzma match finder's byte loop the body block, whose one
+  // predecessor is the loop header, swapped two values with the header on
+  // both edges. Merged ahead of the other copies instead, the larger groups
+  // made the tests refuse the copies of hotter back edges (sor).
+  bool trivial_parameters = false;
   // With scalable: candidates up to which interference is a bit matrix
   // (2 MiB at 4096); a larger region keeps sorted adjacency vectors.
   uint32_t matrix_limit = 4096;

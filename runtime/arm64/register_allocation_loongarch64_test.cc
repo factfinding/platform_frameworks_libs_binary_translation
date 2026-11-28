@@ -102,6 +102,30 @@ constexpr uint32_t kSparse[] = {
     0x1f420020, 0x54ffff61, 0x17ffffec, 0xd65f03c0,
 };
 
+// lzma Bt4_MatchFinder_Skip, 0x122e0..0x124d0 of the contract build: the
+// encoder's hottest function (half its samples on 2026-11-28). The skip loop
+// calls MatchFinder_CheckLimits at 0x124b8 (its return point 0x124bc is a
+// unit entry); the inlined SkipMatchesSpec walks the binary tree, and its
+// byte loop is 0x12418 (header: the length limit) and 0x12420 (body).
+constexpr uint32_t kLzmaSkip[] = {
+    0xa9bd7bfd, 0xa90157f6, 0xa9024ff4, 0x910003fd, 0x52808015, 0x2a0103f3, 0xaa0003f4, 0x72a00035,
+    0x91023016, 0x14000003, 0x71000673, 0x54000da0, 0xb9401681, 0x71000c3f, 0x540001a8, 0xb9401a88,
+    0xf9400289, 0x29412e8a, 0x11000508, 0x91000529, 0xb9001a88, 0x1100054a, 0xf9000289, 0x6b0b015f,
+    0xb9000a8a, 0x54fffe21, 0x1400005b, 0xf9400289, 0xb9400a90, 0x3940012a, 0xaa0903e8, 0x3940092c,
+    0x38401d0b, 0x39400d2d, 0xb86a7aca, 0x4a0b014a, 0xb86d7acb, 0xb9403a8d, 0x4a0c214c, 0x1200254a,
+    0x4a0b158e, 0xa942ae8f, 0x12003d8c, 0x0a0d01cd, 0x8b2c49ec, 0x0b1501ae, 0xb86e59f1, 0xb82a59f0,
+    0xb9100190, 0xb9400a8d, 0xb82e59ed, 0x29433e8e, 0xb9403e90, 0x4b1101a3, 0x531f79ca, 0x6b0f007f,
+    0x7a403a04, 0x8b2a496c, 0x9100118a, 0x54000081, 0x2a1f03e9, 0xb900019f, 0x1400002d, 0x2a1f03e2,
+    0x2a1f03e0, 0x51000421, 0x6b0301c4, 0xcb234126, 0x1a9f31e5, 0x6b02001f, 0x0b050083, 0x1a823004,
+    0x531f7863, 0x386448c5, 0x38644927, 0x8b234963, 0x6b0700bf, 0x54000101, 0x6b04003f, 0x54000320,
+    0x11000484, 0x386448c5, 0x38644927, 0x6b0700bf, 0x54ffff40, 0x6b0700bf, 0x54000102, 0xb9000191,
+    0x9100106c, 0x2a0403e2, 0xaa0c03e3, 0x51000610, 0x350000f0, 0x17ffffdf, 0xb9000151, 0x2a0403e0,
+    0xaa0303ea, 0x51000610, 0x34fffb50, 0xb9400071, 0x4b1101a3, 0x6b0f007f, 0x54fffb83, 0x17ffffd5,
+    0xb9400069, 0xb9000189, 0xb9400469, 0xb9000149, 0x29412e8a, 0xb9401a89, 0xf9000288, 0x11000529,
+    0x1100054a, 0xb9001a89, 0x6b0b015f, 0xb9000a8a, 0x54fff2c1, 0xaa1403e0, 0x97fff941, 0x17ffff93,
+    0xa9424ff4, 0xa94157f6, 0xa8c37bfd, 0xd65f03c0,
+};
+
 // The unified backend's banks: a0-a7, t2-t8 and vr9-vr23.
 constexpr std::array<unsigned, 15> kGprs = {4, 5, 6, 7, 8, 9, 10, 11, 14, 15, 16, 17, 18, 19, 20};
 // Plus the callee-saved $s0-$s5 ($s6 is the FPCR flag, $s7/$s8 are reserved).
@@ -214,6 +238,7 @@ unsigned MemoryCopies(const EdgeCopies& c) {
 struct Config {
   const char* name;
   bool gprs21 = false, coalesce = false, loop_frequency = false, george = false, sink = false;
+  bool trivial = false;
 };
 constexpr Config kConfigs[] = {
     {"gprs15"},
@@ -224,6 +249,8 @@ constexpr Config kConfigs[] = {
     {"gprs15 coalesce sink", false, true, false, false, true},
     {"gprs15 coalesce all", false, true, true, true, true},
     {"gprs21 coalesce all", true, true, true, true, true},
+    {"gprs15 coalesce trivial", false, true, false, false, false, true},
+    {"gprs21 coalesce all trivial", true, true, true, true, true, true},
 };
 constexpr unsigned kConfigCount = std::size(kConfigs);
 constexpr unsigned kProduction = 1, kAll15 = 6, kAll21 = 7;
@@ -285,7 +312,8 @@ std::array<Result, kConfigCount> Measure(const char* name,
         config.gprs21 ? std::span<const unsigned>(kGprsWithS) : std::span<const unsigned>(kGprs);
     opt::NativeAllocationOptions options{.coalesce_spill_slots = config.coalesce,
                                          .loop_frequency = config.loop_frequency,
-                                         .george_coalescing = config.george};
+                                         .george_coalescing = config.george,
+                                         .trivial_parameters = config.trivial};
     auto plan = opt::AllocateNative(region, gprs, kVectors, options);
     EXPECT_TRUE(plan) << name << " " << config.name;
     if (!plan) continue;
@@ -455,7 +483,8 @@ TEST(RegisterAllocationQuality, ScalableAllocationIsIdentical) {
                            kVectors,
                            {.coalesce_spill_slots = config.coalesce,
                             .loop_frequency = config.loop_frequency,
-                            .george_coalescing = config.george},
+                            .george_coalescing = config.george,
+                            .trivial_parameters = config.trivial},
                            "hot " + std::to_string(pc) + " " + config.name);
     }
   }
@@ -479,7 +508,8 @@ TEST(RegisterAllocationQuality, ScalableAllocationIsIdentical) {
                          vectors,
                          {.coalesce_spill_slots = config.coalesce,
                           .loop_frequency = config.loop_frequency,
-                          .george_coalescing = config.george},
+                          .george_coalescing = config.george,
+                          .trivial_parameters = config.trivial},
                          "random " + std::to_string(i) + " " + config.name);
     if (testing::Test::HasFatalFailure()) return;
   }
@@ -589,6 +619,101 @@ TEST(RegisterAllocationQuality, CallReturnFrequencyNestsLoopsAroundCalls) {
             opt::EstimateBlockFrequencies(*plain.region, false));
 }
 
+bool Allocated(const ValueLocation& loc) {
+  return loc.kind == LocationKind::kGpr || loc.kind == LocationKind::kVector ||
+         loc.kind == LocationKind::kSpill;
+}
+
+// Copies between registers or spill slots on the edges from `from` to `to`.
+// With `unshared`, only of arguments that the edge passes to one slot alone:
+// parameters of several slots that receive the same value cannot all share
+// its location.
+unsigned AllocatedCopies(const opt::Region& r,
+                         const opt::NativeAllocation& plan,
+                         unsigned from,
+                         unsigned to,
+                         bool unshared = false) {
+  unsigned copies = 0;
+  for (const auto& e : r.blocks[from].successors) {
+    if (e.target != to) continue;
+    for (unsigned s = 0; s < opt::kStateSlots; ++s) {
+      const auto a = e.arguments[s], z = r.blocks[to].parameters[s];
+      if (a == z || !plan.locations[a] || !plan.locations[z]) continue;
+      if (unshared &&
+          std::count(e.arguments.begin(), e.arguments.begin() + opt::kStateSlots, a) > 1)
+        continue;
+      const auto& x = *plan.locations[a];
+      const auto& y = *plan.locations[z];
+      if (Allocated(x) && Allocated(y) && !(x.kind == y.kind && x.index == y.index)) ++copies;
+    }
+  }
+  return copies;
+}
+
+// trivial_parameters, with the production switches, on the lzma match
+// finder's skip function as a function-level unit and without its epilogue
+// at 0x124c0 (a unit an experimental tail split left, 2026-11-28). Without it
+// that unit's byte loop swapped two values on both edges between header and
+// body (encoding 28% slower than with the whole function). With it no edge
+// into a block entered by that edge alone copies between registers or slots,
+// except for values it passes to two slots (0x12444 mov w2, w4 and mov x3, x12).
+TEST(RegisterAllocationQuality, TrivialParametersKeepTheirArgumentsLocations) {
+  const uint64_t entries[]{0x124bc};
+  for (size_t size : {std::size(kLzmaSkip), std::size(kLzmaSkip) - 4}) {
+    SCOPED_TRACE(size);
+    auto built = opt::BuildArm64Region(std::span(kLzmaSkip).first(size), 0x122e0, 256, {}, entries);
+    ASSERT_TRUE(built.region);
+    opt::Region region = *built.region;
+    std::string error;
+    ASSERT_TRUE(opt::SinkPureNodes(region, &error)) << error;
+    std::vector<unsigned> incoming(region.blocks.size());
+    unsigned header = 0, body = 0;
+    for (unsigned b = 0; b < region.blocks.size(); ++b) {
+      for (const auto& e : region.blocks[b].successors)
+        if (e.target != opt::kInvalid) ++incoming[e.target];
+      if (b < region.entry_count) continue;
+      if (region.blocks[b].pc == 0x12418) header = b;
+      if (region.blocks[b].pc == 0x12420) body = b;
+    }
+    ASSERT_TRUE(header && body);
+    EXPECT_EQ(incoming[body], 1u);
+    uint64_t weighted[2] = {};
+    for (bool trivial : {false, true}) {
+      SCOPED_TRACE(trivial);
+      const opt::NativeAllocationOptions options{.coalesce_spill_slots = true,
+                                                 .loop_frequency = true,
+                                                 .george_coalescing = true,
+                                                 .home_values = true,
+                                                 .home_residency = true,
+                                                 .call_return_frequency = true,
+                                                 .trivial_parameters = trivial};
+      auto plan = opt::AllocateNative(region, kGprsWithS, kVectors, options);
+      ASSERT_TRUE(plan);
+      for (unsigned snap = 0; snap < region.snapshots.size(); ++snap)
+        EXPECT_TRUE(
+            opt::LowerRecovery(region, snap, plan->locations, 1, 0, 4, {32, 32, plan->spill_bytes}))
+            << "snapshot " << snap;
+      const auto copies = CountEdgeCopies(region, *plan);
+      weighted[trivial] = copies.weighted;
+      char label[64];
+      snprintf(label, sizeof(label), "lzma-skip %zu%s", size, trivial ? " trivial" : "");
+      Print(label, copies);
+      PrintHotEdges(label, region, *plan);
+      const unsigned loop = AllocatedCopies(region, *plan, header, body) +
+                            AllocatedCopies(region, *plan, body, header);
+      printf("REGALLOC %s byte_loop_copies=%u\n", label, loop);
+      if (!trivial) continue;
+      EXPECT_EQ(loop, 0u);
+      for (unsigned b = 0; b < region.blocks.size(); ++b)
+        for (const auto& e : region.blocks[b].successors)
+          if (e.target != opt::kInvalid && incoming[e.target] == 1)
+            EXPECT_EQ(AllocatedCopies(region, *plan, b, e.target, true), 0u)
+                << std::hex << region.blocks[b].pc << "->" << region.blocks[e.target].pc;
+    }
+    EXPECT_LT(weighted[1], weighted[0]);
+  }
+}
+
 TEST(RegisterAllocationQuality, SwitchesDisabledByDefaultAndKeyedSeparately) {
   LiteTranslateParams p;
   EXPECT_FALSE(p.enable_spill_slot_coalescing);
@@ -596,6 +721,12 @@ TEST(RegisterAllocationQuality, SwitchesDisabledByDefaultAndKeyedSeparately) {
   EXPECT_FALSE(p.enable_loop_frequency_allocation);
   EXPECT_FALSE(p.enable_george_coalescing);
   EXPECT_FALSE(p.enable_sink_pure_nodes);
+  EXPECT_FALSE(p.enable_trivial_parameters);
+  EXPECT_FALSE(opt::NativeAllocationOptions{}.trivial_parameters);
+  bool trivial_keyed = false;
+  for (auto option : kLiteCodegenOptions2)
+    trivial_keyed |= option == &LiteTranslateParams::enable_trivial_parameters;
+  EXPECT_TRUE(trivial_keyed);
   const std::array<bool LiteTranslateParams::*, 5> switches = {
       &LiteTranslateParams::enable_spill_slot_coalescing,
       &LiteTranslateParams::enable_callee_saved_gprs,

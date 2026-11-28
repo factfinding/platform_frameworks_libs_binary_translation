@@ -564,28 +564,30 @@ std::optional<NativeAllocation> AllocateNative(const Region& r,
   for (auto [pair, score] : copy_list) copies.push_back({score, pair});
   std::sort(copies.rbegin(), copies.rend());
   std::vector<ValueId> neighbors;
-  for (const auto& [score, pair] : copies) {
-    auto a = root_of(pair.first), z = root_of(pair.second);
-    if (a == z) continue;
+  // Merges the groups of `first` and `second` unless they interfere or, when
+  // `conservative`, the Briggs and George tests reject the merge.
+  auto merge = [&](ValueId first, ValueId second, bool conservative) {
+    auto a = root_of(first), z = root_of(second);
+    if (a == z) return;
     const unsigned k = r.values[a].type == Type::kV128 ? vector_regs.size() : regs.size();
     if (matrix) {
       // The same Briggs/George decisions and merge as below, on matrix rows.
       const uint32_t ia = dense[a], iz = dense[z];
-      if (test(ia, iz)) continue;
+      if (test(ia, iz)) return;
       uint64_t* ra = row(ia);
       uint64_t* rz = row(iz);
       unsigned high = 0;
-      for (size_t w = 0; w < words; ++w)
+      for (size_t w = 0; conservative && w < words; ++w)
         for (uint64_t m = ra[w] | rz[w]; m; m &= m - 1)
           high += matrix_degree[w * 64 + std::countr_zero(m)] >= k;
-      if (high >= k) {
+      if (conservative && high >= k) {
         auto covered = [&](const uint64_t* x, const uint64_t* y) {
           for (size_t w = 0; w < words; ++w)
             for (uint64_t m = x[w] & ~y[w]; m; m &= m - 1)
               if (matrix_degree[w * 64 + std::countr_zero(m)] >= k) return false;
           return true;
         };
-        if (!options.george_coalescing || !(covered(ra, rz) || covered(rz, ra))) continue;
+        if (!options.george_coalescing || !(covered(ra, rz) || covered(rz, ra))) return;
       }
       representative[z] = a;
       candidate[z] = false;
@@ -609,9 +611,9 @@ std::optional<NativeAllocation> AllocateNative(const Region& r,
       }
       matrix_degree[ia] = degree_a;
       matrix_degree[iz] = 0;
-      continue;
+      return;
     }
-    if (std::binary_search(graph[a].begin(), graph[a].end(), z)) continue;
+    if (std::binary_search(graph[a].begin(), graph[a].end(), z)) return;
     neighbors.clear();
     neighbors.reserve(graph[a].size() + graph[z].size());
     std::set_union(graph[a].begin(),
@@ -621,7 +623,7 @@ std::optional<NativeAllocation> AllocateNative(const Region& r,
                    std::back_inserter(neighbors));
     unsigned high = 0;
     for (auto v : neighbors)
-      if (graph[v].size() >= k) ++high;
+      if (conservative && graph[v].size() >= k) ++high;
     if (high >= k) {
       // George: merging is also safe when every significant neighbor of one
       // side already interferes with the other; the merged node is then no
@@ -634,7 +636,7 @@ std::optional<NativeAllocation> AllocateNative(const Region& r,
             return false;
         return true;
       };
-      if (!options.george_coalescing || !(covered(a, z) || covered(z, a))) continue;
+      if (!options.george_coalescing || !(covered(a, z) || covered(z, a))) return;
     }
     representative[z] = a;
     candidate[z] = false;
@@ -650,7 +652,26 @@ std::optional<NativeAllocation> AllocateNative(const Region& r,
     }
     graph[a].swap(neighbors);
     graph[z].clear();
+  };
+  // trivial_parameters (NativeAllocationOptions): these copies keep their
+  // place in the order but skip the conservative tests.
+  std::vector<std::pair<ValueId, ValueId>> trivial;
+  if (options.trivial_parameters) {
+    std::vector<unsigned> incoming(r.blocks.size());
+    for (const auto& b : r.blocks)
+      for (const auto& e : b.successors)
+        if (e.target != kInvalid) ++incoming[e.target];
+    for (const auto& b : r.blocks)
+      for (const auto& e : b.successors)
+        if (e.target != kInvalid && incoming[e.target] == 1)
+          for (unsigned s = 0; s < kStateSlots; ++s) {
+            const auto a = e.arguments[s], z = r.blocks[e.target].parameters[s];
+            if (a != z && candidate[a] && candidate[z]) trivial.push_back(std::minmax(a, z));
+          }
+    std::sort(trivial.begin(), trivial.end());
   }
+  for (const auto& [score, pair] : copies)
+    merge(pair.first, pair.second, !std::binary_search(trivial.begin(), trivial.end(), pair));
   if (matrix) {
     for (uint32_t i = 0; i < dense_ids.size(); ++i) {
       if (!candidate[dense_ids[i]]) continue;

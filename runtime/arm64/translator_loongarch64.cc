@@ -128,6 +128,7 @@ bool g_live_range_splitting_enabled = false;
 bool g_home_values_enabled = false;
 bool g_home_residency_enabled = false;
 bool g_call_return_frequency_enabled = false;
+bool g_trivial_parameters_enabled = false;
 bool g_forward_exit_no_poll_enabled = false;
 bool g_fast_estimate = false;
 bool g_memory_ir_enabled = true;
@@ -591,6 +592,7 @@ void UpdateIntegerIRMode() {
       on("BERBERIS_CALL_RETURN_FREQUENCY", "berberis.call_return_frequency");
   g_forward_exit_no_poll_enabled =
       on("BERBERIS_FORWARD_EXIT_NO_POLL", "berberis.forward_exit_no_poll");
+  g_trivial_parameters_enabled = on("BERBERIS_TRIVIAL_PARAMETERS", "berberis.trivial_parameters");
   // berberis.short_dispatch: install-time only, so not part of the codegen key.
   MachineCode::EnableShortDispatch(on("BERBERIS_SHORT_DISPATCH", "berberis.short_dispatch"));
   // berberis.fast_estimate: inexact like fz_ignore and fast_nan, with the same
@@ -691,6 +693,7 @@ LiteTranslateParams OptimizedCodegenParams() {
   params.enable_home_values = g_home_values_enabled;
   params.enable_home_residency = g_home_residency_enabled;
   params.enable_call_return_frequency = g_call_return_frequency_enabled;
+  params.enable_trivial_parameters = g_trivial_parameters_enabled;
   params.enable_forward_exit_no_poll = g_forward_exit_no_poll_enabled;
   params.enable_fast_estimate = g_fast_estimate;
   params.enable_memory_ir = g_memory_ir_enabled;

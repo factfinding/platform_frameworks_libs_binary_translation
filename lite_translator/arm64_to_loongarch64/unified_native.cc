@@ -5626,7 +5626,8 @@ std::tuple<bool, GuestAddr> TryUnifiedNative(GuestAddr start,
       .scalable = p.enable_scalable_allocation,
       .home_values = p.enable_home_values,
       .home_residency = p.enable_home_residency,
-      .call_return_frequency = p.enable_call_return_frequency};
+      .call_return_frequency = p.enable_call_return_frequency,
+      .trivial_parameters = p.enable_trivial_parameters};
   if (machine)
     for (const auto& block : machine->blocks)
       for (const auto& instruction : block)
