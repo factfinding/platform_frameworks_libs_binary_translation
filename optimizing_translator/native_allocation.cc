@@ -136,8 +136,23 @@ std::optional<NativeAllocation> AllocateNative(const Region& r,
   out.locations.resize(count);
   out.last_use.assign(count, -1);
   std::vector<bool> live(count), candidate(count);
+  // lazy_flags (NativeAllocationOptions): a use of a lazy or tagged NZCV
+  // value also uses its operands, values of the same block.
+  std::vector<std::optional<LazyFlags>> lazy;
+  if (options.lazy_flags)
+    lazy = AnalyzeLazyFlags(r, EstimateBlockFrequencies(r, options.call_return_frequency));
+  auto operands = [&](ValueId v) {
+    std::array<ValueId, 2> result{kInvalid, kInvalid};
+    if (v != kInvalid && !lazy.empty() && lazy[v]) result = {lazy[v]->a.value, lazy[v]->b.value};
+    return result;
+  };
+  // Lazy values without a register; a tagged parameter has one.
+  auto stateless = [&](ValueId v) { return !lazy.empty() && lazy[v] && !lazy[v]->tagged; };
   auto root = [&](ValueId v) {
-    if (v != kInvalid) live[v] = true;
+    if (v == kInvalid) return;
+    live[v] = true;
+    for (ValueId o : operands(v))
+      if (o != kInvalid) live[o] = true;
   };
   for (const auto& b : r.blocks) {
     root(b.condition);
@@ -279,6 +294,8 @@ std::optional<NativeAllocation> AllocateNative(const Region& r,
       if (v != kInvalid) {
         out.last_use[v] = std::max(out.last_use[v], point);
         weight[v] += profit * loop_weight;
+        for (ValueId o : operands(v))
+          if (o != kInvalid) out.last_use[o] = std::max(out.last_use[o], point);
       }
     };
     auto state = [&](const StateValues& s, int point) {
@@ -302,9 +319,13 @@ std::optional<NativeAllocation> AllocateNative(const Region& r,
       // forwarding an untouched architectural register keeps its existing home.
       // There is no fixed half-bank reservation; pressure decides which values spill.
       // Entry blocks receive the guest state from outside, in its homes.
-      if (bi >= r.entry_count && scores[s] && out.last_use[id] >= 0 && !resident[id]) {
+      if (bi >= r.entry_count && scores[s] && out.last_use[id] >= 0 && !resident[id] &&
+          !stateless(id)) {
         candidate[id] = true;
         ordered.push_back(id);
+      } else if (!lazy.empty() && lazy[id] && lazy[id]->tagged) {
+        // A tagged parameter needs its register; without one, it keeps NZCV.
+        lazy[id].reset();
       }
     }
     for (unsigned i = 0; i < b.nodes.size(); ++i) {
@@ -316,7 +337,8 @@ std::optional<NativeAllocation> AllocateNative(const Region& r,
                           0,
                           {n.immediate & (n.width == 32 ? UINT32_MAX : UINT64_MAX), 0}};
       for (auto id : {n.fpsr_out, n.output})
-        if (id != kInvalid && out.last_use[id] >= 0 && !(id == n.output && n.op == Op::kConstant)) {
+        if (id != kInvalid && out.last_use[id] >= 0 && !(id == n.output && n.op == Op::kConstant) &&
+            !stateless(id)) {
           candidate[id] = true;
           ordered.push_back(id);
         }
@@ -985,6 +1007,35 @@ std::optional<NativeAllocation> AllocateNative(const Region& r,
     if (loc && loc->kind == LocationKind::kSpill && loc->type == Type::kV128)
       loc->index += vector_base;
   out.spill_bytes = vector_base + vector_spill_bytes;
+  if (!lazy.empty()) {
+    // Each lazy or tagged value's kFlags location from its operands' final
+    // locations, which hold them wherever the value is live.
+    auto location = [&](const FlagsValue& v) -> std::optional<ValueLocation> {
+      if (v.value == kInvalid)
+        return ValueLocation{LocationKind::kConstant, Type::kI64, 0, {v.constant, 0}};
+      return out.locations[v.value];
+    };
+    for (ValueId v = 0; v < count; ++v) {
+      if (!lazy[v]) continue;
+      FlagsOperands flags{lazy[v]->recipe, lazy[v]->tagged, {}, {}, {}};
+      const auto a = location(lazy[v]->a);
+      const auto b =
+          lazy[v]->recipe.op == FlagsOp::kLogical ? ValueLocation{} : location(lazy[v]->b);
+      if (!a || !b || (flags.tagged && !out.locations[v])) {
+        // Only an unused value lacks operands; it needs no location.
+        if (out.last_use[v] >= 0) return std::nullopt;
+        lazy[v].reset();
+        continue;
+      }
+      flags.a = *a;
+      flags.b = *b;
+      if (flags.tagged) flags.tag = *out.locations[v];
+      const auto encoded = FlagsLocation(flags);
+      if (!encoded) return std::nullopt;
+      out.locations[v] = *encoded;
+    }
+    out.lazy_flags = std::move(lazy);
+  }
   return out;
 }
 }  // namespace berberis::opt

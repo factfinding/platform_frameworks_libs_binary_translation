@@ -17,6 +17,7 @@ cc_library_static {
         "fp_class_analysis.cc",
         "fp_helper_key.cc",
         "live_range_split.cc",
+        "lazy_flags.cc",
         "native_allocation.cc",
         "recovery_map.cc",
         "recovery_table.cc",

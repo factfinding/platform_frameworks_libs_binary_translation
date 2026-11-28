@@ -77,6 +77,9 @@ class MappedAotTest : public ::testing::Test {
     params_.enable_compact_branches = getenv("BERBERIS_TEST_COMPACT_BRANCHES") != nullptr;
     params_.enable_narrow_results = getenv("BERBERIS_TEST_NARROW_RESULTS") != nullptr;
     params_.enable_fp_memory_direct = getenv("BERBERIS_TEST_FP_MEMORY_DIRECT") != nullptr;
+    params_.enable_lazy_flags = getenv("BERBERIS_TEST_LAZY_FLAGS") != nullptr;
+    params_.enable_loop_alignment = getenv("BERBERIS_TEST_LOOP_ALIGNMENT") != nullptr;
+    params_.enable_dead_parameters = getenv("BERBERIS_TEST_DEAD_PARAMETERS") != nullptr;
     if (const char* shared = getenv("BERBERIS_TEST_SHARED_FP_HELPERS")) {
       params_.enable_shared_fp_helpers = strcmp(shared, "0") != 0;
       params_.enable_fp_helper_cost_model = false;
@@ -1816,6 +1819,9 @@ TEST(AotCrossExecTest, Child) {
   params.enable_compact_branches = getenv("BERBERIS_TEST_COMPACT_BRANCHES") != nullptr;
   params.enable_narrow_results = getenv("BERBERIS_TEST_NARROW_RESULTS") != nullptr;
   params.enable_fp_memory_direct = getenv("BERBERIS_TEST_FP_MEMORY_DIRECT") != nullptr;
+  params.enable_lazy_flags = getenv("BERBERIS_TEST_LAZY_FLAGS") != nullptr;
+  params.enable_loop_alignment = getenv("BERBERIS_TEST_LOOP_ALIGNMENT") != nullptr;
+  params.enable_dead_parameters = getenv("BERBERIS_TEST_DEAD_PARAMETERS") != nullptr;
   if (const char* shared = getenv("BERBERIS_TEST_SHARED_FP_HELPERS")) {
     params.enable_shared_fp_helpers = strcmp(shared, "0") != 0;
     params.enable_fp_helper_cost_model = false;

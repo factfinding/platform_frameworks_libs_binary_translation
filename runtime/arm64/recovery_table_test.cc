@@ -19,9 +19,40 @@ uint64_t Next(uint64_t& seed) {
   return seed;
 }
 
+// An I64 operand of a kFlags location, as the 256-byte layout allows.
+ValueLocation RandomOperand(uint64_t& seed, bool constant) {
+  const uint64_t r = Next(seed);
+  if (constant) return {LocationKind::kConstant, Type::kI64, 0, {Next(seed), 0}};
+  switch (r % 4) {
+    case 0:
+      return {LocationKind::kHome, Type::kI64, unsigned((r >> 8) % 32), {}};
+    case 1:
+      return {LocationKind::kGpr, Type::kI64, unsigned((r >> 8) % 32), {}};
+    case 2:
+      return {LocationKind::kVector, Type::kI64, unsigned((r >> 8) % 32), {}};
+    default:
+      return {LocationKind::kSpill, Type::kI64, unsigned((r >> 8) % 249), {}};
+  }
+}
+
+ValueLocation RandomFlags(uint64_t& seed) {
+  const uint64_t r = Next(seed);
+  FlagsOperands flags;
+  flags.recipe = {static_cast<FlagsOp>(r % 3), bool(r & 4), bool(r & 8)};
+  flags.tagged = r & 16;
+  const unsigned constant = (r >> 5) % 3;  // 0: a, 1: b, 2: neither.
+  flags.a = RandomOperand(seed, constant == 0);
+  flags.b = RandomOperand(seed, constant == 1 && flags.recipe.op != FlagsOp::kLogical);
+  flags.tag = r & 32
+                  ? ValueLocation{LocationKind::kGpr, Type::kI64, unsigned((r >> 8) % 32), {}}
+                  : ValueLocation{LocationKind::kSpill, Type::kI64, unsigned((r >> 8) % 249), {}};
+  return *FlagsLocation(flags);
+}
+
 ValueLocation RandomLocation(unsigned slot, uint64_t& seed) {
   const Type type = SlotType(slot);
   const uint64_t r = Next(seed);
+  if (slot == kNzcvSlot && r % 3 == 0) return RandomFlags(seed);
   switch (r % 6) {
     case 0:
       return {LocationKind::kHome, type, slot, {}};
@@ -49,7 +80,9 @@ ValueLocation RandomLocation(unsigned slot, uint64_t& seed) {
 
 bool Same(const ValueLocation& a, const ValueLocation& b) {
   return a.kind == b.kind && a.type == b.type &&
-         (a.kind == LocationKind::kConstant ? a.constant == b.constant : a.index == b.index);
+         (a.kind == LocationKind::kConstant || a.kind == LocationKind::kFlags
+              ? a.constant == b.constant
+              : a.index == b.index);
 }
 
 void ExpectEqual(const RecoveryTableEntry& expected, const RecoveryTableEntry& actual) {
@@ -80,6 +113,30 @@ std::vector<RecoveryTableEntry> Drifting(unsigned count, unsigned changes, uint6
     e = current;
   }
   return entries;
+}
+
+// Consecutive records that differ only in the recipe or the operands of the
+// NZCV slot must not share its encoding.
+TEST(RecoveryTableTest, FlagsLocationsRoundTripAcrossRecords) {
+  uint64_t seed = 11;
+  std::vector<RecoveryTableEntry> entries(40);
+  for (unsigned i = 0; i < entries.size(); ++i) {
+    for (unsigned slot = 0; slot < kStateSlots; ++slot)
+      entries[i].slots[slot] = {LocationKind::kHome, SlotType(slot), slot, {}};
+    entries[i].slots[kNzcvSlot] = RandomFlags(seed);
+    entries[i].host_offset = 64 + 4 * i;
+    entries[i].guest_offset = 4 * i;
+  }
+  std::vector<uint8_t> table;
+  ASSERT_TRUE(EncodeRecoveryTable(entries, kLayout, &table));
+  for (const auto& e : entries) {
+    RecoveryTableEntry decoded;
+    ASSERT_TRUE(DecodeRecoveryTable(table, e.host_offset, &decoded)) << e.host_offset;
+    ExpectEqual(e, decoded);
+  }
+  // Only the NZCV slot may hold one.
+  entries[3].slots[5] = entries[3].slots[kNzcvSlot];
+  EXPECT_FALSE(EncodeRecoveryTable(entries, kLayout, &table));
 }
 
 TEST(RecoveryTableTest, RoundTripsEveryRecordAndRejectsOtherOffsets) {

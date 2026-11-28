@@ -132,6 +132,9 @@ bool g_trivial_parameters_enabled = false;
 bool g_compact_branches_enabled = false;
 bool g_narrow_results_enabled = false;
 bool g_fp_memory_direct_enabled = false;
+bool g_lazy_flags_enabled = false;
+bool g_loop_alignment_enabled = false;
+bool g_dead_parameters_enabled = false;
 bool g_forward_exit_no_poll_enabled = false;
 bool g_fast_estimate = false;
 bool g_memory_ir_enabled = true;
@@ -599,6 +602,9 @@ void UpdateIntegerIRMode() {
   g_compact_branches_enabled = on("BERBERIS_COMPACT_BRANCHES", "berberis.compact_branches");
   g_narrow_results_enabled = on("BERBERIS_NARROW_RESULTS", "berberis.narrow_results");
   g_fp_memory_direct_enabled = on("BERBERIS_FP_MEMORY_DIRECT", "berberis.fp_memory_direct");
+  g_lazy_flags_enabled = on("BERBERIS_LAZY_FLAGS", "berberis.lazy_flags");
+  g_loop_alignment_enabled = on("BERBERIS_LOOP_ALIGNMENT", "berberis.loop_alignment");
+  g_dead_parameters_enabled = on("BERBERIS_DEAD_PARAMETERS", "berberis.dead_parameters");
   // berberis.short_dispatch: install-time only, so not part of the codegen key.
   MachineCode::EnableShortDispatch(on("BERBERIS_SHORT_DISPATCH", "berberis.short_dispatch"));
   // berberis.fast_estimate: inexact like fz_ignore and fast_nan, with the same
@@ -703,6 +709,9 @@ LiteTranslateParams OptimizedCodegenParams() {
   params.enable_compact_branches = g_compact_branches_enabled;
   params.enable_narrow_results = g_narrow_results_enabled;
   params.enable_fp_memory_direct = g_fp_memory_direct_enabled;
+  params.enable_lazy_flags = g_lazy_flags_enabled;
+  params.enable_loop_alignment = g_loop_alignment_enabled;
+  params.enable_dead_parameters = g_dead_parameters_enabled;
   params.enable_forward_exit_no_poll = g_forward_exit_no_poll_enabled;
   params.enable_fast_estimate = g_fast_estimate;
   params.enable_memory_ir = g_memory_ir_enabled;

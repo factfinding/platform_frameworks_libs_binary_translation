@@ -266,6 +266,18 @@ struct LiteTranslateParams {
   // VSTELM.D, instead of moving each doubleword through a GPR (a GPR-to-vector
   // move takes 3 cycles on 3A6000, FLD.D plus the clear one less).
   bool enable_fp_memory_direct = false;
+  // berberis.lazy_flags: NZCV values that the unified backend computes only
+  // where it needs the number (region exits, edges into blocks that keep it,
+  // the signal handler), not at each flag-setting instruction; conditions
+  // compare the operands (NativeAllocationOptions::lazy_flags). Needs LBT.
+  bool enable_lazy_flags = false;
+  // berberis.loop_alignment: the unified backend starts each loop header on a
+  // 16-byte boundary (at most three NOPs before it).
+  bool enable_loop_alignment = false;
+  // berberis.dead_parameters: edges of the unified backend copy nothing into
+  // a block parameter that its block never reads (kept in its home: the home
+  // keeps its old value, which nothing reads either).
+  bool enable_dead_parameters = false;
   // Not serialized. Receives the [begin, end) guest ranges that were inlined;
   // the caller publishes them as code dependencies of the translation, so
   // invalidating them also invalidates it. Set only on the foreground JIT

@@ -714,6 +714,123 @@ TEST(RegisterAllocationQuality, TrivialParametersKeepTheirArgumentsLocations) {
   }
 }
 
+constexpr opt::NativeAllocationOptions kProductionOptions{.coalesce_spill_slots = true,
+                                                          .loop_frequency = true,
+                                                          .george_coalescing = true,
+                                                          .home_values = true,
+                                                          .home_residency = true,
+                                                          .call_return_frequency = true,
+                                                          .trivial_parameters = true};
+
+// lazy_flags: a counted loop computes no flags. The SUBS in the loop is lazy
+// in result form (the counter and #1); the loop's NZCV parameter is tagged,
+// since the SUBS before the loop computes other flags; recovery records give
+// NZCV as kFlags locations.
+TEST(RegisterAllocationQuality, LazyFlagsTagTheCountedLoop) {
+  // 0x1000 subs x1, x1, #0; 0x1004 ldr x2, [x0], #8; subs x1, x1, #1;
+  // b.ne 0x1004; 0x1010 adds x3, x2, x1.
+  const uint32_t words[]{0xf1000021, 0xf8408402, 0xf1000421, 0x54ffffc1, 0xab010043};
+  auto built = opt::BuildArm64Region(words, 0x1000);
+  ASSERT_TRUE(built.region);
+  const auto& region = *built.region;
+  auto options = kProductionOptions;
+  options.lazy_flags = true;
+  auto plan = opt::AllocateNative(region, kGprsWithS, kVectors, options);
+  ASSERT_TRUE(plan);
+  ASSERT_EQ(plan->lazy_flags.size(), region.values.size());
+  unsigned loop = 0;
+  for (unsigned b = region.entry_count; b < region.blocks.size(); ++b)
+    if (region.blocks[b].pc == 0x1004) loop = b;
+  ASSERT_TRUE(loop);
+  const auto& block = region.blocks[loop];
+  const auto& header = plan->lazy_flags[block.parameters[opt::kNzcvSlot]];
+  ASSERT_TRUE(header);
+  EXPECT_TRUE(header->tagged);
+  EXPECT_TRUE(header->recipe.result_form);
+  EXPECT_EQ(header->a.value, block.parameters[1]);
+  EXPECT_EQ(header->b.value, opt::kInvalid);
+  EXPECT_EQ(header->b.constant, 1u);
+  unsigned producers = 0;
+  for (const auto& n : block.nodes)
+    if (n.op == opt::Op::kSubFlags) {
+      ++producers;
+      const auto& flags = plan->lazy_flags[n.output];
+      ASSERT_TRUE(flags);
+      EXPECT_FALSE(flags->tagged);
+      EXPECT_TRUE(flags->recipe.result_form);
+      EXPECT_EQ(plan->locations[n.output]->kind, LocationKind::kFlags);
+    }
+  EXPECT_EQ(producers, 1u);
+  unsigned flags_records = 0;
+  for (unsigned snap = 0; snap < region.snapshots.size(); ++snap) {
+    auto record =
+        opt::LowerRecovery(region, snap, plan->locations, 1, 0, 4, {32, 32, plan->spill_bytes});
+    ASSERT_TRUE(record) << snap;
+    flags_records += record->slots[opt::kNzcvSlot].kind == LocationKind::kFlags;
+  }
+  EXPECT_GT(flags_records, 0u);
+}
+
+// lazy_flags on the kernels' hot regions, with the production switches: every
+// allocation and recovery record stays valid. Reports how many flag-setting
+// nodes and NZCV parameters in loops (estimated frequency 8 or more) still
+// keep NZCV as a number.
+TEST(RegisterAllocationQuality, LazyFlagsOnKernels) {
+  static const uint64_t kLzmaEntries[]{0x124bc};
+  const struct {
+    const char* name;
+    std::span<const uint32_t> words;
+    uint64_t pc;
+    std::span<const uint64_t> entries;
+  } kernels[] = {
+      {"lu", kLuFactor, 0x6504, {}},
+      {"fft", kFft, 0x608c, {}},
+      {"fft-accumulate", kFftAccumulate, 0x5470, {}},
+      {"sor", kSor, 0x6710, {}},
+      {"montecarlo", kMonteCarlo, 0x6ae4, {}},
+      {"sparse", kSparse, 0x67e0, {}},
+      {"lzma-skip", kLzmaSkip, 0x122e0, kLzmaEntries},
+  };
+  for (const auto& kernel : kernels) {
+    SCOPED_TRACE(kernel.name);
+    auto built = opt::BuildArm64Region(kernel.words, kernel.pc, 256, {}, kernel.entries);
+    ASSERT_TRUE(built.region);
+    opt::Region region = *built.region;
+    std::string error;
+    ASSERT_TRUE(opt::SinkPureNodes(region, &error)) << error;
+    auto options = kProductionOptions;
+    options.lazy_flags = true;
+    auto plan = opt::AllocateNative(region, kGprsWithS, kVectors, options);
+    ASSERT_TRUE(plan);
+    for (unsigned snap = 0; snap < region.snapshots.size(); ++snap)
+      EXPECT_TRUE(
+          opt::LowerRecovery(region, snap, plan->locations, 1, 0, 4, {32, 32, plan->spill_bytes}))
+          << "snapshot " << snap;
+    const auto frequency = opt::EstimateBlockFrequencies(region, true);
+    unsigned flags = 0, lazy = 0, parameters = 0, tagged = 0, kept = 0;
+    for (unsigned b = region.entry_count; b < region.blocks.size(); ++b) {
+      if (frequency[b] < 8) continue;
+      for (const auto& n : region.blocks[b].nodes)
+        if (n.op == opt::Op::kSubFlags || n.op == opt::Op::kAddFlags ||
+            n.op == opt::Op::kLogicalFlags) {
+          ++flags;
+          lazy += bool(plan->lazy_flags[n.output]);
+        }
+      const auto& p = plan->lazy_flags[region.blocks[b].parameters[opt::kNzcvSlot]];
+      ++parameters;
+      tagged += p && p->tagged;
+      kept += !p;
+    }
+    printf("REGFLAGS %-16s loop flag nodes %u lazy %u; loop NZCV parameters %u tagged %u kept %u\n",
+           kernel.name,
+           flags,
+           lazy,
+           parameters,
+           tagged,
+           kept);
+  }
+}
+
 TEST(RegisterAllocationQuality, SwitchesDisabledByDefaultAndKeyedSeparately) {
   LiteTranslateParams p;
   EXPECT_FALSE(p.enable_spill_slot_coalescing);
@@ -726,7 +843,14 @@ TEST(RegisterAllocationQuality, SwitchesDisabledByDefaultAndKeyedSeparately) {
   EXPECT_FALSE(p.enable_compact_branches);
   EXPECT_FALSE(p.enable_narrow_results);
   EXPECT_FALSE(p.enable_fp_memory_direct);
-  for (auto member : {&LiteTranslateParams::enable_trivial_parameters,
+  EXPECT_FALSE(p.enable_lazy_flags);
+  EXPECT_FALSE(p.enable_loop_alignment);
+  EXPECT_FALSE(p.enable_dead_parameters);
+  EXPECT_FALSE(opt::NativeAllocationOptions{}.lazy_flags);
+  for (auto member : {&LiteTranslateParams::enable_lazy_flags,
+                      &LiteTranslateParams::enable_loop_alignment,
+                      &LiteTranslateParams::enable_dead_parameters,
+                      &LiteTranslateParams::enable_trivial_parameters,
                       &LiteTranslateParams::enable_compact_branches,
                       &LiteTranslateParams::enable_narrow_results,
                       &LiteTranslateParams::enable_fp_memory_direct}) {

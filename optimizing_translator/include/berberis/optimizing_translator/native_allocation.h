@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: Apache-2.0
 #ifndef BERBERIS_OPTIMIZING_TRANSLATOR_NATIVE_ALLOCATION_H_
 #define BERBERIS_OPTIMIZING_TRANSLATOR_NATIVE_ALLOCATION_H_
+#include "berberis/optimizing_translator/lazy_flags.h"
 #include "berberis/optimizing_translator/recovery_map.h"
 namespace berberis::opt {
 struct NativeAllocation {
@@ -13,6 +14,10 @@ struct NativeAllocation {
   // home_values: per value, the architectural slot whose ThreadState home
   // holds the same bits wherever the value is live, or -1. Empty when off.
   std::vector<int8_t> home_slots;
+  // lazy_flags: AnalyzeLazyFlags of the region, per value; empty when off.
+  // Lazy values have kFlags locations and no register; a tagged parameter's
+  // kFlags location names the register or spill slot that holds its tag.
+  std::vector<std::optional<LazyFlags>> lazy_flags;
 };
 // GPR and vector banks are disjoint. V128 spills are 16-byte aligned.
 // An empty vector bank spills vector results; it never aliases scalar locations.
@@ -76,6 +81,10 @@ struct NativeAllocationOptions {
   // both edges. Merged ahead of the other copies instead, the larger groups
   // made the tests refuse the copies of hotter back edges (sor).
   bool trivial_parameters = false;
+  // NZCV values that no instruction computes (AnalyzeLazyFlags): no
+  // location of their own, while every use of one is a use of its recipe's
+  // operands. Only for hosts that can compute them where needed (LBT).
+  bool lazy_flags = false;
   // With scalable: candidates up to which interference is a bit matrix
   // (2 MiB at 4096); a larger region keeps sorted adjacency vectors.
   uint32_t matrix_limit = 4096;

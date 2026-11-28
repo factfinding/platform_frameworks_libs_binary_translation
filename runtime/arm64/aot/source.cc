@@ -149,6 +149,9 @@ LiteTranslateParams SystemCompileParams() {
   p.enable_narrow_results = enabled("BERBERIS_NARROW_RESULTS", "berberis.narrow_results", false);
   p.enable_fp_memory_direct =
       enabled("BERBERIS_FP_MEMORY_DIRECT", "berberis.fp_memory_direct", false);
+  p.enable_lazy_flags = enabled("BERBERIS_LAZY_FLAGS", "berberis.lazy_flags", false);
+  p.enable_loop_alignment = enabled("BERBERIS_LOOP_ALIGNMENT", "berberis.loop_alignment", false);
+  p.enable_dead_parameters = enabled("BERBERIS_DEAD_PARAMETERS", "berberis.dead_parameters", false);
   {
     ConfigStr config("BERBERIS_FAST_ESTIMATE", "berberis.fast_estimate");
     const char* value = config.get();

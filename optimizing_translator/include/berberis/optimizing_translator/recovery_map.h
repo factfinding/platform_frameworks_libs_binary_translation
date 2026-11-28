@@ -3,11 +3,14 @@
 #ifndef BERBERIS_OPTIMIZING_TRANSLATOR_RECOVERY_MAP_H_
 #define BERBERIS_OPTIMIZING_TRANSLATOR_RECOVERY_MAP_H_
 #include <cstddef>
+#include <optional>
 #include <span>
 #include "berberis/optimizing_translator/region_ir.h"
 
 namespace berberis::opt {
-enum class LocationKind : uint8_t { kHome, kGpr, kVector, kSpill, kConstant };
+// kFlags (berberis.lazy_flags): an NZCV value that no instruction computed;
+// see FlagsOperands. Its `constant` holds the encoding of FlagsLocation.
+enum class LocationKind : uint8_t { kHome, kGpr, kVector, kSpill, kConstant, kFlags };
 struct ValueLocation {
   LocationKind kind = LocationKind::kHome;
   Type type = Type::kI64;
@@ -15,6 +18,34 @@ struct ValueLocation {
       0;  // Register/architectural slot index, or byte offset in this activation's spills.
   Bits constant{};
 };
+
+// berberis.lazy_flags: how to compute the canonical NZCV (N:3, Z:2, C:1,
+// V:0) of one flag-setting operation from two 64-bit values.
+enum class FlagsOp : uint8_t { kSub, kAdd, kLogical };
+struct FlagsRecipe {
+  FlagsOp op = FlagsOp::kSub;
+  bool wide = true;  // 64-bit operation; else on the low 32 bits.
+  // a is the operation's result and b its second operand (SUBS, ADDS: the
+  // first operand is a + b or a - b); else a and b are the operands (CMP,
+  // CMN). A logical recipe (ANDS, TST) reads only a, the result.
+  bool result_form = false;
+  bool operator==(const FlagsRecipe&) const = default;
+};
+uint8_t EvaluateFlags(FlagsRecipe recipe, uint64_t a, uint64_t b) noexcept;
+// A tagged NZCV value is kept in a register or spill slot: either NZCV
+// itself (0 to 15) or kFlagsTag, which stands for the recipe.
+inline constexpr uint64_t kFlagsTag = 16;
+struct FlagsOperands {
+  FlagsRecipe recipe;
+  bool tagged = false;
+  // a and b: I64 locations (home, GPR, vector, spill or constant), at most one
+  // of them constant; b is unused by a logical recipe. tag: GPR or spill.
+  ValueLocation a, b, tag;
+};
+// The kFlags location of `flags`, or nullopt if it cannot be encoded (an
+// index of 8192 or more, two constants).
+std::optional<ValueLocation> FlagsLocation(const FlagsOperands& flags);
+bool DecodeFlagsLocation(const ValueLocation& loc, FlagsOperands* flags) noexcept;
 struct RecoveryRecord {
   static constexpr uint32_t kFormatVersion = 1;
   uint32_t format_version = kFormatVersion;

@@ -151,5 +151,192 @@ TEST(RecoveryMapTest, IndependentActivationsDoNotShareSpills) {
   work(99);
   other.join();
 }
+
+// berberis.lazy_flags. ARM NZCV of lhs op rhs from 128-bit arithmetic.
+uint8_t ReferenceFlags(FlagsOp op, bool wide, uint64_t lhs, uint64_t rhs) {
+  const unsigned bits = wide ? 64 : 32;
+  const uint64_t mask = wide ? UINT64_MAX : UINT32_MAX;
+  lhs &= mask;
+  rhs &= mask;
+  auto as_signed = [&](uint64_t v) -> __int128 {
+    return wide ? __int128(int64_t(v)) : __int128(int32_t(uint32_t(v)));
+  };
+  unsigned __int128 unsigned_result;
+  __int128 signed_result;
+  if (op == FlagsOp::kSub) {
+    unsigned_result = (unsigned __int128)lhs - rhs;
+    signed_result = as_signed(lhs) - as_signed(rhs);
+  } else if (op == FlagsOp::kAdd) {
+    unsigned_result = (unsigned __int128)lhs + rhs;
+    signed_result = as_signed(lhs) + as_signed(rhs);
+  } else {
+    unsigned_result = lhs;
+    signed_result = as_signed(lhs);
+  }
+  const uint64_t result = uint64_t(unsigned_result) & mask;
+  const unsigned n = (result >> (bits - 1)) & 1, z = result == 0;
+  unsigned c = 0, v = 0;
+  if (op == FlagsOp::kSub) c = lhs >= rhs;
+  if (op == FlagsOp::kAdd) c = (unsigned_result >> bits) != 0;
+  if (op != FlagsOp::kLogical) v = signed_result != as_signed(result);
+  return uint8_t(n << 3 | z << 2 | c << 1 | v);
+}
+
+std::vector<uint64_t> FlagsOperandValues() {
+  std::vector<uint64_t> values = {0,
+                                  1,
+                                  2,
+                                  0x7fffffff,
+                                  0x80000000,
+                                  0xffffffff,
+                                  0x100000000,
+                                  0x7fffffffffffffff,
+                                  0x8000000000000000,
+                                  0xffffffffffffffff,
+                                  0xffffffff00000000,
+                                  0x00000001ffffffff};
+  uint64_t seed = 0x243f6a8885a308d3;
+  for (unsigned i = 0; i < 52; ++i) {
+    seed ^= seed << 13;
+    seed ^= seed >> 7;
+    seed ^= seed << 17;
+    values.push_back(i % 2 ? seed : seed >> (seed & 63));
+  }
+  return values;
+}
+
+TEST(RecoveryMapTest, EvaluateFlagsMatchesArmSemantics) {
+  const auto values = FlagsOperandValues();
+  for (FlagsOp op : {FlagsOp::kSub, FlagsOp::kAdd, FlagsOp::kLogical})
+    for (bool wide : {false, true})
+      for (uint64_t lhs : values)
+        for (uint64_t rhs : values) {
+          const uint8_t expected = ReferenceFlags(op, wide, lhs, rhs);
+          ASSERT_EQ(EvaluateFlags({op, wide, false}, lhs, rhs), expected)
+              << int(op) << " " << wide << " " << std::hex << lhs << " " << rhs;
+          if (op == FlagsOp::kLogical) continue;
+          // Result form: the result (upper bits as a 32-bit result leaves
+          // them, clear) and the second operand.
+          const uint64_t mask = wide ? UINT64_MAX : UINT32_MAX;
+          const uint64_t result = (op == FlagsOp::kSub ? lhs - rhs : lhs + rhs) & mask;
+          ASSERT_EQ(EvaluateFlags({op, wide, true}, result, rhs), expected)
+              << int(op) << " " << wide << " " << std::hex << lhs << " " << rhs;
+        }
+}
+
+#if defined(__loongarch__)
+// The unified backend's LBT sequence (Flags in unified_native.cc): the LBT
+// operation, ARMMFFLAG 0x39, bits 31:28, and the carry inverted for a
+// subtraction.
+uint8_t LbtFlags(FlagsOp op, bool wide, uint64_t lhs, uint64_t rhs) {
+  register uint64_t a asm("$t0") = lhs;
+  register uint64_t b asm("$t1") = rhs;
+  register uint64_t out asm("$t2");
+  if (op == FlagsOp::kSub && wide)
+    asm volatile(".word 0x003f000b | (12 << 5) | (13 << 10)" : : "r"(a), "r"(b));
+  else if (op == FlagsOp::kSub)
+    asm volatile(".word 0x0037801e | (12 << 5) | (13 << 10)" : : "r"(a), "r"(b));
+  else if (wide)
+    asm volatile(".word 0x003f0007 | (12 << 5) | (13 << 10)" : : "r"(a), "r"(b));
+  else
+    asm volatile(".word 0x0037001e | (12 << 5) | (13 << 10)" : : "r"(a), "r"(b));
+  asm volatile(".word 0x005c0040 | (0x39 << 10) | 14" : "=r"(out));
+  uint64_t flags = (out >> 28) & 15;
+  if (op == FlagsOp::kSub) flags ^= 2;
+  return uint8_t(flags);
+}
+
+TEST(RecoveryMapTest, EvaluateFlagsMatchesTheLbtSequence) {
+  const auto values = FlagsOperandValues();
+  for (FlagsOp op : {FlagsOp::kSub, FlagsOp::kAdd})
+    for (bool wide : {false, true})
+      for (uint64_t lhs : values)
+        for (uint64_t rhs : values)
+          ASSERT_EQ(EvaluateFlags({op, wide, false}, lhs, rhs), LbtFlags(op, wide, lhs, rhs))
+              << int(op) << " " << wide << " " << std::hex << lhs << " " << rhs;
+}
+#endif
+
+TEST(RecoveryMapTest, FlagsLocationsRoundTripAndRejectWhatTheyCannotHold) {
+  const ValueLocation gpr{LocationKind::kGpr, Type::kI64, 9, {}};
+  const ValueLocation spill{LocationKind::kSpill, Type::kI64, 2024, {}};
+  const ValueLocation home{LocationKind::kHome, Type::kI64, 17, {}};
+  const ValueLocation constant{LocationKind::kConstant, Type::kI64, 0, {0x123456789, 0}};
+  const FlagsOperands cases[] = {
+      {{FlagsOp::kSub, true, true}, false, gpr, constant, {}},
+      {{FlagsOp::kAdd, false, false}, false, home, spill, {}},
+      {{FlagsOp::kLogical, false, false}, false, spill, {}, {}},
+      {{FlagsOp::kSub, false, false},
+       true,
+       constant,
+       gpr,
+       {LocationKind::kGpr, Type::kI64, 20, {}}},
+      {{FlagsOp::kSub, true, false}, true, gpr, home, spill},
+  };
+  for (const auto& flags : cases) {
+    const auto loc = FlagsLocation(flags);
+    ASSERT_TRUE(loc);
+    FlagsOperands decoded;
+    ASSERT_TRUE(DecodeFlagsLocation(*loc, &decoded));
+    EXPECT_TRUE(decoded.recipe == flags.recipe);
+    EXPECT_EQ(decoded.tagged, flags.tagged);
+    auto same = [](const ValueLocation& x, const ValueLocation& y) {
+      return x.kind == y.kind && x.index == y.index && x.constant == y.constant;
+    };
+    EXPECT_TRUE(same(decoded.a, flags.a));
+    if (flags.recipe.op != FlagsOp::kLogical) EXPECT_TRUE(same(decoded.b, flags.b));
+    if (flags.tagged) EXPECT_TRUE(same(decoded.tag, flags.tag));
+  }
+  // Two constants, an index that does not fit, a tag that is not a register
+  // or spill slot.
+  EXPECT_FALSE(FlagsLocation({{FlagsOp::kSub, true, false}, false, constant, constant, {}}));
+  EXPECT_FALSE(FlagsLocation({{FlagsOp::kSub, true, false},
+                              false,
+                              {LocationKind::kSpill, Type::kI64, 8192, {}},
+                              gpr,
+                              {}}));
+  EXPECT_FALSE(FlagsLocation({{FlagsOp::kSub, true, false}, true, gpr, gpr, home}));
+  // Not canonical: a constant value without a constant operand.
+  auto loc = *FlagsLocation({{FlagsOp::kSub, true, false}, false, gpr, home, {}});
+  FlagsOperands decoded;
+  loc.constant.low = 1;
+  EXPECT_FALSE(DecodeFlagsLocation(loc, &decoded));
+}
+
+TEST(RecoveryMapTest, RestoresLazyAndTaggedFlags) {
+  auto r = HomeRecord();
+  GuestState state;
+  std::array<uint64_t, 32> gprs{};
+  gprs[4] = 5;  // cmp x4, #7: negative with a borrow, so N alone.
+  gprs[6] = kFlagsTag;
+  gprs[7] = 0b1010;
+  std::array<std::byte, 16> spills{};
+  const ValueLocation x4{LocationKind::kGpr, Type::kI64, 4, {}};
+  const ValueLocation seven{LocationKind::kConstant, Type::kI64, 0, {7, 0}};
+  auto slot_with = [&](bool tagged, unsigned tag) {
+    auto record = r;
+    record.slots[kNzcvSlot] = *FlagsLocation({{FlagsOp::kSub, true, false},
+                                              tagged,
+                                              x4,
+                                              seven,
+                                              {LocationKind::kGpr, Type::kI64, tag, {}}});
+    EXPECT_TRUE(ValidateRecovery(record, {32, 32, 16}));
+    GuestState out;
+    EXPECT_EQ(Restore(record, {73, 12, state, gprs, {}, spills}, out), RecoveryStatus::kOk);
+    return out.slots[kNzcvSlot].low;
+  };
+  EXPECT_EQ(slot_with(false, 0), 0b1000u);
+  EXPECT_EQ(slot_with(true, 6), 0b1000u);  // The tag: by the recipe.
+  EXPECT_EQ(slot_with(true, 7), 0b1010u);  // NZCV itself.
+  // A kFlags location is only valid where an I64 value is.
+  auto record = r;
+  record.slots[32] = *FlagsLocation({{FlagsOp::kSub, true, false}, false, x4, seven, {}});
+  record.slots[32].type = Type::kV128;
+  EXPECT_FALSE(ValidateRecovery(record, {32, 32, 16}));
+  record = r;
+  record.slots[kNzcvSlot] = *FlagsLocation(
+      {{FlagsOp::kSub, true, false}, false, {LocationKind::kGpr, Type::kI64, 31, {}}, seven, {}});
+  EXPECT_FALSE(ValidateRecovery(record, {16, 32, 16}));
+}
 }  // namespace
 }  // namespace berberis::opt

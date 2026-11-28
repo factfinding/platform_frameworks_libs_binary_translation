@@ -404,6 +404,12 @@ bool HasRepeatedFpPair(const Region& r) {
   return false;
 }
 constexpr unsigned kFpScratchBytes = 336;  // +16: lazy-FPSR FCSR save slot.
+// Both LBT flag lowerings (Emitter::lbt_arm_ and lbt_x86_).
+bool LbtHost(const LiteTranslateParams& p) {
+  const unsigned long hwcap = p.target_hwcap ? *p.target_hwcap : getauxval(AT_HWCAP);
+  return (hwcap & HWCAP_LOONGARCH_LBT_ARM) && (hwcap & HWCAP_LOONGARCH_LBT_X86);
+}
+
 unsigned FrameBytes(const Region& r, const NativeAllocation& plan) {
   // A small leaf with no spills, memory effects or cyclic home copies needs
   // neither private temporaries nor a recovery frame. Keep all other cases
@@ -753,8 +759,19 @@ class Emitter {
     }
   }
   void EmitBlocks() {
+    // loop_alignment: blocks that an edge from themselves or a later block
+    // enters (loop headers) start on a 16-byte boundary. Code before a loop
+    // then cannot shift the loop across fetch blocks (a 3% swing in scalar lu
+    // on 3A6000 from a header at 0x52c instead of 0x530).
+    std::vector<bool> loop_header(region_.blocks.size());
+    if (params_.enable_loop_alignment)
+      for (unsigned b = region_.entry_count; b < region_.blocks.size(); ++b)
+        for (const auto& edge : region_.blocks[b].successors)
+          if (edge.target != kInvalid && edge.target <= b) loop_header[edge.target] = true;
     for (unsigned b = region_.entry_count; b < region_.blocks.size(); ++b) {
       const auto& block = region_.blocks[b];
+      if (loop_header[b])
+        while (as_.pc() % 16) as_.Ori(A::zero, A::zero, 0);
       as_.Bind(labels_[b]);
       hardware_flags_ = kInvalid;  // No flag-state assumption at a CFG join.
       // eager_fp_environment: the prologue establishes FCSR for the entry
@@ -772,6 +789,7 @@ class Emitter {
           if (node.op == Op::kFloat)
             for (ValueId v : node.inputs)
               if (v != kInvalid) ++fz_uses_[v];
+      fused_condition_ = machine_ ? kInvalid : FusedCondition(block);
       for (unsigned i = 0; i < block.nodes.size(); ++i) {
         costs_.BeginNode();
         if (machine_ && !machine_->blocks[b][i].barrier)
@@ -828,18 +846,25 @@ class Emitter {
         IndirectDispatch(block.is_return);
         costs_.Area(CodeArea::kBody);
       } else if (block.condition != kInvalid) {
-        R condition = Input(block.condition, A::t0);
-        if (block.condition_width == 32) {
-          as_.BstrpickD(A::t0, condition, 31, 0);
-          condition = A::t0;
-        }
         const unsigned fallthrough = block.successors[1].target == b + 1 ? 1 : 0;
         const unsigned side = 1 - fallthrough;
         auto* label = as_.MakeLabel();
-        if (side)
-          as_.Bne(condition, A::zero, *label);
-        else
-          as_.Beq(condition, A::zero, *label);
+        if (block.condition == fused_condition_) {
+          // The side edge is taken when the condition holds (successor 1) or
+          // fails (successor 0).
+          const Node& n = block.nodes.back();
+          LazyBranch(*Lazy(n.inputs[0]), side ? n.immediate : n.immediate ^ 1, *label);
+        } else {
+          R condition = Input(block.condition, A::t0);
+          if (block.condition_width == 32) {
+            as_.BstrpickD(A::t0, condition, 31, 0);
+            condition = A::t0;
+          }
+          if (side)
+            as_.Bne(condition, A::zero, *label);
+          else
+            as_.Beq(condition, A::zero, *label);
+        }
         side_exits_.push_back({label, b, side});
         EdgeExit(
             block, block.successors[fallthrough], block.successors[fallthrough].target == b + 1);
@@ -1178,9 +1203,68 @@ class Emitter {
       }
     }
   }
+  // How an edge passes NZCV to a tagged parameter (lazy_flags).
+  enum class FlagsEdge { kValue, kRecipe, kTag };
+  // lazy_flags: resolves the NZCV slot before the other copies, which could
+  // overwrite a kFlags source's operands. A lazy destination receives
+  // nothing (its operands arrive in their own slots); a tagged one is its tag
+  // holder, which receives kFlagsTag (kRecipe), the source's tag (kTag), or
+  // NZCV; a kFlags source of anything else is computed into the NZCV home or
+  // a private temporary.
+  void PrepareFlagsCopy(std::array<ValueLocation, kStateSlots>& sources,
+                        std::array<ValueLocation, kStateSlots>& destinations,
+                        FlagsEdge edge) {
+    auto& source = sources[kNzcvSlot];
+    auto& destination = destinations[kNzcvSlot];
+    if (source.kind != LocationKind::kFlags && destination.kind != LocationKind::kFlags) return;
+    if (destination.kind == LocationKind::kFlags) {
+      FlagsOperands target;
+      CHECK(DecodeFlagsLocation(destination, &target));
+      if (!target.tagged) {
+        CHECK(source.kind == LocationKind::kFlags);
+        source = destination;
+        return;
+      }
+      destination = target.tag;
+      if (edge == FlagsEdge::kRecipe) {
+        source = {LocationKind::kConstant, Type::kI64, 0, {kFlagsTag, 0}};
+        return;
+      }
+      FlagsOperands from;
+      if (edge == FlagsEdge::kTag && DecodeFlagsLocation(source, &from) && from.tagged) {
+        source = from.tag;
+        return;
+      }
+    }
+    if (source.kind != LocationKind::kFlags) return;
+    EmitFlagsValue(source);
+    if (destination.kind == LocationKind::kHome && destination.index == kNzcvSlot) {
+      StoreHome(kNzcvSlot, A::t0);
+      source = destination;
+      return;
+    }
+    // A register that no other copy reads: written at once.
+    if (destination.kind == LocationKind::kGpr) {
+      bool read = false;
+      for (unsigned s : kNativeSlots)
+        read |= s != kNzcvSlot && sources[s].kind == LocationKind::kGpr &&
+                sources[s].index == destination.index;
+      if (!read) {
+        Write(destination, A::t0);
+        source = destination;
+        return;
+      }
+    }
+    // After ParallelCopy's cycle temporary (16 bytes at spill_bytes).
+    CHECK(frame_);
+    as_.StD(A::t0, A::sp, plan_.spill_bytes + 16);
+    source = {LocationKind::kSpill, Type::kI64, plan_.spill_bytes + 16, {}};
+  }
   void ParallelCopy(std::array<ValueLocation, kStateSlots> sources,
-                    const std::array<ValueLocation, kStateSlots>& destinations) {
+                    std::array<ValueLocation, kStateSlots> destinations,
+                    FlagsEdge flags_edge = FlagsEdge::kValue) {
     ScopedEmissionCost cost(costs_, CodeCost::kStateAccess);
+    PrepareFlagsCopy(sources, destinations, flags_edge);
     std::array<bool, kStateSlots> pending{};
     unsigned left = 0;
     for (unsigned s : kNativeSlots)
@@ -1246,7 +1330,25 @@ class Emitter {
       if (targets[s].kind == LocationKind::kHome && targets[s].index == s &&
           HomeEqual(values[s], s))
         sources[s] = targets[s];
-    ParallelCopy(sources, targets);
+    // dead_parameters: a parameter that nothing in its block reads, not even
+    // an edge or exit that passes it on, needs no value, and its home keeps
+    // what it holds. lazy_flags always skips such an NZCV parameter: a lazy
+    // source would cost the LBT sequence for nobody (a loop without memory
+    // accesses reads its NZCV parameter nowhere).
+    const auto& parameters = region_.blocks[target].parameters;
+    for (unsigned s = 0; s < kStateSlots; ++s)
+      if ((params_.enable_dead_parameters || (s == kNzcvSlot && !plan_.lazy_flags.empty())) &&
+          plan_.last_use[parameters[s]] < 0)
+        sources[s] = targets[s];
+    // lazy_flags: an edge whose source computes the tagged target's recipe.
+    FlagsEdge flags_edge = FlagsEdge::kValue;
+    const LazyFlags* to = Lazy(region_.blocks[target].parameters[kNzcvSlot]);
+    if (const LazyFlags* from = Lazy(values[kNzcvSlot]); to && to->tagged && from) {
+      const auto renamed = RenameFlags(region_, values, target, *from);
+      if (renamed && renamed->Computes(*to))
+        flags_edge = from->tagged ? FlagsEdge::kTag : FlagsEdge::kRecipe;
+    }
+    ParallelCopy(sources, targets, flags_edge);
   }
   // A recovery record reads a home value from its home: fewer stub stores and
   // table entries.
@@ -1292,9 +1394,15 @@ class Emitter {
       as_.AddiD(dst, A::zero, 1);
       return;
     }
+    bool computed = false;
+    if (const LazyFlags* flags = Lazy(n.inputs[0])) {
+      if (!flags->tagged && LazyCondition(*flags, cc, dst)) return;
+      EmitFlagsValue(*plan_.locations[n.inputs[0]]);
+      computed = true;
+    }
     // The owner is a specific SSA flag value, not merely the last guest PC.
     // CCMP selects, software/logical flags and CFG joins cannot reuse stale LBT.
-    if (params_.enable_lbt_conditions && n.inputs[0] == hardware_flags_ &&
+    if (!computed && params_.enable_lbt_conditions && n.inputs[0] == hardware_flags_ &&
         (params_.enable_lbt_flag_spans || n.pc == hardware_flags_pc_ ||
          n.pc == hardware_flags_pc_ + 4)) {
       if (hardware_subtract_ && (cc >> 1) == 4) {
@@ -1308,7 +1416,7 @@ class Emitter {
       }
       return;
     }
-    Read(*plan_.locations[n.inputs[0]], A::t0);
+    if (!computed) Read(*plan_.locations[n.inputs[0]], A::t0);
     switch (cc >> 1) {
       case 0:
         as_.SrliD(dst, A::t0, 2);
@@ -1344,6 +1452,229 @@ class Emitter {
     }
     as_.Andi(dst, dst, 1);
     if (cc & 1) as_.Xori(dst, dst, 1);
+  }
+  // lazy_flags (NativeAllocation::lazy_flags): the analysis of value `v`, if
+  // it is lazy or tagged.
+  const LazyFlags* Lazy(ValueId v) const {
+    return v < plan_.lazy_flags.size() && plan_.lazy_flags[v] ? &*plan_.lazy_flags[v] : nullptr;
+  }
+  R FlagsOperand(const FlagsValue& v, R scratch) {
+    if (v.value != kInvalid) return Input(v.value, scratch);
+    if (v.constant == 0) return A::zero;
+    as_.LiOptimized(scratch, v.constant);
+    return scratch;
+  }
+  // Whether LazyCondition handles condition `cc` of `flags` (LazyBranch too).
+  static bool LazyConditionSupported(const LazyFlags& flags, unsigned cc) {
+    const unsigned test = cc >> 1;
+    const bool zero_or_sign = test == 0 || test == 2;
+    return cc < 14 && test != 3 && (flags.recipe.op == FlagsOp::kSub || zero_or_sign);
+  }
+  // lazy_flags: the condition of `block` when the block's last node computes
+  // it from a lazy value and nothing else reads it (values are local to their
+  // block). The branch then compares the operands itself: one instruction for
+  // a 64-bit CMP and B.cond instead of a 0/1 value and BNEZ.
+  ValueId FusedCondition(const Block& block) const {
+    const ValueId v = block.condition;
+    if (v == kInvalid || block.nodes.empty()) return kInvalid;
+    const Node& last = block.nodes.back();
+    if (last.op != Op::kCondition || last.output != v) return kInvalid;
+    const LazyFlags* flags = Lazy(last.inputs[0]);
+    if (!flags || flags->tagged || !LazyConditionSupported(*flags, last.immediate)) return kInvalid;
+    for (const auto& e : block.successors)
+      for (ValueId a : e.arguments)
+        if (a == v) return kInvalid;
+    if (block.dynamic_target == v || block.runtime_operand == v) return kInvalid;
+    return v;
+  }
+  // Branches to `label` when condition `cc` of `flags` holds, like
+  // LazyCondition (which must support it); t0 and t1 are scratch.
+  void LazyBranch(const LazyFlags& flags, unsigned cc, const A::Label& label) {
+    CHECK(LazyConditionSupported(flags, cc));
+    const unsigned test = cc >> 1;
+    const bool wide = flags.recipe.wide;
+    const bool sub = flags.recipe.op == FlagsOp::kSub;
+    const bool zero_or_sign = test == 0 || test == 2;
+    const bool odd = cc & 1;
+    // On a value that is the result (zero or sign; a 32-bit result has its
+    // upper half clear, so its sign is extended first).
+    auto on_result = [&](R r) {
+      if (test == 0) {
+        odd ? as_.Bnez(r, label) : as_.Beqz(r, label);
+        return;
+      }
+      if (!wide) {
+        as_.AddiW(A::t0, r, 0);
+        r = A::t0;
+      }
+      odd ? as_.Bge(r, A::zero, label) : as_.Blt(r, A::zero, label);
+    };
+    R a = FlagsOperand(flags.a, A::t0);
+    if ((flags.recipe.result_form || flags.recipe.op == FlagsOp::kLogical) && zero_or_sign) {
+      on_result(a);
+      return;
+    }
+    R b = FlagsOperand(flags.b, A::t1);
+    if (flags.recipe.result_form) {
+      as_.AddD(A::t0, a, b);
+      a = A::t0;
+    }
+    if (zero_or_sign) {
+      if (test == 0 && sub && wide) {
+        odd ? as_.Bne(a, b, label) : as_.Beq(a, b, label);
+        return;
+      }
+      if (sub)
+        wide ? as_.SubD(A::t0, a, b) : as_.SubW(A::t0, a, b);
+      else
+        wide ? as_.AddD(A::t0, a, b) : as_.AddW(A::t0, a, b);
+      // A 32-bit result of SUB.W/ADD.W is sign-extended already.
+      if (test == 0)
+        odd ? as_.Bnez(A::t0, label) : as_.Beqz(A::t0, label);
+      else
+        odd ? as_.Bge(A::t0, A::zero, label) : as_.Blt(A::t0, A::zero, label);
+      return;
+    }
+    const bool is_signed = test >= 5;
+    if (!wide) {
+      if (is_signed) {
+        as_.AddiW(A::t0, a, 0);
+        as_.AddiW(A::t1, b, 0);
+      } else {
+        as_.BstrpickD(A::t0, a, 31, 0);
+        as_.BstrpickD(A::t1, b, 31, 0);
+      }
+      a = A::t0;
+      b = A::t1;
+    }
+    // CS, GE: !(a < b); HI, GT: b < a; odd codes invert.
+    const bool swapped = test == 4 || test == 6;
+    const bool less = swapped ? !odd : odd;
+    R x = swapped ? b : a, y = swapped ? a : b;
+    if (is_signed)
+      less ? as_.Blt(x, y, label) : as_.Bge(x, y, label);
+    else
+      less ? as_.Bltu(x, y, label) : as_.Bgeu(x, y, label);
+  }
+  // Condition `cc` (below 14) of a lazy value from its operands, into dst,
+  // without LBT: false for the combinations left to EmitFlagsValue (VS and
+  // VC, and add and logical recipes beyond EQ, NE, MI and PL). Reads every
+  // operand before writing dst; t0 and t1 are scratch.
+  bool LazyCondition(const LazyFlags& flags, unsigned cc, R dst) {
+    const unsigned test = cc >> 1;
+    const bool wide = flags.recipe.wide;
+    const bool sub = flags.recipe.op == FlagsOp::kSub;
+    const bool zero_or_sign = test == 0 || test == 2;
+    if (test == 3 || (!sub && !zero_or_sign)) return false;
+    R a = FlagsOperand(flags.a, A::t0);
+    // A result (result form or logical) decides EQ, NE, MI and PL alone. A
+    // 32-bit result has its upper half clear.
+    // NE: 0 <u value.
+    if ((flags.recipe.result_form || flags.recipe.op == FlagsOp::kLogical) && zero_or_sign) {
+      if (test == 0) {
+        (cc & 1) ? as_.Sltu(dst, A::zero, a) : as_.Sltui(dst, a, 1);
+        return true;
+      }
+      as_.SrliD(dst, a, wide ? 63 : 31);
+      if (cc & 1) as_.Xori(dst, dst, 1);
+      return true;
+    }
+    R b = FlagsOperand(flags.b, A::t1);
+    if (flags.recipe.result_form) {
+      // The first operand: result + second (sub).
+      as_.AddD(A::t0, a, b);
+      a = A::t0;
+    }
+    if (zero_or_sign) {
+      // The low 32 bits of a 32-bit result, sign-extended: zero exactly when
+      // the result is, negative exactly when N is set.
+      if (sub)
+        wide ? as_.SubD(dst, a, b) : as_.SubW(dst, a, b);
+      else
+        wide ? as_.AddD(dst, a, b) : as_.AddW(dst, a, b);
+      if (test == 0) {
+        (cc & 1) ? as_.Sltu(dst, A::zero, dst) : as_.Sltui(dst, dst, 1);
+        return true;
+      }
+      as_.SrliD(dst, dst, 63);
+      if (cc & 1) as_.Xori(dst, dst, 1);
+      return true;
+    }
+    // Unsigned (CS, CC, HI, LS) or signed (GE, LT, GT, LE) comparison of the
+    // operands, extended from 32 bits the matching way.
+    const bool is_signed = test >= 5;
+    if (!wide) {
+      if (is_signed) {
+        as_.AddiW(A::t0, a, 0);
+        as_.AddiW(A::t1, b, 0);
+      } else {
+        as_.BstrpickD(A::t0, a, 31, 0);
+        as_.BstrpickD(A::t1, b, 31, 0);
+      }
+      a = A::t0;
+      b = A::t1;
+    }
+    // CS: !(a < b); HI: b < a; GE: !(a < b); GT: b < a. Odd codes invert.
+    const bool swapped = test == 4 || test == 6;
+    const bool inverted = (test == 1 || test == 5) != bool(cc & 1);
+    if (is_signed)
+      as_.Slt(dst, swapped ? b : a, swapped ? a : b);
+    else
+      as_.Sltu(dst, swapped ? b : a, swapped ? a : b);
+    if (swapped ? (cc & 1) : inverted) as_.Xori(dst, dst, 1);
+    return true;
+  }
+  // NZCV (N:3, Z:2, C:1, V:0) of a kFlags location into t0, with the LBT
+  // sequence of Flags; t1 is scratch. A tagged value holds NZCV itself unless
+  // it holds kFlagsTag. Operands are read before anything that could change
+  // them: callers run this before their other copies.
+  void EmitFlagsValue(const ValueLocation& loc) {
+    FlagsOperands flags;
+    CHECK(DecodeFlagsLocation(loc, &flags));
+    A::Label* done = nullptr;
+    if (flags.tagged) {
+      Read(flags.tag, A::t0);
+      as_.SrliD(A::t1, A::t0, 4);
+      done = as_.MakeLabel();
+      as_.Beqz(A::t1, *done);
+    }
+    auto read = [&](const ValueLocation& o, R scratch) {
+      if (o.kind == LocationKind::kGpr) return Physical(o.index);
+      Read(o, scratch);
+      return scratch;
+    };
+    R a = read(flags.a, A::t1);
+    const bool wide = flags.recipe.wide;
+    if (flags.recipe.op == FlagsOp::kLogical) {
+      if (!wide) {
+        as_.BstrpickD(A::t1, a, 31, 0);
+        a = A::t1;
+      }
+      as_.SrliD(A::t0, a, wide ? 63 : 31);
+      as_.SlliD(A::t0, A::t0, 3);
+      as_.Sltui(A::t1, a, 1);
+      as_.SlliD(A::t1, A::t1, 2);
+      as_.Or(A::t0, A::t0, A::t1);
+    } else {
+      const bool sub = flags.recipe.op == FlagsOp::kSub;
+      R b = read(flags.b, A::t0);
+      if (flags.recipe.result_form) {
+        if (sub)
+          as_.AddD(A::t1, a, b);
+        else
+          as_.SubD(A::t1, a, b);
+        a = A::t1;
+      }
+      if (wide)
+        sub ? as_.X86SubD(a, b) : as_.X86AddD(a, b);
+      else
+        sub ? as_.ArmSubW(a, b, 14) : as_.ArmAddW(a, b, 14);
+      as_.ArmMfFlag(A::t0, 0x39);
+      as_.BstrpickD(A::t0, A::t0, 31, 28);
+      if (sub) as_.Xori(A::t0, A::t0, CPUState::kFlagCarry);
+    }
+    if (done) as_.Bind(done);
+    hardware_flags_ = kInvalid;
   }
   void Flags(const Node& n, R dst) {
     const bool logical = n.op == Op::kLogicalFlags, sub = n.op == Op::kSubFlags;
@@ -4857,6 +5188,9 @@ class Emitter {
     if (output.kind != LocationKind::kGpr) Write(output, dst);
   }
   void Emit(const Node& n, const Block& block) {
+    // lazy_flags: computed where read (Condition, EmitFlagsValue), or by the
+    // block's branch.
+    if (n.output != kInvalid && (Lazy(n.output) || n.output == fused_condition_)) return;
     const bool memory = HasMemoryEffect(n.op);
     if (n.op == Op::kConstant || (!memory && !plan_.locations[n.output] &&
                                   (n.fpsr_out == kInvalid || !plan_.locations[n.fpsr_out])))
@@ -5283,6 +5617,9 @@ class Emitter {
   ValueId hardware_flags_ = kInvalid;
   uint64_t hardware_flags_pc_ = 0;
   bool hardware_subtract_ = false;
+  // lazy_flags: the current block's condition, when the branch that ends the
+  // block compares the operands itself (FusedCondition).
+  ValueId fused_condition_ = kInvalid;
   std::vector<A::Label*> labels_;
   std::vector<Recovery> recoveries_;
   bool data_recovery_ = false;
@@ -5659,7 +5996,9 @@ std::tuple<bool, GuestAddr> TryUnifiedNative(GuestAddr start,
       .home_values = p.enable_home_values,
       .home_residency = p.enable_home_residency,
       .call_return_frequency = p.enable_call_return_frequency,
-      .trivial_parameters = p.enable_trivial_parameters};
+      .trivial_parameters = p.enable_trivial_parameters,
+      // lazy_flags: computing NZCV where it is read takes the LBT lowering.
+      .lazy_flags = p.enable_lazy_flags && p.enable_lbt && !machine && LbtHost(p)};
   if (machine)
     for (const auto& block : machine->blocks)
       for (const auto& instruction : block)
@@ -5786,8 +6125,8 @@ uintptr_t RecoverFromTable(uintptr_t tail, uintptr_t fault, void* context, Threa
   }
   std::array<Bits, kStateSlots> values;
   const auto* homes = reinterpret_cast<uint8_t*>(state);
-  for (unsigned slot = 0; slot < kStateSlots; ++slot) {
-    const auto& loc = entry.slots[slot];
+  bool readable = true;
+  auto read = [&](const ValueLocation& loc) {
     const bool vector = loc.type == Type::kV128;
     Bits value{};
     switch (loc.kind) {
@@ -5798,8 +6137,8 @@ uintptr_t RecoverFromTable(uintptr_t tail, uintptr_t fault, void* context, Threa
         value.low = machine.sc_regs[loc.index];
         break;
       case LocationKind::kVector:
-        if (!vectors || (vector && stride < 2)) return 0;
-        memcpy(&value, vectors + loc.index * stride * 8, vector ? 16 : 8);
+        if (!vectors || (vector && stride < 2)) readable = false;
+        if (readable) memcpy(&value, vectors + loc.index * stride * 8, vector ? 16 : 8);
         break;
       case LocationKind::kSpill:
         memcpy(
@@ -5808,9 +6147,53 @@ uintptr_t RecoverFromTable(uintptr_t tail, uintptr_t fault, void* context, Threa
       case LocationKind::kConstant:
         value = loc.constant;
         break;
+      case LocationKind::kFlags: {
+        // berberis.lazy_flags: NZCV from its operands, or from its tag.
+        FlagsOperands flags;
+        if (!DecodeFlagsLocation(loc, &flags)) {
+          readable = false;
+          break;
+        }
+        value.low = kFlagsTag;
+        if (flags.tagged)
+          value.low =
+              flags.tag.kind == LocationKind::kGpr
+                  ? machine.sc_regs[flags.tag.index]
+                  : *reinterpret_cast<const uint64_t*>(machine.sc_regs[3] + flags.tag.index);
+        if (value.low != kFlagsTag) break;
+        // Operands are plain I64 locations (DecodeFlagsLocation).
+        auto operand = [&](const ValueLocation& o) -> uint64_t {
+          switch (o.kind) {
+            case LocationKind::kHome:
+              return *reinterpret_cast<const uint64_t*>(homes + Home(o.index));
+            case LocationKind::kGpr:
+              return machine.sc_regs[o.index];
+            case LocationKind::kVector: {
+              uint64_t low = 0;
+              if (!vectors) readable = false;
+              if (vectors) memcpy(&low, vectors + o.index * stride * 8, 8);
+              return low;
+            }
+            case LocationKind::kSpill:
+              return *reinterpret_cast<const uint64_t*>(machine.sc_regs[3] + o.index);
+            case LocationKind::kConstant:
+              return o.constant.low;
+            case LocationKind::kFlags:
+              break;
+          }
+          readable = false;
+          return 0;
+        };
+        value.low = EvaluateFlags(flags.recipe, operand(flags.a), operand(flags.b));
+        break;
+      }
     }
     if (!vector) value.high = 0;
-    values[slot] = value;
+    return value;
+  };
+  for (unsigned slot = 0; slot < kStateSlots; ++slot) {
+    values[slot] = read(entry.slots[slot]);
+    if (!readable) return 0;
   }
   for (unsigned slot = 0; slot < kStateSlots; ++slot)
     memcpy(reinterpret_cast<uint8_t*>(state) + Home(slot), &values[slot], HomeBytes(slot));

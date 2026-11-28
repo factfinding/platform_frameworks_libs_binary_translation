@@ -155,8 +155,11 @@ class Assembler : public AssemblerBase {
 
   explicit Assembler(MachineCode* code) : AssemblerBase(code), fixups_(code->arena()) {}
 
+  void AddW(Register rd, Register rj, Register rk) { Emit3R(0x0010'0000, rd, rj, rk); }
   void AddD(Register rd, Register rj, Register rk) { Emit3R(0x0010'8000, rd, rj, rk); }
+  void SubW(Register rd, Register rj, Register rk) { Emit3R(0x0011'0000, rd, rj, rk); }
   void SubD(Register rd, Register rj, Register rk) { Emit3R(0x0011'8000, rd, rj, rk); }
+  void Slt(Register rd, Register rj, Register rk) { Emit3R(0x0012'0000, rd, rj, rk); }
   void Sltu(Register rd, Register rj, Register rk) { Emit3R(0x0012'8000, rd, rj, rk); }
   void And(Register rd, Register rj, Register rk) { Emit3R(0x0014'8000, rd, rj, rk); }
   void Or(Register rd, Register rj, Register rk) { Emit3R(0x0015'0000, rd, rj, rk); }
@@ -1471,6 +1474,12 @@ class Assembler : public AssemblerBase {
   void Bne(Register rj, Register rd, int32_t offset) {
     Emit32(0x5c00'0000 | EncodeOffset16(offset) | EncodeRj(rj) | EncodeRd(rd));
   }
+  void Blt(Register rj, Register rd, int32_t offset) {
+    Emit32(0x6000'0000 | EncodeOffset16(offset) | EncodeRj(rj) | EncodeRd(rd));
+  }
+  void Bge(Register rj, Register rd, int32_t offset) {
+    Emit32(0x6400'0000 | EncodeOffset16(offset) | EncodeRj(rj) | EncodeRd(rd));
+  }
   void Bltu(Register rj, Register rd, int32_t offset) {
     Emit32(0x6800'0000 | EncodeOffset16(offset) | EncodeRj(rj) | EncodeRd(rd));
   }
@@ -1494,6 +1503,12 @@ class Assembler : public AssemblerBase {
   }
   void Bne(Register rj, Register rd, const Label& label) {
     EmitConditionalLabel(0x5c00'0000 | EncodeRj(rj) | EncodeRd(rd), label, FixupKind::kOffset16);
+  }
+  void Blt(Register rj, Register rd, const Label& label) {
+    EmitConditionalLabel(0x6000'0000 | EncodeRj(rj) | EncodeRd(rd), label, FixupKind::kOffset16);
+  }
+  void Bge(Register rj, Register rd, const Label& label) {
+    EmitConditionalLabel(0x6400'0000 | EncodeRj(rj) | EncodeRd(rd), label, FixupKind::kOffset16);
   }
   void Bltu(Register rj, Register rd, const Label& label) {
     EmitConditionalLabel(0x6800'0000 | EncodeRj(rj) | EncodeRd(rd), label, FixupKind::kOffset16);

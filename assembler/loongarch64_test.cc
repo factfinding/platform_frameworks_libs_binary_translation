@@ -889,6 +889,33 @@ TEST(LoongArch64AssemblerTest, EncodesStoreConditionalQuadword) {
   EXPECT_EQ(*code.AddrAs<const uint32_t>(0), kExpected);
 }
 
+TEST(LoongArch64AssemblerTest, EncodesWordArithmeticAndSignedCompare) {
+  MachineCode code;
+  Assembler assembler(&code);
+  assembler.AddW(Assembler::t0, Assembler::t1, Assembler::t2);
+  assembler.SubW(Assembler::t0, Assembler::t1, Assembler::t2);
+  assembler.Slt(Assembler::t0, Assembler::t1, Assembler::t2);
+  // GNU as 2.47 (AOSC OS, 2026-11-28).
+  constexpr uint32_t kExpected[] = {0x001039ac, 0x001139ac, 0x001239ac};
+  ASSERT_EQ(code.install_size(), sizeof(kExpected));
+  for (size_t i = 0; i < std::size(kExpected); ++i)
+    EXPECT_EQ(*code.AddrAs<const uint32_t>(4 * i), kExpected[i]) << i;
+}
+
+TEST(LoongArch64AssemblerTest, EncodesSignedBranches) {
+  MachineCode code;
+  Assembler assembler(&code);
+  assembler.Blt(Assembler::a0, Assembler::a1, 8);
+  assembler.Bge(Assembler::a0, Assembler::a1, 8);
+  assembler.Bltu(Assembler::a0, Assembler::a1, 8);
+  assembler.Blt(Assembler::t0, Assembler::zero, -4);
+  // GNU as 2.47 (AOSC OS, 2026-11-28).
+  constexpr uint32_t kExpected[] = {0x60000885, 0x64000885, 0x68000885, 0x63fffd80};
+  ASSERT_EQ(code.install_size(), sizeof(kExpected));
+  for (size_t i = 0; i < std::size(kExpected); ++i)
+    EXPECT_EQ(*code.AddrAs<const uint32_t>(4 * i), kExpected[i]) << i;
+}
+
 TEST(LoongArch64AssemblerTest, EncodesScalarFpMemoryAccesses) {
   MachineCode code;
   Assembler assembler(&code);

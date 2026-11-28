@@ -9,7 +9,8 @@ namespace berberis::opt {
 namespace {
 constexpr unsigned kHeaderBytes = 16;
 constexpr unsigned kIndexEntryBytes = 8;
-constexpr uint8_t kOwnHome = 0, kOtherHome = 1, kGpr = 2, kVector = 3, kSpill = 4, kConstant = 5;
+constexpr uint8_t kOwnHome = 0, kOtherHome = 1, kGpr = 2, kVector = 3, kSpill = 4, kConstant = 5,
+                  kFlags = 6;
 
 uint32_t Load32(const uint8_t* p) noexcept {
   uint32_t value;
@@ -27,9 +28,11 @@ ValueLocation OwnHome(unsigned slot) {
 }
 
 bool SameLocation(const ValueLocation& a, const ValueLocation& b) {
-  // A constant's index means nothing; the table does not keep it.
-  return a.kind == b.kind &&
-         (a.kind == LocationKind::kConstant ? a.constant == b.constant : a.index == b.index);
+  // A constant's index means nothing; the table does not keep it. A kFlags
+  // location is all in its encoding.
+  return a.kind == b.kind && (a.kind == LocationKind::kConstant || a.kind == LocationKind::kFlags
+                                  ? a.constant == b.constant
+                                  : a.index == b.index);
 }
 
 class Writer {
@@ -47,6 +50,15 @@ class Writer {
     U8(value);
   }
   void Zigzag(int64_t value) { Varint((uint64_t(value) << 1) ^ uint64_t(value >> 63)); }
+  // An operand of a kFlags location: an I64 value outside the slot list.
+  void Operand(const ValueLocation& loc) {
+    if (loc.kind == LocationKind::kHome) {
+      U8(kOtherHome << 5);
+      U8(loc.index);
+    } else {
+      Location(kStateSlots, loc);
+    }
+  }
   void Location(unsigned slot, const ValueLocation& loc) {
     switch (loc.kind) {
       case LocationKind::kHome:
@@ -72,6 +84,18 @@ class Writer {
         U64(loc.constant.low);
         if (loc.type == Type::kV128) U64(loc.constant.high);
         break;
+      case LocationKind::kFlags: {
+        // Validated by the caller. Payload: operation, wide, result_form
+        // and tagged as in the location's encoding; then a, b unless
+        // logical, and the tag if tagged.
+        FlagsOperands flags;
+        DecodeFlagsLocation(loc, &flags);
+        U8(kFlags << 5 | (loc.constant.high & 31));
+        Operand(flags.a);
+        if (flags.recipe.op != FlagsOp::kLogical) Operand(flags.b);
+        if (flags.tagged) Operand(flags.tag);
+        break;
+      }
     }
   }
 
@@ -113,15 +137,27 @@ class Reader {
     const uint64_t value = Varint();
     return (value >> 1) ^ (0 - (value & 1));
   }
+  // An operand of a kFlags location (Writer::Operand): any I64 location
+  // except an own home and kFlags.
+  bool Operand(uint32_t spill_bytes, ValueLocation* loc) noexcept {
+    const uint8_t code = Peek() >> 5;
+    if (code == kOwnHome || code == kFlags) return false;
+    if (code != kOtherHome) return Location(kStateSlots, spill_bytes, loc);
+    U8();
+    const unsigned index = U8();
+    *loc = {LocationKind::kHome, Type::kI64, index, {}};
+    return ok_ && index < kStateSlots && SlotType(index) == Type::kI64;
+  }
   // Decodes and validates a location for `slot`, as ValidateRecovery would.
+  // kStateSlots stands for a kFlags operand: an I64 value without a home.
   bool Location(unsigned slot, uint32_t spill_bytes, ValueLocation* loc) noexcept {
-    const Type type = SlotType(slot);
+    const Type type = slot == kStateSlots ? Type::kI64 : SlotType(slot);
     const uint8_t byte = U8();
     const unsigned payload = byte & 31;
     *loc = {LocationKind::kHome, type, slot, {}};
     switch (byte >> 5) {
       case kOwnHome:
-        return ok_ && !payload;
+        return ok_ && !payload && slot < kStateSlots;
       case kOtherHome: {
         if (payload) return false;
         const unsigned index = U8();
@@ -151,8 +187,28 @@ class Reader {
         loc->constant.low = U64();
         if (type == Type::kV128) loc->constant.high = U64();
         return ok_;
+      case kFlags: {
+        if (slot != kNzcvSlot) return false;
+        FlagsOperands flags;
+        flags.recipe = {static_cast<FlagsOp>(payload & 3), bool(payload & 4), bool(payload & 8)};
+        flags.tagged = payload & 16;
+        if ((payload & 3) > 2 || !Operand(spill_bytes, &flags.a)) return false;
+        if (flags.recipe.op != FlagsOp::kLogical && !Operand(spill_bytes, &flags.b)) return false;
+        if (flags.tagged && !Operand(spill_bytes, &flags.tag)) return false;
+        const auto encoded = FlagsLocation(flags);
+        if (!encoded) return false;
+        *loc = *encoded;
+        return ok_;
+      }
     }
     return false;
+  }
+  uint8_t Peek() noexcept {
+    if (p_ == end_) {
+      ok_ = false;
+      return 0;
+    }
+    return *p_;
   }
 
  private:

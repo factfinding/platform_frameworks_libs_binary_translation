@@ -80,6 +80,9 @@ std::optional<bool> g_home_values;
 bool TestHomeValues() {
   return g_home_values.value_or(getenv("BERBERIS_TEST_HOME_VALUES") != nullptr);
 }
+// berberis.lazy_flags under test: BERBERIS_TEST_LAZY_FLAGS, unless a test
+// sets it.
+std::optional<bool> g_lazy_flags;
 void Compile(const std::vector<uint32_t>& words,
              MachineCode& code,
              TranslationMetrics& m,
@@ -97,6 +100,9 @@ void Compile(const std::vector<uint32_t>& words,
   p.enable_compact_branches = getenv("BERBERIS_TEST_COMPACT_BRANCHES") != nullptr;
   p.enable_narrow_results = getenv("BERBERIS_TEST_NARROW_RESULTS") != nullptr;
   p.enable_fp_memory_direct = getenv("BERBERIS_TEST_FP_MEMORY_DIRECT") != nullptr;
+  p.enable_lazy_flags = g_lazy_flags.value_or(getenv("BERBERIS_TEST_LAZY_FLAGS") != nullptr);
+  p.enable_loop_alignment = getenv("BERBERIS_TEST_LOOP_ALIGNMENT") != nullptr;
+  p.enable_dead_parameters = getenv("BERBERIS_TEST_DEAD_PARAMETERS") != nullptr;
   p.allow_dispatch = false;
   p.enable_integer_ir = true;
   p.enable_unified_native = true;
@@ -2228,6 +2234,98 @@ TEST(UnifiedNativeTest, IndexedSignedFaultRestoresDirtyPureResultsAndAliasedDest
   ASSERT_EQ(sigaction(SIGSEGV, &previous, nullptr), 0);
   active = nullptr;
   ASSERT_EQ(munmap(bad, 4096), 0);
+}
+// berberis.lazy_flags: a load faults inside a counted loop. The loop's NZCV
+// parameter is tagged: on the first iteration its register holds the flags of
+// the SUBS before the loop, later kFlagsTag, and the recovery (a cold stub or
+// the data-driven table) computes NZCV from the loop counter. The ADDS after
+// the loop is computed only at the exit. All match the interpreter.
+TEST(UnifiedNativeTest, LazyFlagsRecoverTaggedLoopFlags) {
+  // subs x1, x1, #0; loop: ldr x2, [x0], #8; subs x1, x1, #1; b.ne loop;
+  // adds x3, x2, x1.
+  const std::vector<uint32_t> words{0xf1000021, 0xf8408402, 0xf1000421, 0x54ffffc1, 0xab010043};
+  void* pages = mmap(nullptr, 8192, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+  ASSERT_NE(pages, MAP_FAILED);
+  auto* data = static_cast<uint64_t*>(pages);
+  for (unsigned i = 0; i < 512; ++i) data[i] = 0x1111 * i + 0x8000000000000000ULL * (i & 1);
+  ASSERT_EQ(mprotect(static_cast<char*>(pages) + 4096, 4096, PROT_NONE), 0);
+  const GuestAddr fault_address = ToGuestAddr(static_cast<char*>(pages) + 4096);
+  struct sigaction action{}, previous{};
+  action.sa_sigaction = Fault;
+  action.sa_flags = SA_SIGINFO;
+  sigemptyset(&action.sa_mask);
+  ASSERT_EQ(sigaction(SIGSEGV, &action, &previous), 0);
+  g_lazy_flags = true;
+  for (bool table : {false, true}) {
+    SCOPED_TRACE(table);
+    g_data_recovery = table;
+    MachineCode code;
+    TranslationMetrics metrics;
+    Compile(words, code, metrics);
+    auto installed = GetDefaultCodePoolInstance()->Add(&code);
+    ASSERT_NE(installed, kNullHostCodeAddr);
+    // Loads before the fault; 9: none faults, the counter ends the loop.
+    for (unsigned loads : {0u, 1u, 3u, 9u}) {
+      SCOPED_TRACE(loads);
+      for (uint64_t counter : {uint64_t{5}, uint64_t{0x8000000000000005ULL}}) {
+        ThreadState state{}, expected{};
+        state.cpu.x[1] = loads == 9 ? 4 : counter;
+        state.cpu.x[0] = loads == 9 ? ToGuestAddr(pages) : fault_address - 8 * loads;
+        state.cpu.flags = 0b0110;
+        state.cpu.cached_fpcr = 0x1000000;
+        state.cpu.emulated_fpsr = 0x8000002;
+        expected.cpu = state.cpu;
+        expected.cpu.insn_addr = ToGuestAddr(words.data());
+        const GuestAddr load = ToGuestAddr(&words[1]);
+        while (expected.cpu.insn_addr >= ToGuestAddr(words.data()) &&
+               expected.cpu.insn_addr < ToGuestAddr(words.data() + words.size()) &&
+               !(expected.cpu.insn_addr == load && expected.cpu.x[0] == fault_address))
+          InterpretInsn(&expected);
+        active = &state;
+        fault_seen = 0;
+        ExecuteNative(installed, words, state);
+        EXPECT_EQ(fault_seen, loads == 9 ? 0 : 1);
+        Compare(state.cpu, expected.cpu);
+      }
+    }
+  }
+  g_lazy_flags.reset();
+  g_data_recovery.reset();
+  ASSERT_EQ(sigaction(SIGSEGV, &previous, nullptr), 0);
+  active = nullptr;
+  ASSERT_EQ(munmap(pages, 8192), 0);
+}
+
+// berberis.lazy_flags: B.cond right after a flag-setting instruction branches
+// on the operands themselves (LazyBranch) for every condition, both widths,
+// CMP, CMN, SUBS and ADDS (operand and result forms), immediates including
+// #0, and TST; the condition codes it leaves to the 0/1 path (VS, VC, add
+// and logical beyond EQ, NE, MI and PL) run too. Differential's extremes give
+// every signed and unsigned boundary in x0 and x1. Counted loops end on NE,
+// GT and HI of the SUBS that decrements x9.
+TEST(UnifiedNativeTest, LazyFlagsBranchOnTheirOperands) {
+  g_lazy_flags = true;
+  // b.cond +8 skips movz x3, #1; movz x4, #2 runs either way.
+  auto branch = [](uint32_t setter, unsigned cc) {
+    return std::vector<uint32_t>{setter, 0x54000040u | cc, 0xd2800023u, 0xd2800044u};
+  };
+  for (unsigned wide = 0; wide < 2; ++wide)
+    for (unsigned cc = 0; cc < 16; ++cc) {
+      SCOPED_TRACE(testing::Message() << "wide " << wide << " cc " << cc);
+      for (unsigned sub = 0; sub < 2; ++sub) {
+        const uint32_t shifted = (wide << 31) | (sub << 30) | 0x2b010000u;
+        Differential(branch(shifted | 31, cc), 64);  // CMP/CMN x0, x1
+        Differential(branch(shifted | 2, cc), 64);   // SUBS/ADDS x2, x0, x1
+        for (unsigned imm : {0u, 1u})
+          Differential(branch((wide << 31) | (sub << 30) | 0x3100001fu | (imm << 10), cc), 64);
+      }
+      Differential(branch((wide << 31) | 0x6a01001fu, cc), 64);  // TST x0, x1
+    }
+  for (uint32_t loop : {0x54ffffe1u, 0x54ffffecu, 0x54ffffe8u}) {
+    Differential({0xf1000529u, loop, 0x91000421u}, 32);  // subs x9, x9, #1
+    Differential({0x71000529u, loop, 0x91000421u}, 32);  // subs w9, w9, #1
+  }
+  g_lazy_flags.reset();
 }
 TEST(UnifiedNativeTest, FaultRetainsEarlierFlagsAndDiscardedLoadStillFaults) {
   void* bad = mmap(nullptr, 4096, PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
