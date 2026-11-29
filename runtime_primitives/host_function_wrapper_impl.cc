@@ -257,6 +257,10 @@ void MakeTrampolineCallable(GuestAddr pc,
     // registry entry below still serves RunHostCallFromGuest.
     if (mask_neutral && !changes_mask && LeafHostCallsEnabled()) {
       if (HostCode leaf = FindLeafHostCallEntry(arg, name)) trampoline = leaf;
+    } else if (HostCode libm = FindHostLibmEntry(arg, name)) {
+      // berberis.host_libm: a guest libm function, or a proxied libm stub,
+      // registered for the host function of its own name.
+      trampoline = libm;
     }
     {
       std::lock_guard<std::mutex> lock(g_host_calls_mutex);

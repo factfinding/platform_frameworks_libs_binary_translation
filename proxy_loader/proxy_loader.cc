@@ -26,6 +26,7 @@
 #include "berberis/base/forever_alloc.h"
 #include "berberis/base/tracing.h"
 #include "berberis/proxy_loader/proxy_library_builder.h"
+#include "berberis/runtime_primitives/host_function_wrapper_impl.h"
 
 namespace berberis {
 
@@ -76,6 +77,11 @@ void InterceptGuestSymbol(GuestAddr addr,
   }
 
   res.first->second.InterceptSymbol(addr, name);
+#if defined(__loongarch__) && defined(NATIVE_BRIDGE_GUEST_ARCH_ARM64)
+  // berberis.host_libm: on the expf stub of a guest libm, the rest of its math
+  // functions.
+  ForwardGuestLibm(addr, library_name, name);
+#endif
 }
 
 }  // namespace berberis

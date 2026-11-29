@@ -17,6 +17,9 @@
 #ifndef BERBERIS_RUNTIME_PRIMITIVES_HOST_FUNCTION_WRAPPER_IMPL_H_
 #define BERBERIS_RUNTIME_PRIMITIVES_HOST_FUNCTION_WRAPPER_IMPL_H_
 
+#include <cstddef>
+#include <cstdint>
+
 #include "berberis/guest_state/guest_addr.h"
 #include "berberis/guest_state/guest_state_opaque.h"
 #include "berberis/runtime_primitives/checks.h"
@@ -72,6 +75,24 @@ void SetLeafHostCallsForTesting(int enabled);
 // keeps x0 and continues at LR like RecoverHostCallFault. Returns false, and
 // leaves 'context' alone, for any other fault.
 bool RecoverLeafHostCallFault(ThreadState* state, void* context);
+
+// berberis.host_libm (default off, not keyed; berberis.host_libm.<lower-case
+// package> overrides it per app), runtime/arm64/host_libm_loongarch64.cc: the
+// guest libm's math functions dispatch to trampolines that call the host
+// libm's. Tests: 1 or 0 forces the switch, -1 restores the configuration.
+bool HostLibmEnabled();
+void SetHostLibmForTesting(int enabled);
+// The trampoline for the host libm function 'function' registered under its
+// own name, or nullptr (also with the switch off).
+HostCode FindHostLibmEntry(HostCode function, const char* name);
+// Called by InterceptGuestSymbol for each intercepted guest symbol. For the
+// expf stub of a guest libm.so, registers that library's other math functions
+// at their guest addresses and returns how many it registered.
+size_t ForwardGuestLibm(GuestAddr intercepted, const char* library_name, const char* name);
+// The same for the guest libm file 'path' whose expf is at 'intercepted'.
+size_t ForwardGuestLibmFile(const char* path, GuestAddr intercepted);
+// A defined .dynsym entry of the aarch64 ELF file 'path'.
+bool ReadGuestDynamicSymbol(const char* path, const char* name, uint64_t* value, uint64_t* size);
 #endif
 
 inline void WrapHostFunctionImpl(HostCode func, TrampolineFunc trampoline_func, const char* name) {
