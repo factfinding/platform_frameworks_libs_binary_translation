@@ -1212,9 +1212,11 @@ class Emitter {
   // path: the scalar NativeFloat instructions (not an indexed operand) and
   // scalar stores. Their cold paths clear their inputs first (FloatSlow,
   // EmitSpecialFallback). So may a block parameter in a vector register whose
-  // every argument may: an edge passes the stale part on, and the parameter
-  // keeps the fewest valid bits of its arguments (a loop-carried sum that
-  // starts as such a result is never cleared in the loop: a clear on the back
+  // stale arguments all have the same valid bits, which the parameter keeps,
+  // and whose other arguments are zero above them (ZeroAbove, with
+  // known_zero_upper; otherwise there are none): an edge passes the stale
+  // part on (a loop-carried sum that starts as such a result, or as a zero or
+  // other known constant, is never cleared in the loop: a clear on the back
   // edge, a GPR-to-vector move, would lengthen its chain by 3 cycles where
   // the producer's VEXTRINS costs 1). A value that reaches a
   // reader of more bits, or a parameter that must be whole, is cleared where
@@ -1236,14 +1238,49 @@ class Emitter {
       return n.access_bytes * 8;
     return 0;
   }
+  // berberis.known_zero_upper: the low bits above which the architectural
+  // value of `v` is known to be zero, or 128. A scalar NativeFloat result or
+  // an S/D load has its width. A 64-bit splat (MOVI Dd, FMOV Sd/Dd #imm, FMOV
+  // from a GPR) has 64, or 32 when its 64-bit lane is a constant below 2^32;
+  // a splat of zero has 0 (parameters: LazyFpUpper). Such a value that does
+  // not itself keep a stale part may enter a parameter that does, of at least
+  // that many valid bits: the clearing at exits and recovery leaves it as it
+  // is.
+  unsigned ZeroAbove(ValueId v) const {
+    if (!params_.enable_known_zero_upper || v >= region_.values.size()) return 128;
+    const auto& value = region_.values[v];
+    if (value.definition < 0) return 128;
+    const Node& n = region_.blocks[value.block].nodes[value.definition];
+    if (LazyUpperFloat(n)) return n.width;
+    if (n.op == Op::kVectorLoad && (n.access_bytes == 4 || n.access_bytes == 8))
+      return n.access_bytes * 8;
+    if (n.op != Op::kVectorSplat || n.inputs[0] >= region_.values.size()) return 128;
+    if (const auto& input = region_.values[n.inputs[0]]; input.definition >= 0) {
+      const Node& c = region_.blocks[input.block].nodes[input.definition];
+      if (c.op == Op::kConstant) {
+        uint64_t lane = c.immediate & (c.width == 32 ? UINT32_MAX : UINT64_MAX);
+        if (n.immediate < 64) lane &= (uint64_t{1} << n.immediate) - 1;
+        if (!lane) return 0;
+        if (n.width == 64 && n.immediate == 64 && lane <= UINT32_MAX) return 32;
+      }
+    }
+    return n.width == 64 ? 64 : 128;
+  }
   // Whether input `i` of `n` reads at most the low `bits` of its register.
-  static bool ReadsLowBits(const Node& n, unsigned i, unsigned bits) {
+  // Every FP node also has the old value of its destination as input 2 (and
+  // a unary one its second operand register as input 1), which NativeFloat
+  // does not read; FloatSlow and the special-FPCR fallback clear every
+  // stale input. With unread_destination such an input does not count as a
+  // reader; otherwise it did, so a value lost its stale part whenever an FP
+  // operation overwrote its register, and a loop-carried sum always did.
+  bool ReadsLowBits(const Node& n, unsigned i, unsigned bits) const {
     if (LazyUpperFloat(n)) {
       const auto op = n.fp.operation;
       const bool unary =
           op == FpOperation::kSqrt || op == FpOperation::kAbs || op == FpOperation::kNeg;
       const bool fused = op == FpOperation::kFma || op == FpOperation::kFms;
-      return i < (unary ? 1u : fused ? 3u : 2u) && !(n.fp.indexed && i == 1) && n.width <= bits;
+      if (i >= (unary ? 1u : fused ? 3u : 2u)) return params_.enable_unread_destination;
+      return !(n.fp.indexed && i == 1) && n.width <= bits;
     }
     return n.op == Op::kVectorStore && i == 1 && (n.access_bytes == 4 || n.access_bytes == 8) &&
            n.access_bytes * 8u <= bits;
@@ -1279,46 +1316,82 @@ class Emitter {
       for (unsigned s = 32; s < 64; ++s)
         if (const ValueId p = region_.blocks[b].parameters[s]; in_vector(p))
           allowed[p] = parameter[p] = true;
-    for (bool changed = true; changed;) {
-      changed = false;
-      // A parameter may keep a stale part only if every argument may: a
-      // value kept whole (a home, a vector result) can have a meaningful upper
-      // part, which the stale part would stand for.
+    // known_zero_upper: ZeroAbove of every value; a code block's parameter
+    // has the largest of its arguments' (a fixed point from below, so a
+    // value a loop passes on unchanged keeps its start's).
+    std::vector<uint8_t> zero(count, 128);
+    if (params_.enable_known_zero_upper) {
+      for (ValueId v = 0; v < count; ++v) zero[v] = ZeroAbove(v);
       for (BlockId b = region_.entry_count; b < region_.blocks.size(); ++b)
-        for (unsigned s = 32; s < 64; ++s) {
-          const ValueId p = region_.blocks[b].parameters[s];
-          if (!in_vector(p) || !allowed[p]) continue;
-          for (const auto& e : into[b]) {
-            const ValueId a = region_.blocks[e.from].successors[e.edge].arguments[s];
-            if (a >= count || !allowed[a]) {
-              allowed[p] = false;
-              changed = true;
-              break;
+        for (unsigned s = 32; s < 64; ++s) zero[region_.blocks[b].parameters[s]] = 0;
+      for (bool raised = true; raised;) {
+        raised = false;
+        for (BlockId b = region_.entry_count; b < region_.blocks.size(); ++b)
+          for (unsigned s = 32; s < 64; ++s) {
+            const ValueId p = region_.blocks[b].parameters[s];
+            for (const auto& e : into[b]) {
+              const ValueId a = region_.blocks[e.from].successors[e.edge].arguments[s];
+              const uint8_t z = a < count ? zero[a] : 128;
+              if (z > zero[p]) {
+                zero[p] = z;
+                raised = true;
+              }
             }
           }
-        }
-      // Parameter bits: the fewest of the arguments', from whole down.
-      for (ValueId v = 0; v < count; ++v)
+      }
+    }
+    for (bool changed = true; changed;) {
+      changed = false;
+      auto disallow = [&](ValueId v) {
+        allowed[v] = false;
         if (parameter[v]) bits[v] = kWhole;
-      for (bool lowered = true; lowered;) {
-        lowered = false;
+        changed = true;
+      };
+      // Parameter bits: those of its stale arguments, which must agree. With
+      // fewer bits an exit would clear the meaningful bits 32..63 that a D
+      // argument brings; with more it would keep the stale ones of an S
+      // argument. A parameter without a stale argument stays whole.
+      for (ValueId v = 0; v < count; ++v)
+        if (parameter[v]) bits[v] = allowed[v] ? 0 : kWhole;
+      for (bool progress = true; progress;) {
+        progress = false;
         for (BlockId b = region_.entry_count; b < region_.blocks.size(); ++b)
           for (unsigned s = 32; s < 64; ++s) {
             const ValueId p = region_.blocks[b].parameters[s];
             if (!in_vector(p) || !allowed[p]) continue;
             for (const auto& e : into[b]) {
               const ValueId a = region_.blocks[e.from].successors[e.edge].arguments[s];
-              if (a < count && allowed[a] && bits[a] < bits[p]) {
+              if (a >= count || !allowed[a] || !bits[a]) continue;
+              if (!bits[p]) {
                 bits[p] = bits[a];
-                lowered = true;
+                progress = true;
+              } else if (bits[p] != bits[a]) {
+                disallow(p);
+                progress = true;
+                break;
               }
             }
           }
       }
-      auto disallow = [&](ValueId v) {
-        allowed[v] = false;
-        changed = true;
-      };
+      // Every other argument must be zero above those bits: a value kept
+      // whole (a home, a vector result) can have a meaningful upper part,
+      // which the stale part would stand for.
+      for (BlockId b = region_.entry_count; b < region_.blocks.size(); ++b)
+        for (unsigned s = 32; s < 64; ++s) {
+          const ValueId p = region_.blocks[b].parameters[s];
+          if (!in_vector(p) || !allowed[p]) continue;
+          if (!bits[p]) {
+            disallow(p);
+            continue;
+          }
+          for (const auto& e : into[b]) {
+            const ValueId a = region_.blocks[e.from].successors[e.edge].arguments[s];
+            if (a >= count || (!allowed[a] && zero[a] > bits[p])) {
+              disallow(p);
+              break;
+            }
+          }
+        }
       for (const auto& block : region_.blocks)
         for (const auto& n : block.nodes)
           for (unsigned i = 0; i < 3; ++i)

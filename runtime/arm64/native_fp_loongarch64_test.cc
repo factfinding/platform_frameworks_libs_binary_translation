@@ -593,6 +593,126 @@ TEST(NativeFpTest, LazyFpUpperSequencesMatchExactPath) {
   EXPECT_LT(lazy_areas[body], plain_areas[body]);
 }
 
+// berberis.unread_destination and berberis.known_zero_upper. A chain of FP
+// operations that overwrite one register, and a loop-carried sum that starts
+// as a scalar result, keep their stale upper parts once the old destination
+// input no longer counts as a reader. Sums that start at MOVI, FMOV #imm or
+// FMOV from WZR keep them too with known_zero_upper, also when the start
+// reaches the exit directly. A start with bits 32..63 set cannot enter a
+// 32-bit parameter, a 2D read keeps the parameter whole, and a join of a D
+// and an S result read as S keeps it whole too (the D result's bits 32..63
+// reach the exit). lazy_fp_upper alone, with unread_destination, and with
+// both, against the exact path, memory included; the bodies shrink.
+TEST(NativeFpTest, KnownZeroUpperSequencesMatchExactPath) {
+  struct Sequence {
+    std::vector<uint32_t> words;
+    bool unread;  // unread_destination removes clears.
+    bool known;   // known_zero_upper then removes more.
+  };
+  const std::vector<Sequence> sequences = {
+      // fadd d0,d1,d2; fmul d0,d0,d3; fsub d0,d0,d4
+      {{0x1e622820, 0x1e630800, 0x1e643800}, true, false},
+      // fmul d0,d1,d2; mov w9,#3; loop: fadd d0,d0,d1; subs w9,w9,#1; b.ne loop;
+      // fmul d2,d0,d0
+      {{0x1e620820, 0x52800069, 0x1e612800, 0x71000529, 0x54ffffc1, 0x1e600802}, true, false},
+      // movi d0,#0; mov w9,#3; loop: fadd d0,d0,d1; subs; b.ne loop; fmul d2,d0,d0
+      {{0x2f00e400, 0x52800069, 0x1e612800, 0x71000529, 0x54ffffc1, 0x1e600802}, false, true},
+      // fmov s0,wzr; mov w9,#3; loop: fadd s0,s0,s1; subs; b.ne loop; fadd s2,s0,s0
+      {{0x1e2703e0, 0x52800069, 0x1e212800, 0x71000529, 0x54ffffc1, 0x1e202802}, false, true},
+      // fmov d0,#1.0; mov w9,#3; loop: fmul d0,d0,d1; subs; b.ne loop; str d0,[x6]
+      {{0x1e6e1000, 0x52800069, 0x1e610800, 0x71000529, 0x54ffffc1, 0xfd0000c0}, false, true},
+      // movi v0.2d,#0; mov w9,#3; loop: ldr d1,[x6],#8; fadd d0,d0,d1; subs;
+      // b.ne loop; fadd d2,d0,d0
+      {{0x6f00e400, 0x52800069, 0xfc4084c1, 0x1e612800, 0x71000529, 0x54ffffa1, 0x1e602802},
+       false,
+       true},
+      // movi d0,#0; cbz x7,end; mov w9,#3; loop: fadd s0,s0,s1; subs; b.ne loop;
+      // end: fadd s2,s0,s0 (the start reaches the exit)
+      {{0x2f00e400, 0xb40000a7, 0x52800069, 0x1e212800, 0x71000529, 0x54ffffc1, 0x1e202802},
+       false,
+       true},
+      // The same from movi d0,#0xff00000000000000.
+      {{0x2f04e400, 0xb40000a7, 0x52800069, 0x1e212800, 0x71000529, 0x54ffffc1, 0x1e202802},
+       false,
+       false},
+      // movi d0,#0; mov w9,#3; loop: fadd d0,d0,d1; fadd v3.2d,v0.2d,v3.2d; subs;
+      // b.ne loop
+      {{0x2f00e400, 0x52800069, 0x1e612800, 0x4e63d403, 0x71000529, 0x54ffffa1}, false, false},
+      // fadd d3,d1,d2; cbz x7,+8; fadd s3,s1,s2; fadd s4,s3,s5
+      {{0x1e622823, 0xb4000047, 0x1e222823, 0x1e252864}, false, false},
+  };
+  for (unsigned index = 0; index < sequences.size(); ++index) {
+    SCOPED_TRACE(testing::Message() << "sequence " << index);
+    const auto& sequence = sequences[index];
+    MachineCode codes[3], exact_code;
+    std::vector<uint32_t> words[3], exact_words;
+    uint64_t body[3] = {0, 0, 0};
+    for (unsigned k = 0; k < 3; ++k) {
+      LiteTranslateParams extra;
+      extra.enable_fp_memory_direct = extra.enable_lazy_fp_upper = true;
+      extra.enable_unread_destination = k >= 1;
+      extra.enable_known_zero_upper = k >= 2;
+      ScopedSwitches scoped(&extra);
+      TranslationDiagnostics diagnostics;
+      g_diagnostics = &diagnostics;
+      CompileWords(sequence.words, true, true, codes[k], words[k], true, false, true, true);
+      g_diagnostics = nullptr;
+      for (uint64_t bytes : diagnostics.bytes[static_cast<size_t>(CodeArea::kBody)])
+        body[k] += bytes;
+    }
+    CompileWords(sequence.words, false, false, exact_code, exact_words);
+    ScopedExecRegion exact(&exact_code), lazy(&codes[0]), unread(&codes[1]), known(&codes[2]);
+    const HostCodeAddr code[3] = {
+        lazy.GetHostCodeAddr(), unread.GetHostCodeAddr(), known.GetHostCodeAddr()};
+    g_rng = 0x2E80F00D ^ index;
+    for (unsigned i = 0; i < 8000; ++i) {
+      alignas(16) uint8_t memory[4][64];
+      for (unsigned b = 0; b < 64; b += 8) {
+        const uint64_t bits = Next();
+        memcpy(&memory[0][b], &bits, 8);
+      }
+      for (unsigned k = 1; k < 4; ++k) memcpy(memory[k], memory[0], 64);
+      ThreadState expected{};
+      for (unsigned reg = 0; reg < 12; ++reg) expected.cpu.v[reg] = Vector(reg % 3 == 1);
+      expected.cpu.x[7] = Next() & 1;
+      expected.cpu.flags = 0xb;
+      expected.cpu.emulated_fpsr = (i & 1) ? 0x08000010u : 0;
+      const CPUState initial = expected.cpu;
+      expected.cpu.x[6] = ToGuestAddr(memory[0]);
+      Execute(exact.GetHostCodeAddr(), exact_words, expected);
+      for (unsigned k = 0; k < 3; ++k) {
+        SCOPED_TRACE(testing::Message() << "configuration " << k);
+        ThreadState actual{};
+        actual.cpu = initial;
+        actual.cpu.x[6] = ToGuestAddr(memory[k + 1]);
+        Execute(code[k], words[k], actual);
+        for (unsigned reg = 0; reg < 12; ++reg)
+          ASSERT_TRUE(actual.cpu.v[reg] == expected.cpu.v[reg]) << "v" << reg << " sample " << i;
+        for (unsigned reg = 0; reg < 10; ++reg)
+          if (reg != 6) ASSERT_EQ(actual.cpu.x[reg], expected.cpu.x[reg]) << "x" << reg;
+        ASSERT_EQ(memcmp(memory[0], memory[k + 1], 64), 0) << "memory, sample " << i;
+        ASSERT_EQ(actual.cpu.flags, expected.cpu.flags);
+        const uint32_t diff = actual.cpu.emulated_fpsr ^ expected.cpu.emulated_fpsr;
+        ASSERT_EQ(diff & ~0x8u, 0u) << std::hex << "exact=" << expected.cpu.emulated_fpsr
+                                    << " native=" << actual.cpu.emulated_fpsr;
+      }
+    }
+    printf("KNOWN_ZERO_UPPER sequence %u body lazy=%llu unread=%llu known=%llu\n",
+           index,
+           (unsigned long long)body[0],
+           (unsigned long long)body[1],
+           (unsigned long long)body[2]);
+    if (sequence.unread)
+      EXPECT_LT(body[1], body[0]);
+    else
+      EXPECT_LE(body[1], body[0]);
+    if (sequence.known)
+      EXPECT_LT(body[2], body[1]);
+    else
+      EXPECT_EQ(body[2], body[1]);
+  }
+}
+
 // enable_eager_fp_environment: FPCR written in one block and used by FP
 // operations in later blocks, at a join reached with and without the write,
 // before a loop and inside a loop (so the loop header's FPCR parameter merges

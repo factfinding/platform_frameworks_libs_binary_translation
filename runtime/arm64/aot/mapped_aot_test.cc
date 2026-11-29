@@ -81,6 +81,8 @@ class MappedAotTest : public ::testing::Test {
     params_.enable_loop_alignment = getenv("BERBERIS_TEST_LOOP_ALIGNMENT") != nullptr;
     params_.enable_dead_parameters = getenv("BERBERIS_TEST_DEAD_PARAMETERS") != nullptr;
     params_.enable_lazy_fp_upper = getenv("BERBERIS_TEST_LAZY_FP_UPPER") != nullptr;
+    params_.enable_known_zero_upper = getenv("BERBERIS_TEST_KNOWN_ZERO_UPPER") != nullptr;
+    params_.enable_unread_destination = getenv("BERBERIS_TEST_UNREAD_DESTINATION") != nullptr;
     params_.enable_pc_relative_addresses = getenv("BERBERIS_TEST_PC_RELATIVE_ADDRESSES") != nullptr;
     if (const char* shared = getenv("BERBERIS_TEST_SHARED_FP_HELPERS")) {
       params_.enable_shared_fp_helpers = strcmp(shared, "0") != 0;
@@ -1825,6 +1827,8 @@ TEST(AotCrossExecTest, Child) {
   params.enable_loop_alignment = getenv("BERBERIS_TEST_LOOP_ALIGNMENT") != nullptr;
   params.enable_dead_parameters = getenv("BERBERIS_TEST_DEAD_PARAMETERS") != nullptr;
   params.enable_lazy_fp_upper = getenv("BERBERIS_TEST_LAZY_FP_UPPER") != nullptr;
+  params.enable_known_zero_upper = getenv("BERBERIS_TEST_KNOWN_ZERO_UPPER") != nullptr;
+  params.enable_unread_destination = getenv("BERBERIS_TEST_UNREAD_DESTINATION") != nullptr;
   params.enable_pc_relative_addresses = getenv("BERBERIS_TEST_PC_RELATIVE_ADDRESSES") != nullptr;
   if (const char* shared = getenv("BERBERIS_TEST_SHARED_FP_HELPERS")) {
     params.enable_shared_fp_helpers = strcmp(shared, "0") != 0;

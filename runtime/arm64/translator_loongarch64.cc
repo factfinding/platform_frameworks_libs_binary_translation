@@ -137,6 +137,8 @@ bool g_lazy_flags_enabled = false;
 bool g_loop_alignment_enabled = false;
 bool g_dead_parameters_enabled = false;
 bool g_lazy_fp_upper_enabled = false;
+bool g_known_zero_upper_enabled = false;
+bool g_unread_destination_enabled = false;
 bool g_pc_relative_addresses_enabled = false;
 bool g_forward_exit_no_poll_enabled = false;
 bool g_fast_estimate = false;
@@ -612,6 +614,8 @@ void UpdateIntegerIRMode() {
   g_loop_alignment_enabled = on("BERBERIS_LOOP_ALIGNMENT", "berberis.loop_alignment");
   g_dead_parameters_enabled = on("BERBERIS_DEAD_PARAMETERS", "berberis.dead_parameters");
   g_lazy_fp_upper_enabled = on("BERBERIS_LAZY_FP_UPPER", "berberis.lazy_fp_upper");
+  g_known_zero_upper_enabled = on("BERBERIS_KNOWN_ZERO_UPPER", "berberis.known_zero_upper");
+  g_unread_destination_enabled = on("BERBERIS_UNREAD_DESTINATION", "berberis.unread_destination");
   g_pc_relative_addresses_enabled =
       on("BERBERIS_PC_RELATIVE_ADDRESSES", "berberis.pc_relative_addresses");
   // berberis.short_dispatch: install-time only, so not part of the codegen key.
@@ -723,6 +727,8 @@ LiteTranslateParams OptimizedCodegenParams() {
   params.enable_loop_alignment = g_loop_alignment_enabled;
   params.enable_dead_parameters = g_dead_parameters_enabled;
   params.enable_lazy_fp_upper = g_lazy_fp_upper_enabled;
+  params.enable_known_zero_upper = g_known_zero_upper_enabled;
+  params.enable_unread_destination = g_unread_destination_enabled;
   params.enable_pc_relative_addresses = g_pc_relative_addresses_enabled;
   params.enable_forward_exit_no_poll = g_forward_exit_no_poll_enabled;
   params.enable_fast_estimate = g_fast_estimate;

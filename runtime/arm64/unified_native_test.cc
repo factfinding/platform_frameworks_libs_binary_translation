@@ -114,6 +114,8 @@ void Compile(std::span<const uint32_t> words,
   p.enable_loop_alignment = getenv("BERBERIS_TEST_LOOP_ALIGNMENT") != nullptr;
   p.enable_dead_parameters = getenv("BERBERIS_TEST_DEAD_PARAMETERS") != nullptr;
   p.enable_lazy_fp_upper = getenv("BERBERIS_TEST_LAZY_FP_UPPER") != nullptr;
+  p.enable_known_zero_upper = getenv("BERBERIS_TEST_KNOWN_ZERO_UPPER") != nullptr;
+  p.enable_unread_destination = getenv("BERBERIS_TEST_UNREAD_DESTINATION") != nullptr;
   if (g_lazy_fp_upper) {
     p.enable_native_fp = true;
     p.enable_fp_memory_direct = true;

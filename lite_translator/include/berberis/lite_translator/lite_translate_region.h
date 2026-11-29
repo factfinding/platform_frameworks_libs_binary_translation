@@ -285,6 +285,18 @@ struct LiteTranslateParams {
   // register without clearing the rest. Exits, edges and recovery clear it
   // where the whole register becomes guest state. Needs native_fp.
   bool enable_lazy_fp_upper = false;
+  // berberis.known_zero_upper (with lazy_fp_upper): a block parameter may also
+  // keep a stale upper part when an argument is a value known to be zero
+  // above the parameter's valid bits (a scalar result kept whole, an S/D
+  // load, a 64-bit MOVI/FMOV splat, a zero), so a loop-carried sum that
+  // starts at such a value is not cleared in the loop.
+  bool enable_known_zero_upper = false;
+  // berberis.unread_destination (with lazy_fp_upper): the old value of an FP
+  // node's destination register, an input of every FP node that the scalar
+  // operations do not read, no longer counts as a reader of all 128 bits. It
+  // had kept every value that an FP operation overwrites, and every
+  // loop-carried sum, from keeping a stale upper part.
+  bool enable_unread_destination = false;
   // berberis.pc_relative_addresses: the unified backend computes ADRP pages
   // at translation time, folds constant additions into PC-relative values
   // (opt::FoldPcRelativeAddresses), and addresses loads and stores of such
