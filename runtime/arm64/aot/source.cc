@@ -114,6 +114,9 @@ LiteTranslateParams SystemCompileParams() {
       p.enable_native_fp && enabled("BERBERIS_NATIVE_FP_STEP", "berberis.native_fp_step", false);
   p.enable_native_fp_round =
       p.enable_native_fp && enabled("BERBERIS_NATIVE_FP_ROUND", "berberis.native_fp_round", false);
+  p.enable_native_ties_away =
+      p.enable_native_fp &&
+      enabled("BERBERIS_NATIVE_TIES_AWAY", "berberis.native_ties_away", false);
   p.enable_native_fp_fixed =
       p.enable_native_fp && enabled("BERBERIS_NATIVE_FP_FIXED", "berberis.native_fp_fixed", false);
   p.enable_native_ucvtf64 =

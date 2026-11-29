@@ -113,6 +113,7 @@ bool g_native_fz_enabled = false;
 bool g_fz_guard_sharing_enabled = false;
 bool g_native_fp_step_enabled = false;
 bool g_native_fp_round_enabled = false;
+bool g_native_ties_away_enabled = false;
 bool g_native_fp_fixed_enabled = false;
 bool g_native_ucvtf64_enabled = false;
 bool g_native_fp_vconvert_enabled = false;
@@ -556,6 +557,9 @@ void UpdateIntegerIRMode() {
   static ConfigStr round_config("BERBERIS_NATIVE_FP_ROUND", "berberis.native_fp_round");
   const char* round = round_config.get();
   g_native_fp_round_enabled = g_native_fp_enabled && round && strcmp(round, "1") == 0;
+  static ConfigStr ties_config("BERBERIS_NATIVE_TIES_AWAY", "berberis.native_ties_away");
+  const char* ties = ties_config.get();
+  g_native_ties_away_enabled = g_native_fp_enabled && ties && strcmp(ties, "1") == 0;
   static ConfigStr fixed_config("BERBERIS_NATIVE_FP_FIXED", "berberis.native_fp_fixed");
   const char* fixed = fixed_config.get();
   g_native_fp_fixed_enabled = g_native_fp_enabled && fixed && strcmp(fixed, "1") == 0;
@@ -697,6 +701,7 @@ LiteTranslateParams OptimizedCodegenParams() {
   params.enable_fast_nan = g_fast_nan;
   params.enable_native_fp_step = g_native_fp_step_enabled;
   params.enable_native_fp_round = g_native_fp_round_enabled;
+  params.enable_native_ties_away = g_native_ties_away_enabled;
   params.enable_native_fp_fixed = g_native_fp_fixed_enabled;
   params.enable_native_ucvtf64 = g_native_ucvtf64_enabled;
   params.enable_native_fp_vconvert = g_native_fp_vconvert_enabled;

@@ -1339,11 +1339,13 @@ TEST(NativeFpTest, FastEstimateWithinArmEstimateError) {
          (unsigned long long)overflow, max_error);
 }
 
-// FRINT, fixed-point conversions and UCVTF from 64-bit integers
-// (enable_native_fp_round/fixed, enable_native_ucvtf64) match the exact path
-// bit for bit, FPSR included, with plain native FP and with the production
-// switch set. FPSR starts with IXC set on odd samples, clear on even ones:
-// FRINT other than FRINTX runs natively only in the first case.
+// FRINT, fixed-point conversions, UCVTF from 64-bit integers and ties-away
+// rounding (enable_native_fp_round/fixed, enable_native_ucvtf64,
+// enable_native_ties_away) match the exact path bit for bit, FPSR included,
+// with plain native FP and with the production switch set. FPSR starts with
+// IXC set on odd samples, clear on even ones: FRINT other than FRINTX, and
+// FRINTA/FCVTAS/FCVTAU, run natively only in the first case (the latter also
+// only under RN).
 struct ConvertForm {
   const char* name;
   uint32_t word;
@@ -1370,6 +1372,24 @@ constexpr ConvertForm kConvertForms[] = {
     {"frinti v0.4s, v1.4s", 0x6ea19820, true},
     {"frintx v0.4s, v1.4s", 0x6e219820, true},
     {"frinta v0.4s, v1.4s", 0x6e218820, true},
+    {"frinta d0, d1", 0x1e664020, false},
+    {"frinta v0.2d, v1.2d", 0x6e618820, false},
+    {"frinta v0.2s, v1.2s", 0x2e218820, true},
+    {"fcvtas w0, s1", 0x1e240020, true},
+    {"fcvtas x0, d1", 0x9e640020, false},
+    {"fcvtas w0, d1", 0x1e640020, false},
+    {"fcvtas x0, s1", 0x9e240020, true},
+    {"fcvtau w0, s1", 0x1e250020, true},
+    {"fcvtau x0, d1", 0x9e650020, false},
+    {"fcvtas v0.4s, v1.4s", 0x4e21c820, true},
+    {"fcvtas v0.2d, v1.2d", 0x4e61c820, false},
+    {"fcvtas v0.2s, v1.2s", 0x0e21c820, true},
+    {"fcvtau v0.4s, v1.4s", 0x6e21c820, true},
+    {"fcvtau v0.2d, v1.2d", 0x6e61c820, false},
+    {"fcvtas s0, s1", 0x5e21c820, true},
+    {"fcvtas d0, d1", 0x5e61c820, false},
+    {"fcvtau s0, s1", 0x7e21c820, true},
+    {"fcvtau d0, d1", 0x7e61c820, false},
     {"frintm v0.2d, v1.2d", 0x4e619820, false},
     {"frintp v0.2d, v1.2d", 0x4ee18820, false},
     {"frintn v0.2d, v1.2d", 0x4e618820, false},
@@ -1440,7 +1460,8 @@ __uint128_t RoundVector(bool single) {
 void ConvertRoundMatchesExactPath(bool production) {
   LiteTranslateParams switches;
   switches.enable_native_fp_round = switches.enable_native_fp_fixed =
-      switches.enable_native_ucvtf64 = switches.enable_native_fp_vconvert = true;
+      switches.enable_native_ucvtf64 = switches.enable_native_fp_vconvert =
+          switches.enable_native_ties_away = true;
   constexpr uint32_t kFpcr[] = {0,          0x00400000, 0x00800000, 0x00c00000,
                                 0x01000000, 0x02000000, 0x03000000};
   size_t native_bytes = 0, exact_bytes = 0;
@@ -1458,6 +1479,29 @@ void ConvertRoundMatchesExactPath(bool production) {
         native_bytes += CompileWords({form.word}, true, false, native_code, native_words);
     }
     exact_bytes += CompileWords({form.word}, false, false, exact_code, exact_words);
+    // The ties-away forms run natively: the body holds more than the branch
+    // to the exact path that it holds without the switch.
+    if (!production && (!strncmp(form.name, "frinta", 6) || !strncmp(form.name, "fcvta", 5))) {
+      auto off = switches;
+      off.enable_native_ties_away = false;
+      uint64_t body[2] = {0, 0};
+      for (bool ties : {false, true}) {
+        TranslationDiagnostics diagnostics;
+        MachineCode code;
+        std::vector<uint32_t> words;
+        ScopedSwitches scoped(ties ? &switches : &off);
+        g_diagnostics = &diagnostics;
+        CompileWords({form.word}, true, false, code, words);
+        g_diagnostics = nullptr;
+        for (uint64_t bytes : diagnostics.bytes[static_cast<size_t>(CodeArea::kBody)])
+          body[ties] += bytes;
+      }
+      EXPECT_GT(body[1], body[0] + 16);
+      printf("NATIVE_TIES_AWAY %s body native=%llu exact=%llu\n",
+             form.name,
+             (unsigned long long)body[1],
+             (unsigned long long)body[0]);
+    }
     ScopedExecRegion native(&native_code), exact(&exact_code);
     g_rng = 0xC0417 ^ form.word ^ (production ? 0x1000 : 0);
     for (uint32_t fpcr : kFpcr) {
@@ -1863,14 +1907,16 @@ TEST(NativeFpTest, DisabledByDefaultAndKeyedSeparately) {
   EXPECT_FALSE(p.enable_native_fp_step);
   EXPECT_FALSE(p.enable_fast_estimate);
   EXPECT_FALSE(p.enable_native_fp_round);
+  EXPECT_FALSE(p.enable_native_ties_away);
   EXPECT_FALSE(p.enable_native_fp_fixed);
   EXPECT_FALSE(p.enable_native_ucvtf64);
   EXPECT_FALSE(p.enable_native_fp_vconvert);
   EXPECT_FALSE(p.enable_wide_hot_regions);
   // The second schema word keys the new exact conversion lowerings.
   bool round_keyed = false, fixed_keyed = false, ucvtf_keyed = false, vconvert_keyed = false,
-       wide_keyed = false;
+       wide_keyed = false, ties_keyed = false;
   for (auto member : kLiteCodegenOptions2) {
+    ties_keyed |= member == &LiteTranslateParams::enable_native_ties_away;
     vconvert_keyed |= member == &LiteTranslateParams::enable_native_fp_vconvert;
     wide_keyed |= member == &LiteTranslateParams::enable_wide_hot_regions;
     round_keyed |= member == &LiteTranslateParams::enable_native_fp_round;
@@ -1882,6 +1928,7 @@ TEST(NativeFpTest, DisabledByDefaultAndKeyedSeparately) {
   EXPECT_TRUE(ucvtf_keyed);
   EXPECT_TRUE(vconvert_keyed);
   EXPECT_TRUE(wide_keyed);
+  EXPECT_TRUE(ties_keyed);
   // The trampoline flag itself follows the process configuration (device
   // properties included) once any test initializes the runtime.
   EXPECT_FALSE(kChainedFpModeDefault);

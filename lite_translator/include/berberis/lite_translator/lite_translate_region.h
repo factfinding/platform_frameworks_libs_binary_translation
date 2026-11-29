@@ -197,7 +197,8 @@ struct LiteTranslateParams {
   // FRINTX as vfrint. LoongArch raises inexact where ARM's FRINT (other than
   // FRINTX) does not, so those run natively only once the guest's IXC is
   // already set (FPSR, or pending host Flags), where it cannot change.
-  // FRINTA (ties away) keeps the exact path. Exact.
+  // FRINTA (ties away) keeps the exact path unless enable_native_ties_away.
+  // Exact.
   bool enable_native_fp_round = false;
   // berberis.native_fp_fixed: fixed-point SCVTF/UCVTF (convert, then an exact
   // scaling by 2^-fbits) and FCVTZS/FCVTZU (exact scaling by 2^fbits, then
@@ -292,6 +293,12 @@ struct LiteTranslateParams {
   // Relies on generated code running only at guest PCs with the page offset
   // it was translated for.
   bool enable_pc_relative_addresses = false;
+  // berberis.native_ties_away: ARM's ties-away rounding (FRINTA with
+  // native_fp_round, FCVTAS and FCVTAU) as the truncation of
+  // x + copysign(0.5 - ulp/2, x) added in round-to-nearest. Like the other
+  // FRINT forms it runs natively only when the guest's IXC is set already and
+  // FPCR.RMode is RN; otherwise the exact path. Exact.
+  bool enable_native_ties_away = false;
   // Not serialized. Receives the [begin, end) guest ranges that were inlined;
   // the caller publishes them as code dependencies of the translation, so
   // invalidating them also invalidates it. Set only on the foreground JIT

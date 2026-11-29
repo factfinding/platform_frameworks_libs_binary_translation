@@ -200,16 +200,23 @@ bool NativeReciprocalShape(const Node& n, bool step, bool estimate) {
   return f.lanes == 1 || f.lanes * n.width == 128 || f.lanes * n.width == 64;
 }
 // Scalar conversions lowered by NativeConvert. ARM rounding 0..3 (N, P, M, Z)
-// maps to ftintrne/rp/rm/rz; ties-away (4), fixed-point, vector and unsigned
+// maps to ftintrne/rp/rm/rz, ties-away (4) to a biased ftintrz with
+// enable_native_ties_away (TiesAwayBias); fixed-point, vector and unsigned
 // results stay exact. UCVTF only for 32-bit sources (exact via int64).
 // Lanes of a full 128-bit vector, a 64-bit vector, or a scalar SIMD element.
 bool LaneShape(const FpDescriptor& f, unsigned width) {
   return f.lanes == 1 || f.lanes * width == 128 || f.lanes * width == 64;
 }
 // `fixed` (enable_native_fp_fixed) admits fixed-point forms, `ucvtf64`
-// (enable_native_ucvtf64) UCVTF from a 64-bit general register.
-bool NativeConvertShape(const Node& n, bool fixed = false, bool ucvtf64 = false) {
+// (enable_native_ucvtf64) UCVTF from a 64-bit general register, `ties_away`
+// (enable_native_ties_away) FCVTAS and FCVTAU.
+bool NativeConvertShape(const Node& n,
+                        bool fixed = false,
+                        bool ucvtf64 = false,
+                        bool ties_away = false) {
   const auto& f = n.fp;
+  // Truncation, also of the biased ties-away value.
+  const bool truncating = f.rounding == 3 || (ties_away && f.rounding == 4);
   if ((f.fractional && !fixed) || f.high || f.pair || f.reduction || f.indexed || f.conditional ||
       f.absolute || f.zero || f.negate_addend || (n.width != 32 && n.width != 64))
     return false;
@@ -219,11 +226,11 @@ bool NativeConvertShape(const Node& n, bool fixed = false, bool ucvtf64 = false)
         // To W/X: signed with ARM rounding 0..3; unsigned truncation for the
         // same-width forms provided by LSX (W from S, X from D).
         if (f.lanes != 1 || (f.int_width != 32 && f.int_width != 64)) return false;
-        return f.uns ? f.rounding == 3 && f.int_width == n.width : f.rounding <= 3;
+        return f.uns ? truncating && f.int_width == n.width : f.rounding <= 3 || truncating;
       }
       // SIMD forms keep the lane width; LSX has unsigned truncation only.
       return LaneShape(f, n.width) && f.int_width == n.width &&
-             (f.uns ? f.rounding == 3 : f.rounding <= 3);
+             (f.uns ? truncating : f.rounding <= 3 || truncating);
     case FpOperation::kFromInt:
       if (f.from_general)
         return f.lanes == 1 && !f.general && (f.int_width == 32 || f.int_width == 64) &&
@@ -237,13 +244,14 @@ bool NativeConvertShape(const Node& n, bool fixed = false, bool ucvtf64 = false)
   }
 }
 // FRINTN/P/M/Z/I/X lowered by NativeRound (enable_native_fp_round). FRINTA
-// has no LoongArch mode and stays exact.
-bool NativeRoundShape(const Node& n, bool enabled) {
+// has no LoongArch mode: with enable_native_ties_away too, it truncates the
+// biased value (TiesAwayBias); otherwise it stays exact.
+bool NativeRoundShape(const Node& n, bool enabled, bool ties_away = false) {
   const auto& f = n.fp;
   if (!enabled || f.operation != FpOperation::kRound || (n.width != 32 && n.width != 64) ||
-      f.rounding == 4 || f.absolute || f.zero || f.pair || f.general || f.from_general ||
-      f.reduction || f.conditional || f.indexed || f.negate_addend || f.high || f.fractional ||
-      f.uns)
+      (f.rounding == 4 && !ties_away) || f.absolute || f.zero || f.pair || f.general ||
+      f.from_general || f.reduction || f.conditional || f.indexed || f.negate_addend || f.high ||
+      f.fractional || f.uns)
     return false;
   return LaneShape(f, n.width);
 }
@@ -282,10 +290,11 @@ bool AllFloatNative(const Region& r, const LiteTranslateParams& p) {
   for (const auto& b : r.blocks)
     for (const auto& n : b.nodes)
       if (n.op == Op::kFloat && !NativeFloatShape(n) && !NativeCompareShape(n) &&
-          !NativeConvertShape(n, p.enable_native_fp_fixed, p.enable_native_ucvtf64) &&
+          !NativeConvertShape(
+              n, p.enable_native_fp_fixed, p.enable_native_ucvtf64, p.enable_native_ties_away) &&
           !NativePairShape(n) &&
           !NativeReciprocalShape(n, p.enable_native_fp_step, p.enable_fast_estimate) &&
-          !NativeRoundShape(n, p.enable_native_fp_round) &&
+          !NativeRoundShape(n, p.enable_native_fp_round, p.enable_native_ties_away) &&
           !NativeVectorConvertShape(n, p.enable_native_fp_vconvert))
         return false;
   return true;
@@ -4305,12 +4314,16 @@ class Emitter {
   // against the exact path by NativeFpTest. ftint saturates and returns 0 for
   // NaN exactly like ARM; Cause I/V match IXC/IOC.
   bool NativeConvert(const Node& n, A::Label* slow) {
-    if (!params_.enable_native_fp ||
-        !NativeConvertShape(n, params_.enable_native_fp_fixed, params_.enable_native_ucvtf64))
+    if (!params_.enable_native_fp || !NativeConvertShape(n,
+                                                         params_.enable_native_fp_fixed,
+                                                         params_.enable_native_ucvtf64,
+                                                         params_.enable_native_ties_away))
       return false;
     const auto& f = n.fp;
+    const bool ties_away = f.operation == FpOperation::kToInt && f.rounding == 4;
     BranchIfSpecialFpcr(n, slow);
     EnsureFpEnvironment(n.fpcr_in);
+    if (ties_away) TiesAwayGuards(n, slow);
     const bool status = plan_.locations[n.fpsr_out].has_value();
     const auto& output = plan_.locations[n.output];
     // Results stay in vr3 until FPSR is written: the GPR output, the FPSR
@@ -4319,6 +4332,8 @@ class Emitter {
     unsigned result_width = 0;  // FP/SIMD result width; 0 for a GPR integer result.
     const bool double_lanes = n.width == 64;
     static constexpr unsigned kMode[] = {3, 1, 0, 2};  // N, P, M, Z -> rne, rp, rm, rz
+    // Ties-away truncates the biased value.
+    const unsigned mode = kMode[f.rounding < 4 ? f.rounding : 3];
     const bool simd = (f.operation == FpOperation::kToInt && !f.general) ||
                       (f.operation == FpOperation::kFromInt && !f.from_general);
     const bool half_vector = simd && f.lanes > 1 && f.lanes * n.width == 64;
@@ -4393,9 +4408,11 @@ class Emitter {
           as_.VsetnezV(0, A::vr1);
           as_.Movcf2gr(A::t0, 0);
           as_.Bnez(A::t0, *slow);
+          if (ties_away) in = TiesAwayBias(in, !double_lanes, false);
           as_.VftintrzUnsigned(double_lanes, d, in);
         } else {
-          as_.VftintRounded(kMode[f.rounding], double_lanes, d, in);
+          if (ties_away) in = TiesAwayBias(in, !double_lanes, false);
+          as_.VftintRounded(mode, double_lanes, d, in);
         }
       } else {
         if (f.uns)
@@ -4419,9 +4436,12 @@ class Emitter {
         // Convert only the scalar element; other lanes would raise flags.
         as_.VbsllV(A::vr0, in, 16 - n.width / 8);
         as_.VbsrlV(A::vr0, A::vr0, 16 - n.width / 8);
-        as_.VftintrzUnsigned(double_lanes, d, A::vr0);
+        in = ties_away ? TiesAwayBias(A::vr0, !double_lanes, false) : A::vr0;
+        as_.VftintrzUnsigned(double_lanes, d, in);
       } else {
-        as_.FtintRounded(kMode[f.rounding], f.int_width == 64, double_lanes, d, in);
+        // A scalar addition: the other lanes are not cleared.
+        if (ties_away) in = TiesAwayBias(in, !double_lanes, true);
+        as_.FtintRounded(mode, f.int_width == 64, double_lanes, d, in);
       }
     } else if (f.operation == FpOperation::kFromInt) {
       // from_general operands are W/X values lifted into a V128 value.
@@ -4920,6 +4940,56 @@ class Emitter {
     NativeFloatResult(n, d, vector, half_vector, false);
     return true;
   }
+  // The exact path unless the guest's IXC is set: in the FPSR value, or,
+  // with lazy or deferred Flags, pending in host Flags (both are guest
+  // exceptions there). IXC is sticky, so one more inexact cannot change it.
+  void BranchUnlessInexactKnown(const Node& n, A::Label* slow) {
+    auto* inexact_known = as_.MakeLabel();
+    const R fpsr = Input(n.fpsr_in, A::t0);
+    as_.Andi(A::t0, fpsr, 0x10);  // IXC
+    if (lazy_fpsr_ || deferred_fpsr_) {
+      as_.Bnez(A::t0, *inexact_known);
+      as_.Movfcsr2gr(A::t0);
+      as_.BstrpickD(A::t0, A::t0, 16, 16);  // Host Flag I
+    }
+    as_.Beqz(A::t0, *slow);
+    as_.Bind(inexact_known);
+  }
+  // The exact path unless FPCR.RMode is RN, in which host FCSR then rounds.
+  void BranchUnlessRoundToNearest(const Node& n, A::Label* slow) {
+    const R control = Input(n.fpcr_in, A::t0);
+    as_.BstrpickD(A::t0, control, 23, 22);
+    as_.Bnez(A::t0, *slow);
+  }
+  // enable_native_ties_away, before FCVTAS/FCVTAU: see TiesAwayBias.
+  void TiesAwayGuards(const Node& n, A::Label* slow) {
+    BranchUnlessRoundToNearest(n, slow);
+    BranchUnlessInexactKnown(n, slow);
+  }
+  // enable_native_ties_away: ARM's ties-away rounding (FRINTA, FCVTAS,
+  // FCVTAU) has no LoongArch mode. Truncating x + copysign(c, x), with c the
+  // largest value below 0.5 (0x3fdfffffffffffff, or 0x3effffff for single)
+  // and the sum rounded to nearest even, rounds every finite x to the nearest
+  // integer with ties away from zero. A tie k + 0.5 sums to k + 1 - (0.5 - c),
+  // which rounds to k + 1 (exactly halfway below 1, where 1 is even; nearer
+  // above), and a value below a tie stays below k + 1. Integers, values
+  // without a fraction, infinities and zeros keep their value and sign; a
+  // NaN is quieted with IOC for sNaN, as ARM's. The sum also raises IXC where
+  // ARM need not, so the callers require IXC to be set already and RMode RN
+  // (BranchUnlessInexactKnown, BranchUnlessRoundToNearest). Returns vr2;
+  // `scalar` adds the low element only (the other lanes are not cleared).
+  V TiesAwayBias(V in, bool single, bool scalar) {
+    single ? as_.VsrliW(A::vr2, in, 31) : as_.VsrliD(A::vr2, in, 63);
+    single ? as_.VslliW(A::vr2, A::vr2, 31) : as_.VslliD(A::vr2, A::vr2, 63);
+    as_.LiOptimized(A::t0, single ? 0x3effffffu : 0x3fdfffffffffffffull);
+    single ? as_.Vreplgr2vrW(A::vr1, A::t0) : as_.Vreplgr2vrD(A::vr1, A::t0);
+    as_.VorV(A::vr2, A::vr2, A::vr1);
+    if (scalar)
+      single ? as_.FaddS(A::vr2, in, A::vr2) : as_.FaddD(A::vr2, in, A::vr2);
+    else
+      single ? as_.VfaddS(A::vr2, in, A::vr2) : as_.VfaddD(A::vr2, in, A::vr2);
+    return A::vr2;
+  }
   // enable_native_fp_round: FRINTN/P/M/Z (vfrintr{ne,p,m,z}), FRINTI and
   // FRINTX (vfrint in the guest mode, which host FCSR holds here). The values
   // and IOC (sNaN) match ARM, but LoongArch also raises inexact, which only
@@ -4929,26 +4999,18 @@ class Emitter {
   // IXC is sticky, so one more inexact cannot change it; otherwise the exact
   // path runs.
   bool NativeRound(const Node& n, A::Label* slow) {
-    if (!params_.enable_native_fp || !NativeRoundShape(n, params_.enable_native_fp_round))
+    if (!params_.enable_native_fp ||
+        !NativeRoundShape(n, params_.enable_native_fp_round, params_.enable_native_ties_away))
       return false;
     const auto& f = n.fp;
     const bool single = n.width == 32;
     const bool vector = f.lanes > 1;
     const bool half_vector = vector && f.lanes * n.width == 64;
     BranchIfSpecialFpcr(n, slow);
+    // FRINTA: the IXC test below covers the bias as well.
+    if (f.rounding == 4) BranchUnlessRoundToNearest(n, slow);
     EnsureFpEnvironment(n.fpcr_in);
-    if (!f.exact) {
-      auto* inexact_known = as_.MakeLabel();
-      const R fpsr = Input(n.fpsr_in, A::t0);
-      as_.Andi(A::t0, fpsr, 0x10);  // IXC
-      if (lazy_fpsr_ || deferred_fpsr_) {
-        as_.Bnez(A::t0, *inexact_known);
-        as_.Movfcsr2gr(A::t0);
-        as_.BstrpickD(A::t0, A::t0, 16, 16);  // Host Flag I
-      }
-      as_.Beqz(A::t0, *slow);
-      as_.Bind(inexact_known);
-    }
+    if (!f.exact) BranchUnlessInexactKnown(n, slow);
     V in = VectorInput(n.inputs[0], A::vr0);
     if (!vector || half_vector) {
       // Ignored lanes become +0, which rounds without exceptions.
@@ -4959,6 +5021,14 @@ class Emitter {
     }
     const V d = vector && !half_vector ? VectorResult(n.output, A::vr3) : A::vr3;
     switch (f.rounding) {
+      case 4:
+        // Ignored lanes become c, which truncates to +0.
+        in = TiesAwayBias(in, single, false);
+        // Non-lazy FPSR: Cause holds the latest instruction's exceptions only,
+        // and an sNaN's IOC comes from the addition (merged below).
+        if (!lazy_fpsr_ && plan_.locations[n.fpsr_out]) as_.Movfcsr2gr(A::t1);
+        single ? as_.VfrintrzS(d, in) : as_.VfrintrzD(d, in);
+        break;
       case 0:
         single ? as_.VfrintrneS(d, in) : as_.VfrintrneD(d, in);
         break;
@@ -4975,7 +5045,14 @@ class Emitter {
         single ? as_.VfrintS(d, in) : as_.VfrintD(d, in);
         break;
     }
-    if (!lazy_fpsr_ && plan_.locations[n.fpsr_out]) as_.Movfcsr2gr(A::t1);
+    if (!lazy_fpsr_ && plan_.locations[n.fpsr_out]) {
+      if (f.rounding == 4) {
+        as_.Movfcsr2gr(A::t0);
+        as_.Or(A::t1, A::t1, A::t0);
+      } else {
+        as_.Movfcsr2gr(A::t1);
+      }
+    }
     NativeFloatResult(n, d, vector, half_vector, false);
     return true;
   }
