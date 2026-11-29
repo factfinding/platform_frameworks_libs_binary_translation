@@ -256,9 +256,12 @@ bool Analyze(const Region& r, const OptimizationOptions& options, OptimizationSt
   a.facts.resize(r.values.size());
   a.reachable.resize(r.blocks.size());
   a.edges.resize(r.blocks.size());
-  a.reachable[0] = true;
-  for (BlockId b = 0; b < r.entry_count; ++b)
+  // Every entry block: a function-level unit's further entries reach
+  // blocks that its first entry may not.
+  for (BlockId b = 0; b < r.entry_count; ++b) {
+    a.reachable[b] = true;
     for (auto v : r.blocks[b].parameters) a.facts[v] = Fact::Any();
+  }
   bool changed = true;
   auto merge = [&](ValueId id, Fact fact) {
     auto next = Join(a.facts[id], fact);
@@ -472,9 +475,12 @@ bool EdgeExpressions(Region& r, const Analysis& a, const OptimizationOptions& op
 // effect chains AND every recovery snapshot. Do not leave tombstone values.
 void Compact(Region& r, bool remove_dead, bool prune_blocks, OptimizationStats& stats) {
   std::vector<bool> reachable(r.blocks.size(), !prune_blocks);
-  reachable[0] = true;
+  std::vector<BlockId> todo;
+  for (BlockId b = 0; b < r.entry_count; ++b) {
+    reachable[b] = true;
+    todo.push_back(b);
+  }
   if (prune_blocks) {
-    std::vector<BlockId> todo{0};
     for (size_t i = 0; i < todo.size(); ++i)
       for (const auto& edge : r.blocks[todo[i]].successors)
         if (edge.target != kInvalid && !reachable[edge.target]) {

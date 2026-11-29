@@ -6413,7 +6413,16 @@ std::tuple<bool, GuestAddr> TryUnifiedNative(GuestAddr start,
   TranslationStageTimer allocate(p.metrics ? &p.metrics->optimize_ns : nullptr);
   // The optimizer is transactional. A rejected/budget-limited attempt leaves
   // the verified baseline region available for ordinary native generation.
-  if (p.enable_region_optimization) opt::OptimizeRegion(*built.region);
+  if (p.enable_region_optimization) {
+    // A function-level unit is compiled ahead of time, and can be a hundred
+    // times larger than a hot region: a budget to match.
+    opt::OptimizationOptions options;
+    if (unit) {
+      options.max_visits = 50'000'000;
+      options.max_values = 1u << 22;
+    }
+    opt::OptimizeRegion(*built.region, options);
+  }
   // Transactional like the optimizer: a rejected attempt keeps the region.
   if (p.enable_sink_pure_nodes) opt::SinkPureNodes(*built.region);
   // pc_relative_addresses: Machine IR lowers addresses on its own.

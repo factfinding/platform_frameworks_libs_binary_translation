@@ -137,6 +137,37 @@ TEST(UnifiedIRTest, OptimizationRejectsBudgetAndMalformedInputWithoutMutation) {
   EXPECT_FALSE(stats.rejection.empty());
   EXPECT_EQ(b.region->blocks[1].nodes[0].output, kInvalid);
 }
+// A function-level unit has further entries (BuildArm64Region `entries`).
+// Blocks reached only from one of them stay reachable: the optimizer keeps
+// and analyzes them, and every entry computes what it did before.
+TEST(UnifiedIRTest, OptimizationKeepsEveryEntry) {
+  // add x3,x1,x2; b +16; entry: add x3,x1,x1; mov w6,#0x21fb;
+  // movk w6,#0x3fe9,lsl #16; add x4,x3,x2; add x5,x3,x2
+  const std::array<uint32_t, 7> words{
+      0x8b020023, 0x14000004, 0x8b010023, 0x52843f66, 0x72a7fd26, 0x8b020064, 0x8b020065};
+  const uint64_t begin = 0x4000;
+  const std::array<uint64_t, 1> entries{begin + 8};
+  auto b = BuildArm64Region(words, begin, words.size(), {}, entries);
+  ASSERT_TRUE(b.region);
+  ASSERT_EQ(b.region->entry_count, 2u);
+  auto optimized = *b.region;
+  OptimizationStats stats;
+  ASSERT_TRUE(OptimizeRegion(optimized, {}, &stats)) << stats.rejection;
+  EXPECT_EQ(optimized.entry_count, 2u);
+  EXPECT_GT(stats.folded + stats.expressions + stats.edge_expressions, 0u);
+  uint64_t seed = 0x5eed;
+  for (unsigned entry = 0; entry < 2; ++entry)
+    for (unsigned trial = 0; trial < 64; ++trial) {
+      SCOPED_TRACE(testing::Message() << "entry " << entry << " trial " << trial);
+      GuestState state;
+      for (unsigned i = 0; i < 31; ++i) state.slots[i].low = Random(seed);
+      auto before = state, after = state;
+      BoundedMemory memory;
+      ASSERT_EQ(Execute(*b.region, before, memory, 10000, entry).status, ExecuteStatus::kExit);
+      ASSERT_EQ(Execute(optimized, after, memory, 10000, entry).status, ExecuteStatus::kExit);
+      EXPECT_TRUE(before == after);
+    }
+}
 TEST(UnifiedIRTest, CrossBlockExpressionRequiresEveryIncomingValue) {
   for (bool changed : {false, true}) {
     const std::array<uint32_t, 4> words{0x8b020023, 0xb400004a, changed ? 0xcb020023u : 0x8b020023u,
