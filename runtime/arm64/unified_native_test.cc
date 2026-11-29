@@ -25,6 +25,7 @@
 #include <cstring>
 #include <ctime>
 #include <optional>
+#include <span>
 #include <thread>
 #include <tuple>
 #include <vector>
@@ -86,7 +87,13 @@ std::optional<bool> g_lazy_flags;
 // berberis.lazy_fp_upper under test, set by a test: with native FP and direct
 // FP memory accesses, which it needs.
 std::optional<bool> g_lazy_fp_upper;
-void Compile(const std::vector<uint32_t>& words,
+// berberis.pc_relative_addresses under test: BERBERIS_TEST_PC_RELATIVE_ADDRESSES,
+// unless a test sets it.
+std::optional<bool> g_pc_relative_addresses;
+bool TestPcRelativeAddresses() {
+  return g_pc_relative_addresses.value_or(getenv("BERBERIS_TEST_PC_RELATIVE_ADDRESSES") != nullptr);
+}
+void Compile(std::span<const uint32_t> words,
              MachineCode& code,
              TranslationMetrics& m,
              bool lbt = true,
@@ -112,6 +119,7 @@ void Compile(const std::vector<uint32_t>& words,
     p.enable_fp_memory_direct = true;
     p.enable_lazy_fp_upper = *g_lazy_fp_upper;
   }
+  p.enable_pc_relative_addresses = TestPcRelativeAddresses();
   p.allow_dispatch = false;
   p.enable_integer_ir = true;
   p.enable_unified_native = true;
@@ -136,7 +144,7 @@ void Compile(const std::vector<uint32_t>& words,
   ASSERT_EQ(end, p.end_pc);
   ASSERT_EQ(m.unified_native_regions, 1u);
 }
-void ExecuteNative(HostCodeAddr code, const std::vector<uint32_t>& words, ThreadState& state) {
+void ExecuteNative(HostCodeAddr code, std::span<const uint32_t> words, ThreadState& state) {
   state.cpu.insn_addr = ToGuestAddr(words.data());
   SetResidence(state, kOutsideGeneratedCode);
   berberis_RunGeneratedCode(&state, AsHostCode(code));
@@ -1443,10 +1451,15 @@ TEST(UnifiedNativeTest, UnaryBitOperationsAndPcAddresses) {
       ScopedExecRegion exec(&code);
       // Execute the same generated code with a guest root on a different page
       // and page offset. ADRP must derive its page from the current guest PC.
+      // With pc_relative_addresses, generated code runs only at the page
+      // offset it was translated for (as AOT units and persistent JIT records
+      // do), and the page comes from that offset.
       void* relocated =
           mmap(nullptr, 8192, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
       ASSERT_NE(relocated, MAP_FAILED);
-      auto* guest = reinterpret_cast<uint32_t*>(static_cast<char*>(relocated) + 4076);
+      const size_t page_offset =
+          TestPcRelativeAddresses() ? ToGuestAddr(words.data()) & 4095 : 4076;
+      auto* guest = reinterpret_cast<uint32_t*>(static_cast<char*>(relocated) + page_offset);
       std::copy(words.begin(), words.end(), guest);
       ThreadState actual{}, expected{};
       actual.cpu.insn_addr = ToGuestAddr(guest);
@@ -2770,6 +2783,351 @@ TEST(UnifiedNativeTest, PairMemoryAndLiteralLoadsMatchIndependentInterpreter) {
     }
   for (uint32_t invalid : {0x68400440u, 0x69400040u, 0xa9c00840u, 0xe9400440u})
     EXPECT_FALSE(opt::SupportsArm64(invalid, 0x4000));
+}
+// berberis.pc_relative_addresses: A64 encodings for code placed next to its
+// data, and the programs of the tests below.
+namespace pc_relative {
+uint32_t Adrp(unsigned rd, uint64_t pc, uint64_t target) {
+  const auto pages = uint32_t(int64_t(target >> 12) - int64_t(pc >> 12));
+  return 0x90000000u | ((pages & 3) << 29) | (((pages >> 2) & 0x7ffff) << 5) | rd;
+}
+uint32_t Adr(unsigned rd, uint64_t pc, uint64_t target) {
+  const auto delta = uint32_t(target - pc);
+  return 0x10000000u | ((delta & 3) << 29) | (((delta >> 2) & 0x7ffff) << 5) | rd;
+}
+// LDR (literal), with the opc and V bits of `base`: W 0x18000000, X
+// 0x58000000, SW 0x98000000, S 0x1c000000, D 0x5c000000, Q 0x9c000000.
+uint32_t Literal(uint32_t base, unsigned rt, uint64_t pc, uint64_t target) {
+  return base | (((uint32_t(target - pc) >> 2) & 0x7ffff) << 5) | rt;
+}
+// LDR/STR (unsigned offset): the byte offset, a multiple of 1 << scale.
+uint32_t Unsigned(uint32_t base, unsigned scale, unsigned rt, unsigned rn, uint64_t offset) {
+  EXPECT_EQ(offset % (uint64_t{1} << scale), 0u);
+  EXPECT_LT(offset >> scale, 4096u);
+  return base | uint32_t((offset >> scale) << 10) | (rn << 5) | rt;
+}
+// LDUR/STUR (0xf8400000), post-index (0xf8400400) and pre-index (0xf8400c00).
+uint32_t Unscaled(uint32_t base, unsigned rt, unsigned rn, int64_t offset) {
+  return base | ((uint32_t(offset) & 0x1ff) << 12) | (rn << 5) | rt;
+}
+uint32_t Pair(uint32_t base,
+              unsigned scale,
+              unsigned rt,
+              unsigned rt2,
+              unsigned rn,
+              int64_t offset) {
+  return base | ((uint32_t(offset >> scale) & 127) << 15) | (rt2 << 10) | (rn << 5) | rt;
+}
+uint32_t AddImmediate(unsigned rd, unsigned rn, unsigned imm) {
+  return 0x91000000u | (imm << 10) | (rn << 5) | rd;
+}
+uint32_t SubImmediate(unsigned rd, unsigned rn, unsigned imm) {
+  return 0xd1000000u | (imm << 10) | (rn << 5) | rd;
+}
+uint32_t AddRegister(unsigned rd, unsigned rn, unsigned rm) {
+  return 0x8b000000u | (rm << 16) | (rn << 5) | rd;
+}
+uint64_t Low(uint64_t address) {
+  return address & 4095;
+}
+struct Builder {
+  uint64_t start;
+  std::vector<uint32_t> words;
+  uint64_t at() const { return start + 4 * words.size(); }
+  void operator()(uint32_t word) { words.push_back(word); }
+};
+// Code at `code`, data at t[0..3], `bad` a PROT_NONE page. Programs 0-4 run
+// to their end; 5-7 fault.
+constexpr unsigned kPrograms = 5, kFaultPrograms = 3;
+std::vector<uint32_t> Program(unsigned which,
+                              uint64_t code,
+                              const std::array<uint64_t, 4>& t,
+                              uint64_t bad) {
+  Builder b{code, {}};
+  switch (which) {
+    case 0:  // Integer loads: GOT-style, every size, far, step and negative offsets.
+      b(Adrp(8, b.at(), t[0]));
+      b(Unsigned(0xf9400000, 3, 8, 8, Low(t[0])));  // ldr x8, [x8, #lo]
+      b(Adrp(9, b.at(), t[2]));
+      b(Unsigned(0xb9400000, 2, 10, 9, Low(t[2])));      // ldr w10
+      b(Unsigned(0xb9800000, 2, 11, 9, Low(t[2]) + 4));  // ldrsw x11
+      b(Unsigned(0x39400000, 0, 12, 9, Low(t[2]) + 1));  // ldrb w12
+      b(Unsigned(0x39800000, 0, 13, 9, Low(t[2]) + 2));  // ldrsb x13
+      b(Unsigned(0x79400000, 1, 14, 9, Low(t[2]) + 6));  // ldrh w14
+      b(Unsigned(0x79800000, 1, 15, 9, Low(t[2]) + 8));  // ldrsh x15
+      b(Adrp(16, b.at(), t[3]));
+      b(Unsigned(0xf9400000, 3, 17, 16, Low(t[3])));  // ldr x17, [x16, #4080]
+      b(Unscaled(0xf8400000, 19, 16, -8));            // ldur x19, [x16, #-8]
+      b(Unsigned(0xf9400000, 3, 20, 9, 0x1ff8));      // ldr x20, [x9, #8184]
+      b(AddRegister(21, 8, 10));
+      b(AddRegister(21, 21, 17));
+      break;
+    case 1:  // ADRP + ADD/SUB, stores, writeback.
+      b(Adrp(0, b.at(), t[1]));
+      b(AddImmediate(0, 0, Low(t[1])));
+      b(Unsigned(0xf9000000, 3, 1, 0, 0));   // str x1, [x0]
+      b(Unsigned(0xb9000000, 2, 2, 0, 8));   // str w2, [x0, #8]
+      b(Unsigned(0x39000000, 0, 3, 0, 13));  // strb w3, [x0, #13]
+      b(Unsigned(0x79000000, 1, 4, 0, 14));  // strh w4, [x0, #14]
+      b(Adrp(5, b.at(), t[1]));
+      b(SubImmediate(6, 5, 16));
+      b(Unsigned(0xf9000000, 3, 7, 6, 24));  // str x7, [x6, #24]
+      b(Adrp(9, b.at(), t[2]));
+      b(Unscaled(0xf8400400, 10, 9, 8));  // ldr x10, [x9], #8
+      b(Unscaled(0xf8400c00, 11, 9, 8));  // ldr x11, [x9, #8]!
+      b(Adr(12, b.at(), t[0]));
+      b(Unsigned(0xf9400000, 3, 13, 12, 8));  // ldr x13, [x12, #8]
+      b(AddRegister(14, 0, 6));
+      break;
+    case 2:  // FP and vector loads and stores, pairs.
+      b(Adrp(8, b.at(), t[2]));
+      b(Unsigned(0xfd400000, 3, 0, 8, Low(t[2])));       // ldr d0
+      b(Unsigned(0xbd400000, 2, 1, 8, Low(t[2]) + 8));   // ldr s1
+      b(Unsigned(0x3dc00000, 4, 2, 8, Low(t[2]) + 16));  // ldr q2
+      b(AddImmediate(9, 8, Low(t[2])));
+      b(Pair(0xa9400000, 3, 3, 4, 9, 32));                 // ldp x3, x4, [x9, #32]
+      b(Pair(0xad400000, 4, 5, 6, 9, 48));                 // ldp q5, q6, [x9, #48]
+      b(Pair(0x6d400000, 3, 7, 16, 9, -16));               // ldp d7, d16, [x9, #-16]
+      b(0x1e602811);                                       // fadd d17, d0, d0
+      b(0x1e212832);                                       // fadd s18, s1, s1
+      b(Unsigned(0xfd000000, 3, 17, 8, Low(t[2]) + 96));   // str d17
+      b(Unsigned(0xbd000000, 2, 18, 8, Low(t[2]) + 104));  // str s18
+      b(Unsigned(0x3d800000, 4, 2, 8, Low(t[2]) + 112));   // str q2
+      b(Pair(0xa9000000, 3, 3, 4, 9, 128));                // stp x3, x4, [x9, #128]
+      b(Pair(0xad000000, 4, 5, 6, 9, 160));                // stp q5, q6, [x9, #160]
+      b(Adrp(10, b.at(), t[3]));
+      b(Unsigned(0x3d800000, 4, 5, 10, Low(t[3])));   // str q5, [x10, #4080]
+      b(Unsigned(0x3dc00000, 4, 19, 10, Low(t[3])));  // ldr q19, [x10, #4080]
+      break;
+    case 3:                                          // LDR (literal) of every kind, ADR.
+      b(Literal(0x58000000, 0, b.at(), t[0]));       // ldr x0
+      b(Literal(0x18000000, 1, b.at(), t[0] + 8));   // ldr w1
+      b(Literal(0x98000000, 2, b.at(), t[0] + 12));  // ldrsw x2
+      b(Literal(0x1c000000, 3, b.at(), t[1]));       // ldr s3
+      b(Literal(0x5c000000, 4, b.at(), t[1] + 8));   // ldr d4
+      b(Literal(0x9c000000, 5, b.at(), t[2]));       // ldr q5
+      b(Adr(6, b.at(), t[3]));
+      b(Unsigned(0xf9400000, 3, 7, 6, 8));  // ldr x7, [x6, #8]
+      b(0xd503201f);
+      break;
+    case 4: {  // ADRP in a loop and before a join.
+      const uint64_t loop = b.at();
+      b(Adrp(8, b.at(), t[0]));
+      b(Unsigned(0xf9400000, 3, 10, 8, Low(t[0])));
+      b(AddRegister(9, 9, 10));
+      b(Adrp(11, b.at(), t[1]));
+      b(Unsigned(0xf9000000, 3, 9, 11, Low(t[1])));  // str x9, [x11, #lo]
+      b(0xf1000421);                                 // subs x1, x1, #1
+      b(0x54000001 | ((uint32_t(int64_t(loop - b.at()) >> 2) & 0x7ffff) << 5));  // b.ne loop
+      b(Adrp(12, b.at(), t[2]));
+      b(0xb4000000 | (2 << 5) | 9);  // cbz x9, +8
+      b(Unsigned(0xf9400000, 3, 13, 12, Low(t[2])));
+      b(AddImmediate(14, 12, 1));
+      break;
+    }
+    case 5:  // A load through the ADRP base faults.
+      b(Adrp(8, b.at(), bad));
+      b(AddImmediate(9, 9, 1));
+      b(Unsigned(0xf9400000, 3, 10, 8, Low(bad) + 8));
+      b(AddImmediate(11, 8, 1));
+      break;
+    case 6:  // A store faults after a PC-relative store.
+      b(Adrp(3, b.at(), t[0]));
+      b(Unsigned(0xf9000000, 3, 4, 3, Low(t[0])));
+      b(Adrp(5, b.at(), bad));
+      b(Unsigned(0xf9000000, 3, 6, 5, Low(bad) + 16));
+      b(AddImmediate(7, 5, 2));
+      break;
+    case 7:  // A literal load faults.
+      b(AddImmediate(2, 2, 5));
+      b(Literal(0x5c000000, 4, b.at(), bad + 8));
+      b(AddImmediate(3, 2, 1));
+      break;
+  }
+  return b.words;
+}
+// Code and data in one mapping: data pages from 0x2000, the code within
+// the first 4 KiB, and a PROT_NONE page after the data.
+struct Area {
+  Area() {
+    const size_t page = getpagesize();
+    rw = (0x8000 + page - 1) / page * page;
+    base = static_cast<uint8_t*>(
+        mmap(nullptr, rw + page, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0));
+    EXPECT_NE(base, MAP_FAILED);
+    EXPECT_EQ(mprotect(base + rw, page, PROT_NONE), 0);
+    for (size_t i = 0x2000; i < rw; ++i) base[i] = uint8_t(i * 37 + (i >> 8) * 11 + 0x5b);
+    pattern.assign(base + 0x2000, base + rw);
+    const uint64_t b = ToGuestAddr(base);
+    targets = {b + 0x2010, b + 0x27f8, b + 0x3d40, b + 0x4ff0};
+    bad = b + rw;
+  }
+  ~Area() { munmap(base, rw + getpagesize()); }
+  void Reset() { memcpy(base + 0x2000, pattern.data(), pattern.size()); }
+  std::vector<uint8_t> Data() const { return {base + 0x2000, base + rw}; }
+  std::span<const uint32_t> Place(const std::vector<uint32_t>& words, size_t offset) {
+    memcpy(base + offset, words.data(), words.size() * 4);
+    return {reinterpret_cast<const uint32_t*>(base + offset), words.size()};
+  }
+  uint8_t* base;
+  size_t rw;
+  std::vector<uint8_t> pattern;
+  std::array<uint64_t, 4> targets;
+  uint64_t bad;
+};
+void InitialState(ThreadState& state) {
+  for (unsigned r = 0; r < 31; ++r) state.cpu.x[r] = 0x1000 + 3 * r;
+  state.cpu.x[1] = 3;
+  state.cpu.flags = 9;
+  for (unsigned v = 0; v < 32; ++v)
+    state.cpu.v[v] = (__uint128_t{0x4010203040506070u + v} << 64) | (0x3ff0000000000000u + v);
+}
+}  // namespace pc_relative
+// berberis.pc_relative_addresses: ADRP pages computed at translation time,
+// constant additions folded into PC-relative values, and loads and stores
+// addressed from s7 or another PC-relative value, at several page offsets of
+// the code and the data. Matches the interpreter, with less code.
+TEST(UnifiedNativeTest, PcRelativeAddressesMatchInterpreter) {
+  using namespace pc_relative;
+  Area area;
+  for (size_t offset : {size_t{0}, size_t{0x7f8}, size_t{0xe00}})
+    for (unsigned which = 0; which < kPrograms; ++which) {
+      SCOPED_TRACE(testing::Message() << "offset " << offset << " program " << which);
+      const uint64_t code = ToGuestAddr(area.base + offset);
+      const auto words = area.Place(Program(which, code, area.targets, area.bad), offset);
+      const uint64_t end = code + words.size() * 4;
+      area.Reset();
+      ThreadState expected{};
+      InitialState(expected);
+      expected.cpu.insn_addr = code;
+      for (unsigned steps = 0; expected.cpu.insn_addr != end && steps < 1000; ++steps)
+        InterpretInsn(&expected);
+      ASSERT_EQ(expected.cpu.insn_addr, end);
+      const auto expected_data = area.Data();
+      uint32_t sizes[2];
+      for (bool pc_relative : {false, true}) {
+        SCOPED_TRACE(pc_relative);
+        g_pc_relative_addresses = pc_relative;
+        MachineCode machine;
+        TranslationMetrics m;
+        Compile(words, machine, m);
+        sizes[pc_relative] = machine.install_size();
+        ScopedExecRegion exec(&machine);
+        area.Reset();
+        ThreadState actual{};
+        InitialState(actual);
+        ExecuteNative(exec.GetHostCodeAddr(), words, actual);
+        Compare(actual.cpu, expected.cpu);
+        EXPECT_TRUE(area.Data() == expected_data);
+      }
+      g_pc_relative_addresses.reset();
+      EXPECT_LT(sizes[1], sizes[0]);
+      printf("PC_RELATIVE_SIZE offset=%#zx program=%u bytes %u -> %u\n",
+             offset,
+             which,
+             sizes[0],
+             sizes[1]);
+    }
+}
+// A fault at a PC-relative access, or after one: stub and table recovery
+// give the guest state of the code without the switch, including ADRP values
+// that only the fault's snapshot needs and a store before the fault.
+TEST(UnifiedNativeTest, PcRelativeAddressesRecover) {
+  using namespace pc_relative;
+  Area area;
+  struct sigaction action{}, previous{};
+  action.sa_sigaction = Fault;
+  action.sa_flags = SA_SIGINFO;
+  sigemptyset(&action.sa_mask);
+  ASSERT_EQ(sigaction(SIGSEGV, &action, &previous), 0);
+  for (unsigned which = kPrograms; which < kPrograms + kFaultPrograms; ++which) {
+    SCOPED_TRACE(which);
+    const uint64_t code = ToGuestAddr(area.base + 0x100);
+    const auto words = area.Place(Program(which, code, area.targets, area.bad), 0x100);
+    std::vector<CPUState> results;
+    std::vector<std::vector<uint8_t>> data;
+    for (bool pc_relative : {false, true})
+      for (bool table : {false, true}) {
+        g_pc_relative_addresses = pc_relative;
+        g_data_recovery = table;
+        MachineCode machine;
+        TranslationMetrics m;
+        Compile(words, machine, m);
+        auto installed = GetDefaultCodePoolInstance()->Add(&machine);
+        ASSERT_NE(installed, kNullHostCodeAddr);
+        area.Reset();
+        ThreadState state{};
+        InitialState(state);
+        active = &state;
+        fault_seen = 0;
+        ExecuteNative(installed, words, state);
+        EXPECT_EQ(fault_seen, 1);
+        results.push_back(state.cpu);
+        data.push_back(area.Data());
+      }
+    g_pc_relative_addresses.reset();
+    g_data_recovery.reset();
+    const uint64_t page = area.bad & ~uint64_t{4095};
+    if (which == 5) {
+      EXPECT_EQ(results[0].insn_addr, code + 8);
+      EXPECT_EQ(results[0].x[8], page);
+      EXPECT_EQ(results[0].x[9], 0x1000u + 3 * 9 + 1);
+    } else if (which == 6) {
+      EXPECT_EQ(results[0].insn_addr, code + 12);
+      EXPECT_EQ(results[0].x[3], area.targets[0] & ~uint64_t{4095});
+      EXPECT_EQ(results[0].x[5], page);
+      EXPECT_TRUE(data[0] != area.pattern);
+    } else {
+      EXPECT_EQ(results[0].insn_addr, code + 4);
+      EXPECT_EQ(results[0].x[2], 0x1000u + 3 * 2 + 5);
+    }
+    for (unsigned i = 1; i < results.size(); ++i) {
+      SCOPED_TRACE(i);
+      Compare(results[0], results[i]);
+      EXPECT_TRUE(data[i] == data[0]);
+    }
+  }
+  ASSERT_EQ(sigaction(SIGSEGV, &previous, nullptr), 0);
+  active = nullptr;
+}
+// opt::FoldPcRelativeAddresses changes no value: the IR reference gives the
+// same state and memory before and after (FP programs are not executable
+// there).
+TEST(UnifiedNativeTest, FoldPcRelativeAddressesKeepsEveryValue) {
+  using namespace pc_relative;
+  Area area;
+  for (unsigned which : {0u, 1u, 3u, 4u}) {
+    SCOPED_TRACE(which);
+    const uint64_t code = ToGuestAddr(area.base + 0x7f8);
+    const auto words = area.Place(Program(which, code, area.targets, area.bad), 0x7f8);
+    auto built = opt::BuildArm64Region(words, code);
+    ASSERT_TRUE(built.region);
+    opt::Region folded = *built.region;
+    EXPECT_GT(opt::FoldPcRelativeAddresses(folded), 0u);
+    EXPECT_FALSE(opt::Verify(folded));
+    std::vector<opt::GuestState> states;
+    std::vector<std::vector<uint8_t>> data;
+    for (const opt::Region* region : {&*built.region, &folded}) {
+      ThreadState initial{};
+      InitialState(initial);
+      opt::GuestState state;
+      for (unsigned i = 0; i < 31; ++i) state.slots[i].low = initial.cpu.x[i];
+      for (unsigned r = 0; r < 32; ++r)
+        state.slots[32 + r] = {uint64_t(initial.cpu.v[r]), uint64_t(initial.cpu.v[r] >> 64)};
+      state.slots[opt::kNzcvSlot].low = initial.cpu.flags;
+      area.Reset();
+      WindowMemory memory(area.base, area.rw);
+      ASSERT_EQ(opt::Execute(*region, state, memory).status, opt::ExecuteStatus::kExit);
+      states.push_back(state);
+      data.push_back(area.Data());
+    }
+    EXPECT_EQ(states[0].pc, states[1].pc);
+    for (unsigned s = 0; s < opt::kStateSlots; ++s) {
+      EXPECT_EQ(states[0].slots[s].low, states[1].slots[s].low) << s;
+      EXPECT_EQ(states[0].slots[s].high, states[1].slots[s].high) << s;
+    }
+    EXPECT_TRUE(data[0] == data[1]);
+  }
 }
 TEST(UnifiedNativeTest, PairSecondAccessFaultRetainsRegisterStateAndEarlierStore) {
   auto* area = static_cast<uint8_t*>(

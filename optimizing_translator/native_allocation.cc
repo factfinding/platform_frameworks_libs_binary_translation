@@ -33,6 +33,44 @@ std::vector<int8_t> HomeSlots(const Region& r) {
 }
 
 namespace {
+const Node* Definition(const Region& r, ValueId v) {
+  if (v == kInvalid || v >= r.values.size() || r.values[v].definition < 0) return nullptr;
+  return &r.blocks[r.values[v].block].nodes[r.values[v].definition];
+}
+}  // namespace
+
+unsigned FoldPcRelativeAddresses(Region& r) {
+  unsigned folded = 0;
+  for (auto& b : r.blocks)
+    for (auto& n : b.nodes) {
+      if ((n.op != Op::kAdd && n.op != Op::kSub) || n.width != 64 || n.output == kInvalid) continue;
+      const Node* base = Definition(r, n.inputs[0]);
+      const Node* addend = Definition(r, n.inputs[1]);
+      if (n.op == Op::kAdd && base && base->op == Op::kConstant) std::swap(base, addend);
+      if (!base || !addend || base->op != Op::kPcAddress || addend->op != Op::kConstant) continue;
+      const uint64_t constant = addend->immediate & (addend->width == 32 ? UINT32_MAX : UINT64_MAX);
+      // Values are defined before their uses in the same block, so a base
+      // that was itself an addition has already been folded.
+      n = Node{
+          .op = Op::kPcAddress,
+          .output = n.output,
+          .pc = base->pc,
+          .immediate = n.op == Op::kAdd ? base->immediate + constant : base->immediate - constant,
+          .shift = base->shift};
+      ++folded;
+    }
+  return folded;
+}
+
+bool PcRelativeAccess(const Region& r, const Node& n) {
+  if (n.op != Op::kLoad && n.op != Op::kStore && n.op != Op::kVectorLoad &&
+      n.op != Op::kVectorStore)
+    return false;
+  const Node* address = Definition(r, n.inputs[0]);
+  return address && address->op == Op::kPcAddress;
+}
+
+namespace {
 // With call_returns (EstimateBlockFrequencies): the block a call that ends
 // block b returns to, or kInvalid. The call exits with x30 set by its own
 // kPcAddress node to the next instruction, which must be an entry.
@@ -168,10 +206,17 @@ std::optional<NativeAllocation> AllocateNative(const Region& r,
     return HasMemoryEffect(n.op) || (n.output != kInvalid && live[n.output]) ||
            (n.fpsr_out != kInvalid && live[n.fpsr_out]);
   };
+  // pc_relative_addresses: the emitter does not read the address of a
+  // PC-relative access.
+  auto uses = [&](const Node& n) {
+    auto inputs = Inputs(n);
+    if (options.pc_relative_addresses && PcRelativeAccess(r, n)) inputs[0] = kInvalid;
+    return inputs;
+  };
   for (const auto& b : r.blocks)
     for (auto i = b.nodes.rbegin(); i != b.nodes.rend(); ++i)
       if (observable(*i))
-        for (auto v : Inputs(*i)) root(v);
+        for (auto v : uses(*i)) root(v);
   std::vector<int> parameter_slot(count, -1);
   for (const auto& b : r.blocks)
     for (unsigned s = 0; s < kStateSlots; ++s) parameter_slot[b.parameters[s]] = s;
@@ -185,7 +230,7 @@ std::optional<NativeAllocation> AllocateNative(const Region& r,
     score(b.runtime_operand);
     for (const auto& n : b.nodes)
       if (observable(n))
-        for (auto v : Inputs(n)) score(v);
+        for (auto v : uses(n)) score(v);
   }
   // A changed architectural value can be needed only by a later fault or
   // signal snapshot. Keeping it in a register across internal edges avoids
@@ -212,7 +257,7 @@ std::optional<NativeAllocation> AllocateNative(const Region& r,
     for (const auto& b : r.blocks) {
       for (const auto& n : b.nodes)
         if (observable(n))
-          for (auto v : Inputs(n))
+          for (auto v : uses(n))
             if (v != kInvalid) computed[v] = true;
       for (auto v : {b.condition, b.dynamic_target, b.runtime_operand})
         if (v != kInvalid) computed[v] = true;
@@ -304,7 +349,7 @@ std::optional<NativeAllocation> AllocateNative(const Region& r,
     for (unsigned i = 0; i < b.nodes.size(); ++i) {
       const auto& n = b.nodes[i];
       if (!observable(n)) continue;
-      for (auto v : Inputs(n)) use(v, i);
+      for (auto v : uses(n)) use(v, i);
       if (n.snapshot != kInvalid) state(r.snapshots[n.snapshot].values, i);
     }
     use(b.condition, b.nodes.size());

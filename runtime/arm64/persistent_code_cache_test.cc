@@ -1100,6 +1100,59 @@ TEST_F(PersistentCodeCacheTest, PcRelativeLiteBarriersStayRelocatableInsideMixed
   EXPECT_EQ(state.cpu.x[4], Pc(1) & ~uint64_t{4095});
 }
 
+// berberis.pc_relative_addresses computes ADRP pages and the displacements of
+// ADRP/ADR + LDR and LDR (literal) at translation time. A record loaded at
+// another mapping of the same file, with the same page offset, addresses the
+// new mapping's data; the old one is inaccessible.
+TEST_F(PersistentCodeCacheTest, PcRelativeAddressesRebindToTheLoadingMapping) {
+  const unsigned data = getpagesize() - 64;  // File offset; the code is at 256.
+  auto at = [](unsigned i) { return 256u + 4 * i; };
+  auto adr = [](uint32_t base, unsigned rd, int64_t delta) {
+    return base | ((uint32_t(delta) & 3) << 29) | (((uint32_t(delta) >> 2) & 0x7ffff) << 5) | rd;
+  };
+  const uint32_t low = data & 4095;
+  words_ = {
+      adr(0x90000000, 1, int64_t(data >> 12) - int64_t(at(0) >> 12)),  // adrp x1
+      0xf9400000u | ((low / 8) << 10) | (1 << 5) | 2,                  // ldr x2, [x1, #lo]
+      0x91000000u | (low << 10) | (1 << 5) | 3,                        // add x3, x1, #lo
+      0x3dc00000u | (1 << 10) | (3 << 5) | 4,                          // ldr q4, [x3, #16]
+      0x58000000u | ((((data + 8) - at(4)) >> 2) << 5) | 5,            // ldr x5, literal
+      adr(0x10000000, 6, int64_t(data + 40) - int64_t(at(5))),         // adr x6
+      0xf9400000u | (6 << 5) | 7,                                      // ldr x7, [x6]
+      0x91000000u | (8 << 10) | (6 << 5) | 8,                          // add x8, x6, #8
+  };
+  ASSERT_EQ(pwrite(fd_, words_.data(), words_.size() * 4, 256),
+            static_cast<ssize_t>(words_.size() * 4));
+  uint64_t values[6];
+  for (unsigned i = 0; i < 6; ++i) values[i] = 0x0123456789abcdefULL * (i + 1) ^ (i << 7);
+  ASSERT_EQ(pwrite(fd_, values, sizeof(values), data - 16), ssize_t(sizeof(values)));
+  auto params = Params();
+  params.enable_unified_native = params.enable_pc_relative_addresses = true;
+  TranslationMetrics metrics;
+  params.metrics = &metrics;
+  PersistentCodeCache cache(cache_dir_);
+  Save(cache, params);
+  ASSERT_GT(metrics.unified_native_regions, 0u);
+  MachineCode code;
+  size_t size;
+  params.end_pc = Pc(1) + words_.size() * 4;
+  ASSERT_TRUE(LoadResident(cache, cache.Prepare(Pc(1), params), params, &code, &size));
+  ASSERT_EQ(mprotect(maps_[0], getpagesize(), PROT_NONE), 0);
+  ThreadState state{};
+  Run(code, 1, state);
+  EXPECT_EQ(mprotect(maps_[0], getpagesize(), PROT_READ | PROT_EXEC), 0);
+  const uint64_t base = ToGuestAddr(maps_[1]);
+  EXPECT_EQ(state.cpu.insn_addr, Pc(1) + words_.size() * 4);
+  EXPECT_EQ(state.cpu.x[1], (base + data) & ~uint64_t{4095});
+  EXPECT_EQ(state.cpu.x[2], values[2]);
+  EXPECT_EQ(state.cpu.x[3], base + data);
+  EXPECT_TRUE(state.cpu.v[4] == ((__uint128_t{values[5]} << 64) | values[4]));
+  EXPECT_EQ(state.cpu.x[5], values[3]);
+  EXPECT_EQ(state.cpu.x[6], base + data + 40);
+  EXPECT_EQ(state.cpu.x[7], 0u);  // Past the values: the zero end of the file.
+  EXPECT_EQ(state.cpu.x[8], base + data + 48);
+}
+
 TEST_F(PersistentCodeCacheTest, LiteralLoadsRebindDataAddressesAndRecoveryPoints) {
   // Each literal points at the same 16-byte constant, 128 bytes after Pc().
   Source({0x18000400, 0x580003e1, 0x980003c2, 0x1c0003a3, 0x5c000384, 0x9c000365});

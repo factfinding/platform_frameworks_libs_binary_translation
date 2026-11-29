@@ -720,6 +720,8 @@ class Emitter {
     if (data_recovery_) EnableDataRecovery();
     // Machine IR emits FP nodes on its own.
     if (p.enable_lazy_fp_upper && p.enable_native_fp && !machine_) LazyFpUpper();
+    // Must match NativeAllocationOptions::pc_relative_addresses.
+    pc_relative_ = p.enable_pc_relative_addresses && !machine_;
   }
   // False when, with compact_branches, a forward conditional branch does not
   // reach its target: the caller rewinds the code and emits it again.
@@ -792,7 +794,9 @@ class Emitter {
             for (ValueId v : node.inputs)
               if (v != kInvalid) ++fz_uses_[v];
       fused_condition_ = machine_ ? kInvalid : FusedCondition(block);
+      pc_bases_.clear();
       for (unsigned i = 0; i < block.nodes.size(); ++i) {
+        node_index_ = i;
         costs_.BeginNode();
         if (machine_ && !machine_->blocks[b][i].barrier)
           EmitMachine(machine_->blocks[b][i]);
@@ -996,6 +1000,53 @@ class Emitter {
     if (loc.kind == LocationKind::kGpr) return Physical(loc.index);
     Read(loc, scratch);
     return scratch;
+  }
+  const Node& Definition(ValueId id) const {
+    const auto& value = region_.values[id];
+    CHECK_GE(value.definition, 0);
+    return region_.blocks[value.block].nodes[value.definition];
+  }
+  // pc_relative_addresses: the offset of a kPcAddress value from s7, which
+  // holds region_.source_begin throughout the body. ADRP's page is known at
+  // translation time because generated code only runs at guest PCs with the
+  // page offset it was translated for: the AOT loader checks it, and the
+  // persistent JIT cache matches the file offsets of page-aligned mappings.
+  int64_t PcOffset(const Node& n) const {
+    const uint64_t pc = n.shift ? n.pc & ~uint64_t{4095} : n.pc;
+    return static_cast<int64_t>(pc + n.immediate - region_.source_begin);
+  }
+  // pc_relative_addresses: a base register and a displacement d for the guest
+  // address s7 + offset. Every d + k for k in [0, span] lies in [low, high]
+  // and d is a multiple of align. The base is s7, a kPcAddress value of this
+  // block that is still in its register, or scratch, which then holds one of
+  // them plus a constant (one ADDI.D, or LU12I.W [+ LU32I.D] and ADD.D).
+  // A guest PC plus an ADRP or literal offset has no tag, so there is no
+  // sanitizing: such an address only differs from its sanitized form when it
+  // is below zero, where both fault.
+  std::pair<R, int32_t> PcAddress(int64_t offset,
+                                  unsigned span,
+                                  R scratch,
+                                  int32_t low = -2048,
+                                  int32_t high = 2047,
+                                  int32_t align = 1) {
+    auto fits = [&](int64_t d) { return d >= low && d + int64_t{span} <= high && d % align == 0; };
+    std::vector<std::pair<R, int64_t>> bases{{A::s7, offset}};
+    for (const auto& [v, at] : pc_bases_)
+      if (plan_.last_use[v] >= int(node_index_))
+        bases.push_back({Physical(plan_.locations[v]->index), offset - at});
+    for (const auto& [base, d] : bases)
+      if (fits(d)) return {base, int32_t(d)};
+    for (const auto& [base, d] : bases)
+      for (const int32_t step : {int32_t(2047 / align * align), int32_t(-2048)})
+        if (fits(d - step)) {
+          as_.AddiD(scratch, base, step);
+          return {scratch, int32_t(d - step)};
+        }
+    int64_t rest = ((offset & 4095) ^ 2048) - 2048;
+    if (!fits(rest)) rest = 0;
+    as_.LiOptimized(scratch, offset - rest);
+    as_.AddD(scratch, A::s7, scratch);
+    return {scratch, int32_t(rest)};
   }
   void Reference(R reg, uint64_t address, CodeReferenceKind kind, uint64_t value) {
     code_->AddCodeReference(as_.pc(), kind, value);
@@ -2006,9 +2057,22 @@ class Emitter {
     as_.Jirl(A::zero, A::t0, 0);
   }
   void VectorMemory(const Node& n, const std::optional<ValueLocation>& output) {
-    const R address = Input(n.inputs[0], A::t0);
-    as_.BstrpickD(A::t0, address, 55, 0);
     const bool load = n.op == Op::kVectorLoad;
+    const bool direct = params_.enable_fp_memory_direct && unaligned_vector_load_;
+    // Accesses are at base + disp + offset, offset 0 or 8.
+    R base = A::t0;
+    int32_t disp = 0;
+    if (pc_relative_ && opt::PcRelativeAccess(region_, n)) {
+      const int64_t offset = PcOffset(Definition(n.inputs[0]));
+      if (direct && !load && n.access_bytes == 16)
+        // VSTELM.D: a multiple of 8 in [-1024, 1016].
+        std::tie(base, disp) = PcAddress(offset, 8, A::t0, -1024, 1016, 8);
+      else
+        std::tie(base, disp) = PcAddress(offset, n.access_bytes > 8 ? 8 : 0, A::t0);
+    } else {
+      const R address = Input(n.inputs[0], A::t0);
+      as_.BstrpickD(A::t0, address, 55, 0);
+    }
     if (load && n.access_bytes == 16 && unaligned_vector_load_) {
       // VLD completes the entire destination only after its memory access.
       // Thus a fault preserves even a coalesced pre-access register without
@@ -2016,7 +2080,7 @@ class Emitter {
       const V dst =
           output && output->kind == LocationKind::kVector ? VectorPhysical(output->index) : A::vr0;
       RecoveryPoint(n);
-      as_.Vld(dst, A::t0, 0);
+      as_.Vld(dst, base, disp);
       if (output && output->kind == LocationKind::kSpill) WriteVector(*output, dst);
       return;
     }
@@ -2036,7 +2100,6 @@ class Emitter {
     // vector register itself and clears its upper half; S, D and Q stores
     // write from it. Each access still faults before writing anything, and Q
     // stores keep their two recovery points.
-    const bool direct = params_.enable_fp_memory_direct && unaligned_vector_load_;
     // Use two individually recoverable scalar accesses for Q. The memory
     // contract, including partial stores across a fault, matches the IR oracle.
     // A coalesced Q destination is committed only after BOTH accesses finish;
@@ -2045,7 +2108,7 @@ class Emitter {
       const unsigned bytes = std::min(8u, unsigned(n.access_bytes));
       if (direct && load && n.access_bytes == 8) {
         RecoveryPoint(n);
-        as_.FldD(vector, A::t0, 0);
+        as_.FldD(vector, base, disp);
         // lazy_fp_upper: the stale upper half may stay.
         if (!DirtyBits(n.output)) as_.Vinsgr2vrD(vector, A::zero, 1);
         continue;
@@ -2054,17 +2117,17 @@ class Emitter {
       // stale bits above the low 32.
       if (direct && load && n.access_bytes == 4 && DirtyBits(n.output)) {
         RecoveryPoint(n);
-        as_.FldS(vector, A::t0, 0);
+        as_.FldS(vector, base, disp);
         continue;
       }
       if (direct && !load && (bytes == 4 || bytes == 8)) {
         RecoveryPoint(n);
         if (bytes == 4)
-          as_.FstS(vector, A::t0, 0);
+          as_.FstS(vector, base, disp);
         else if (offset)
-          as_.VstelmD(vector, A::t0, offset, 1);
+          as_.VstelmD(vector, base, disp + offset, 1);
         else
-          as_.FstD(vector, A::t0, 0);
+          as_.FstD(vector, base, disp);
         continue;
       }
       if (!load) {
@@ -2078,27 +2141,27 @@ class Emitter {
       switch (std::min(8u, unsigned(n.access_bytes))) {
         case 1:
           if (load)
-            as_.LdBU(A::t1, A::t0, offset);
+            as_.LdBU(A::t1, base, disp + offset);
           else
-            as_.StB(A::t1, A::t0, offset);
+            as_.StB(A::t1, base, disp + offset);
           break;
         case 2:
           if (load)
-            as_.LdHU(A::t1, A::t0, offset);
+            as_.LdHU(A::t1, base, disp + offset);
           else
-            as_.StH(A::t1, A::t0, offset);
+            as_.StH(A::t1, base, disp + offset);
           break;
         case 4:
           if (load)
-            as_.LdWU(A::t1, A::t0, offset);
+            as_.LdWU(A::t1, base, disp + offset);
           else
-            as_.StW(A::t1, A::t0, offset);
+            as_.StW(A::t1, base, disp + offset);
           break;
         case 8:
           if (load)
-            as_.LdD(A::t1, A::t0, offset);
+            as_.LdD(A::t1, base, disp + offset);
           else
-            as_.StD(A::t1, A::t0, offset);
+            as_.StD(A::t1, base, disp + offset);
           break;
       }
       if (load) {
@@ -5489,9 +5552,15 @@ class Emitter {
       if (n.shift != 2) memory_ordered_ = true;
     } else if (memory) {
       memory_ordered_ = false;
-      const R address = Input(n.inputs[0], A::t0);
-      as_.BstrpickD(
-          A::t0, address, 55, 0);  // Existing ARM64 TBI policy, after full address addition.
+      R base = A::t0;
+      int32_t disp = 0;
+      if (pc_relative_ && opt::PcRelativeAccess(region_, n)) {
+        std::tie(base, disp) = PcAddress(PcOffset(Definition(n.inputs[0])), 0, A::t0);
+      } else {
+        const R address = Input(n.inputs[0], A::t0);
+        as_.BstrpickD(
+            A::t0, address, 55, 0);  // Existing ARM64 TBI policy, after full address addition.
+      }
       const R stored = n.op == Op::kStore ? Input(n.inputs[1], A::t1) : A::t1;
       // Parameters may be dirty after direct internal edge transfer. Their
       // allocated locations, kept live through the snapshot, are authoritative.
@@ -5512,14 +5581,14 @@ class Emitter {
         dst = output && output->kind == LocationKind::kGpr ? Physical(output->index) : A::t1;
         switch (n.access_bytes) {
           case 1:
-            as_.LdBU(dst, A::t0, 0);
+            as_.LdBU(dst, base, disp);
             if (n.signed_load) {
               as_.SlliD(dst, dst, 56);
               as_.SraiD(dst, dst, 56);
             }
             break;
           case 2:
-            as_.LdHU(dst, A::t0, 0);
+            as_.LdHU(dst, base, disp);
             if (n.signed_load) {
               as_.SlliD(dst, dst, 48);
               as_.SraiD(dst, dst, 48);
@@ -5527,27 +5596,27 @@ class Emitter {
             break;
           case 4:
             if (n.signed_load)
-              as_.LdW(dst, A::t0, 0);
+              as_.LdW(dst, base, disp);
             else
-              as_.LdWU(dst, A::t0, 0);
+              as_.LdWU(dst, base, disp);
             break;
           case 8:
-            as_.LdD(dst, A::t0, 0);
+            as_.LdD(dst, base, disp);
             break;
         }
       } else {
         switch (n.access_bytes) {
           case 1:
-            as_.StB(stored, A::t0, 0);
+            as_.StB(stored, base, disp);
             break;
           case 2:
-            as_.StH(stored, A::t0, 0);
+            as_.StH(stored, base, disp);
             break;
           case 4:
-            as_.StW(stored, A::t0, 0);
+            as_.StW(stored, base, disp);
             break;
           case 8:
-            as_.StD(stored, A::t0, 0);
+            as_.StD(stored, base, disp);
             break;
         }
       }
@@ -5562,6 +5631,11 @@ class Emitter {
                                                   : 0;
       (as_.*(n.immediate ? castagnoli[size] : ieee[size]))(dst, message, crc);
       // Common W-result publication below removes LoongArch sign extension.
+    } else if (n.op == Op::kPcAddress && pc_relative_) {
+      const int64_t offset = PcOffset(n);
+      const auto [base, disp] = PcAddress(offset, 0, dst);
+      if (base != dst || disp) as_.AddiD(dst, base, disp);
+      if (output && output->kind == LocationKind::kGpr) pc_bases_.push_back({n.output, offset});
     } else if (n.op == Op::kPcAddress) {
       const int64_t delta = static_cast<int64_t>(n.pc - region_.source_begin + n.immediate);
       const int64_t base = static_cast<int64_t>(n.pc - region_.source_begin);
@@ -5829,6 +5903,13 @@ class Emitter {
   bool data_recovery_ = false;
   // lazy_fp_upper: per value, DirtyBits.
   std::vector<uint8_t> dirty_;
+  // pc_relative_addresses (PcAddress).
+  bool pc_relative_ = false;
+  // The index of the node being emitted in its block.
+  unsigned node_index_ = 0;
+  // pc_relative_addresses: the current block's kPcAddress values emitted
+  // into GPRs, with their offsets from s7.
+  std::vector<std::pair<ValueId, int64_t>> pc_bases_;
   // enable_data_recovery: the fault-only recovery points, as host offset of
   // the access and its record (EmitFaultPoints).
   struct FaultPoint {
@@ -6185,6 +6266,9 @@ std::tuple<bool, GuestAddr> TryUnifiedNative(GuestAddr start,
   if (p.enable_region_optimization) opt::OptimizeRegion(*built.region);
   // Transactional like the optimizer: a rejected attempt keeps the region.
   if (p.enable_sink_pure_nodes) opt::SinkPureNodes(*built.region);
+  // pc_relative_addresses: Machine IR lowers addresses on its own.
+  if (p.enable_pc_relative_addresses && !p.enable_machine_ir)
+    opt::FoldPcRelativeAddresses(*built.region);
   if (p.enable_machine_ir && p.enable_machine_scheduling)
     opt::ScheduleLoongArchIntegers(*built.region);
   auto machine =
@@ -6204,7 +6288,9 @@ std::tuple<bool, GuestAddr> TryUnifiedNative(GuestAddr start,
       .call_return_frequency = p.enable_call_return_frequency,
       .trivial_parameters = p.enable_trivial_parameters,
       // lazy_flags: computing NZCV where it is read takes the LBT lowering.
-      .lazy_flags = p.enable_lazy_flags && p.enable_lbt && !machine && LbtHost(p)};
+      .lazy_flags = p.enable_lazy_flags && p.enable_lbt && !machine && LbtHost(p),
+      // Emitter::PcAddress.
+      .pc_relative_addresses = p.enable_pc_relative_addresses && !machine};
   if (machine)
     for (const auto& block : machine->blocks)
       for (const auto& instruction : block)

@@ -284,6 +284,14 @@ struct LiteTranslateParams {
   // register without clearing the rest. Exits, edges and recovery clear it
   // where the whole register becomes guest state. Needs native_fp.
   bool enable_lazy_fp_upper = false;
+  // berberis.pc_relative_addresses: the unified backend computes ADRP pages
+  // at translation time, folds constant additions into PC-relative values
+  // (opt::FoldPcRelativeAddresses), and addresses loads and stores of such
+  // values from the region's guest PC register or another PC-relative value
+  // in a register, with the displacement in the access and no sanitizing.
+  // Relies on generated code running only at guest PCs with the page offset
+  // it was translated for.
+  bool enable_pc_relative_addresses = false;
   // Not serialized. Receives the [begin, end) guest ranges that were inlined;
   // the caller publishes them as code dependencies of the translation, so
   // invalidating them also invalidates it. Set only on the foreground JIT

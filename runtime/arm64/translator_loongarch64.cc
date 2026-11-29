@@ -136,6 +136,7 @@ bool g_lazy_flags_enabled = false;
 bool g_loop_alignment_enabled = false;
 bool g_dead_parameters_enabled = false;
 bool g_lazy_fp_upper_enabled = false;
+bool g_pc_relative_addresses_enabled = false;
 bool g_forward_exit_no_poll_enabled = false;
 bool g_fast_estimate = false;
 bool g_memory_ir_enabled = true;
@@ -607,6 +608,8 @@ void UpdateIntegerIRMode() {
   g_loop_alignment_enabled = on("BERBERIS_LOOP_ALIGNMENT", "berberis.loop_alignment");
   g_dead_parameters_enabled = on("BERBERIS_DEAD_PARAMETERS", "berberis.dead_parameters");
   g_lazy_fp_upper_enabled = on("BERBERIS_LAZY_FP_UPPER", "berberis.lazy_fp_upper");
+  g_pc_relative_addresses_enabled =
+      on("BERBERIS_PC_RELATIVE_ADDRESSES", "berberis.pc_relative_addresses");
   // berberis.short_dispatch: install-time only, so not part of the codegen key.
   MachineCode::EnableShortDispatch(on("BERBERIS_SHORT_DISPATCH", "berberis.short_dispatch"));
   // berberis.fast_estimate: inexact like fz_ignore and fast_nan, with the same
@@ -715,6 +718,7 @@ LiteTranslateParams OptimizedCodegenParams() {
   params.enable_loop_alignment = g_loop_alignment_enabled;
   params.enable_dead_parameters = g_dead_parameters_enabled;
   params.enable_lazy_fp_upper = g_lazy_fp_upper_enabled;
+  params.enable_pc_relative_addresses = g_pc_relative_addresses_enabled;
   params.enable_forward_exit_no_poll = g_forward_exit_no_poll_enabled;
   params.enable_fast_estimate = g_fast_estimate;
   params.enable_memory_ir = g_memory_ir_enabled;

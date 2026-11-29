@@ -85,6 +85,10 @@ struct NativeAllocationOptions {
   // location of their own, while every use of one is a use of its recipe's
   // operands. Only for hosts that can compute them where needed (LBT).
   bool lazy_flags = false;
+  // The address of a PC-relative access (PcRelativeAccess) is no use: the
+  // emitter addresses the access from the region's guest PC register or from
+  // another PC-relative value still in a register.
+  bool pc_relative_addresses = false;
   // With scalable: candidates up to which interference is a bit matrix
   // (2 MiB at 4096); a larger region keeps sorted adjacency vectors.
   uint32_t matrix_limit = 4096;
@@ -104,6 +108,16 @@ std::vector<unsigned> EstimateBlockFrequencies(const Region& region, bool call_r
 // only; whether the home still holds it also depends on where the allocation
 // keeps parameters (AllocateNative with home_values).
 std::vector<int8_t> HomeSlots(const Region& region);
+// berberis.pc_relative_addresses: rewrites every 64-bit addition or
+// subtraction of a constant to a kPcAddress value into a kPcAddress node of
+// its own, with the base's pc and shift and the combined immediate. ADRP + ADD
+// and the addresses of ADRP + LDR/STR [Xn, #imm] and LDR (literal) then are
+// kPcAddress values. Every value is unchanged; the base stays as it was and
+// may become dead. Returns the number of rewritten nodes.
+unsigned FoldPcRelativeAddresses(Region& region);
+// A kLoad, kStore, kVectorLoad or kVectorStore whose address is a kPcAddress
+// value.
+bool PcRelativeAccess(const Region& region, const Node& n);
 // GPRs r23..r31 ($s0..$s8) are callee-saved: values spanning calls prefer
 // them, like the vector registers that the shared FP bodies leave alone.
 std::optional<NativeAllocation> AllocateNative(const Region& region,

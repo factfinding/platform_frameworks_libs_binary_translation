@@ -153,6 +153,8 @@ LiteTranslateParams SystemCompileParams() {
   p.enable_loop_alignment = enabled("BERBERIS_LOOP_ALIGNMENT", "berberis.loop_alignment", false);
   p.enable_dead_parameters = enabled("BERBERIS_DEAD_PARAMETERS", "berberis.dead_parameters", false);
   p.enable_lazy_fp_upper = enabled("BERBERIS_LAZY_FP_UPPER", "berberis.lazy_fp_upper", false);
+  p.enable_pc_relative_addresses =
+      enabled("BERBERIS_PC_RELATIVE_ADDRESSES", "berberis.pc_relative_addresses", false);
   {
     ConfigStr config("BERBERIS_FAST_ESTIMATE", "berberis.fast_estimate");
     const char* value = config.get();
