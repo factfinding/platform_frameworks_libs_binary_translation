@@ -718,6 +718,8 @@ class Emitter {
     lbt_x86_ = lbt_arm_ && (hwcap & HWCAP_LOONGARCH_LBT_X86);
     data_recovery_ = p.enable_data_recovery;
     if (data_recovery_) EnableDataRecovery();
+    // Machine IR emits FP nodes on its own.
+    if (p.enable_lazy_fp_upper && p.enable_native_fp && !machine_) LazyFpUpper();
   }
   // False when, with compact_branches, a forward conditional branch does not
   // reach its target: the caller rewinds the code and emits it again.
@@ -1142,6 +1144,150 @@ class Emitter {
     } else
       UNREACHABLE();
   }
+  // berberis.lazy_fp_upper. ARM clears the rest of Vn when it writes Sn or Dn;
+  // LoongArch scalar FP instructions and FLD.S/FLD.D leave it unspecified,
+  // hence the clearing in WriteLowVector and after loads. A scalar result may
+  // skip it when it lives in a vector register for its whole life and every
+  // node that reads it reads at most its low 32 or 64 bits there, on every
+  // path: the scalar NativeFloat instructions (not an indexed operand) and
+  // scalar stores. Their cold paths clear their inputs first (FloatSlow,
+  // EmitSpecialFallback). So may a block parameter in a vector register whose
+  // every argument may: an edge passes the stale part on, and the parameter
+  // keeps the fewest valid bits of its arguments (a loop-carried sum that
+  // starts as such a result is never cleared in the loop: a clear on the back
+  // edge, a GPR-to-vector move, would lengthen its chain by 3 cycles where
+  // the producer's VEXTRINS costs 1). A value that reaches a
+  // reader of more bits, or a parameter that must be whole, is cleared where
+  // it is computed. Exits and recovery points get its location from
+  // Locations() and UseHomes(), marked with the valid bits; ParallelCopy
+  // clears the register before it copies it to a whole destination, and the
+  // recovery table masks it.
+  static bool LazyUpperFloat(const Node& n) {
+    const auto op = n.fp.operation;
+    const bool unary =
+        op == FpOperation::kSqrt || op == FpOperation::kAbs || op == FpOperation::kNeg;
+    return n.op == Op::kFloat && n.fp.lanes == 1 && NativeFloatShape(n) && !(n.fp.indexed && unary);
+  }
+  // The valid bits a lazy result of `n` would have, or 0.
+  unsigned LazyUpperResult(const Node& n) const {
+    if (LazyUpperFloat(n)) return n.width;
+    if (n.op == Op::kVectorLoad && (n.access_bytes == 4 || n.access_bytes == 8) &&
+        params_.enable_fp_memory_direct && unaligned_vector_load_)
+      return n.access_bytes * 8;
+    return 0;
+  }
+  // Whether input `i` of `n` reads at most the low `bits` of its register.
+  static bool ReadsLowBits(const Node& n, unsigned i, unsigned bits) {
+    if (LazyUpperFloat(n)) {
+      const auto op = n.fp.operation;
+      const bool unary =
+          op == FpOperation::kSqrt || op == FpOperation::kAbs || op == FpOperation::kNeg;
+      const bool fused = op == FpOperation::kFma || op == FpOperation::kFms;
+      return i < (unary ? 1u : fused ? 3u : 2u) && !(n.fp.indexed && i == 1) && n.width <= bits;
+    }
+    return n.op == Op::kVectorStore && i == 1 && (n.access_bytes == 4 || n.access_bytes == 8) &&
+           n.access_bytes * 8u <= bits;
+  }
+  void LazyFpUpper() {
+    constexpr uint8_t kWhole = 128;
+    const size_t count = region_.values.size();
+    auto in_vector = [&](ValueId v) {
+      if (v >= count) return false;
+      const auto& loc = plan_.locations[v];
+      return loc && loc->kind == LocationKind::kVector && loc->type == Type::kV128;
+    };
+    // allowed: the value may keep a stale part; bits: its valid low bits.
+    std::vector<bool> allowed(count, false), parameter(count, false);
+    std::vector<uint8_t> bits(count, kWhole);
+    for (const auto& block : region_.blocks)
+      for (const auto& n : block.nodes)
+        if (in_vector(n.output) && LazyUpperResult(n)) {
+          allowed[n.output] = true;
+          bits[n.output] = LazyUpperResult(n);
+        }
+    // Code blocks' V parameters; entry blocks' come from the homes.
+    struct Incoming {
+      BlockId from;
+      unsigned edge;
+    };
+    std::vector<std::vector<Incoming>> into(region_.blocks.size());
+    for (BlockId b = 0; b < region_.blocks.size(); ++b)
+      for (unsigned e = 0; e < region_.blocks[b].successors.size(); ++e)
+        if (const BlockId t = region_.blocks[b].successors[e].target; t != kInvalid)
+          into[t].push_back({b, e});
+    for (BlockId b = region_.entry_count; b < region_.blocks.size(); ++b)
+      for (unsigned s = 32; s < 64; ++s)
+        if (const ValueId p = region_.blocks[b].parameters[s]; in_vector(p))
+          allowed[p] = parameter[p] = true;
+    for (bool changed = true; changed;) {
+      changed = false;
+      // A parameter may keep a stale part only if every argument may: a
+      // value kept whole (a home, a vector result) can have a meaningful upper
+      // part, which the stale part would stand for.
+      for (BlockId b = region_.entry_count; b < region_.blocks.size(); ++b)
+        for (unsigned s = 32; s < 64; ++s) {
+          const ValueId p = region_.blocks[b].parameters[s];
+          if (!in_vector(p) || !allowed[p]) continue;
+          for (const auto& e : into[b]) {
+            const ValueId a = region_.blocks[e.from].successors[e.edge].arguments[s];
+            if (a >= count || !allowed[a]) {
+              allowed[p] = false;
+              changed = true;
+              break;
+            }
+          }
+        }
+      // Parameter bits: the fewest of the arguments', from whole down.
+      for (ValueId v = 0; v < count; ++v)
+        if (parameter[v]) bits[v] = kWhole;
+      for (bool lowered = true; lowered;) {
+        lowered = false;
+        for (BlockId b = region_.entry_count; b < region_.blocks.size(); ++b)
+          for (unsigned s = 32; s < 64; ++s) {
+            const ValueId p = region_.blocks[b].parameters[s];
+            if (!in_vector(p) || !allowed[p]) continue;
+            for (const auto& e : into[b]) {
+              const ValueId a = region_.blocks[e.from].successors[e.edge].arguments[s];
+              if (a < count && allowed[a] && bits[a] < bits[p]) {
+                bits[p] = bits[a];
+                lowered = true;
+              }
+            }
+          }
+      }
+      auto disallow = [&](ValueId v) {
+        allowed[v] = false;
+        changed = true;
+      };
+      for (const auto& block : region_.blocks)
+        for (const auto& n : block.nodes)
+          for (unsigned i = 0; i < 3; ++i)
+            if (const ValueId v = n.inputs[i];
+                v < count && allowed[v] && bits[v] < kWhole && !ReadsLowBits(n, i, bits[v]))
+              disallow(v);
+      // An argument with a stale part passed to a parameter that must be
+      // whole is cleared where it is computed, not on the edge.
+      for (BlockId b = region_.entry_count; b < region_.blocks.size(); ++b)
+        for (unsigned s = 32; s < 64; ++s) {
+          const ValueId p = region_.blocks[b].parameters[s];
+          if (p < count && allowed[p]) continue;
+          for (const auto& e : into[b]) {
+            const ValueId a = region_.blocks[e.from].successors[e.edge].arguments[s];
+            if (a < count && allowed[a] && bits[a] < kWhole) disallow(a);
+          }
+        }
+    }
+    dirty_.assign(count, 0);
+    for (ValueId v = 0; v < count; ++v)
+      if (allowed[v] && bits[v] < kWhole) dirty_[v] = bits[v];
+  }
+  // 32 or 64 when the register of `v` may hold only that many valid low bits.
+  unsigned DirtyBits(ValueId v) const { return v < dirty_.size() ? dirty_[v] : 0; }
+  // Clears the bits of `reg` above its low `bits` (32 or 64).
+  void ClearUpper(V reg, unsigned bits) {
+    if (bits == 32) as_.Vinsgr2vrW(reg, A::zero, 1);
+    as_.Vinsgr2vrD(reg, A::zero, 1);
+  }
   // Writes the low `width` bits (32 or 64) of the scratch register `src` with
   // every higher bit clear, as ARM scalar and 64-bit vector results require.
   // enable_fp_result_insert: the zero idiom does not depend on the result, so
@@ -1264,6 +1410,27 @@ class Emitter {
                     std::array<ValueLocation, kStateSlots> destinations,
                     FlagsEdge flags_edge = FlagsEdge::kValue) {
     ScopedEmissionCost cost(costs_, CodeCost::kStateAccess);
+    // lazy_fp_upper: a source with a stale upper part (marked by Locations)
+    // is cleared in place first when its destination must be whole, so that
+    // every copy below, and a source already in its destination register,
+    // holds the whole guest register; a cleared part is as valid for the
+    // source value. A destination that may keep one (a marked parameter)
+    // takes the register as it is.
+    auto marked = [](const ValueLocation& loc) {
+      return loc.kind == LocationKind::kVector && loc.type == Type::kV128 && loc.constant.low;
+    };
+    for (unsigned s : kNativeSlots) {
+      if (!marked(sources[s]) || marked(destinations[s])) continue;
+      const uint32_t reg = sources[s].index;
+      ClearUpper(VectorPhysical(reg), sources[s].constant.low);
+      for (unsigned t : kNativeSlots)
+        if (sources[t].kind == LocationKind::kVector && sources[t].index == reg)
+          sources[t].constant = {};
+    }
+    for (unsigned s : kNativeSlots) {
+      if (marked(sources[s])) sources[s].constant = {};
+      if (marked(destinations[s])) destinations[s].constant = {};
+    }
     PrepareFlagsCopy(sources, destinations, flags_edge);
     std::array<bool, kStateSlots> pending{};
     unsigned left = 0;
@@ -1299,10 +1466,19 @@ class Emitter {
     for (unsigned s : kNativeSlots) homes[s] = {LocationKind::kHome, SlotType(s), s, {}};
     ParallelCopy(slots, homes);
   }
+  // The source locations of state values, as ParallelCopy and recovery see
+  // them: with lazy_fp_upper, a register's stale upper part is marked.
   std::array<ValueLocation, kStateSlots> Locations(const StateValues& values) {
     std::array<ValueLocation, kStateSlots> result;
-    for (unsigned s = 0; s < kStateSlots; ++s) result[s] = *plan_.locations[values[s]];
+    for (unsigned s = 0; s < kStateSlots; ++s) {
+      result[s] = *plan_.locations[values[s]];
+      MarkStaleUpper(result[s], values[s]);
+    }
     return result;
+  }
+  void MarkStaleUpper(ValueLocation& loc, ValueId v) const {
+    if (unsigned bits = DirtyBits(v); bits && loc.kind == LocationKind::kVector)
+      loc.constant = {bits, 0};
   }
   void Transfer(const std::array<ValueLocation, kStateSlots>& sources, BlockId target) {
     ParallelCopy(sources, Locations(region_.blocks[target].parameters));
@@ -1351,10 +1527,16 @@ class Emitter {
     ParallelCopy(sources, targets, flags_edge);
   }
   // A recovery record reads a home value from its home: fewer stub stores and
-  // table entries.
+  // table entries. With lazy_fp_upper it also marks stale upper parts, which
+  // the stub clears (ParallelCopy) and the table masks (VectorLocationValue).
   void UseHomes(RecoveryRecord& record, uint32_t snapshot) const {
-    for (unsigned s = 0; s < kStateSlots; ++s)
-      if (HomeEqual(region_.snapshots[snapshot].values[s], s)) record.slots[s] = OwnHome(s);
+    for (unsigned s = 0; s < kStateSlots; ++s) {
+      const ValueId v = region_.snapshots[snapshot].values[s];
+      if (HomeEqual(v, s))
+        record.slots[s] = OwnHome(s);
+      else
+        MarkStaleUpper(record.slots[s], v);
+    }
   }
   void EdgeExit(const Block& block, const Edge& edge, bool fallthrough = false) {
     if (edge.target == kInvalid) {
@@ -1864,7 +2046,15 @@ class Emitter {
       if (direct && load && n.access_bytes == 8) {
         RecoveryPoint(n);
         as_.FldD(vector, A::t0, 0);
-        as_.Vinsgr2vrD(vector, A::zero, 1);
+        // lazy_fp_upper: the stale upper half may stay.
+        if (!DirtyBits(n.output)) as_.Vinsgr2vrD(vector, A::zero, 1);
+        continue;
+      }
+      // lazy_fp_upper: an S load straight into its register, which keeps
+      // stale bits above the low 32.
+      if (direct && load && n.access_bytes == 4 && DirtyBits(n.output)) {
+        RecoveryPoint(n);
+        as_.FldS(vector, A::t0, 0);
         continue;
       }
       if (direct && !load && (bytes == 4 || bytes == 8)) {
@@ -2975,6 +3165,10 @@ class Emitter {
   void EmitSpecialFallback(const FpSpecialSite& site) {
     const Node& n = *site.node;
     as_.Bind(site.special);
+    // lazy_fp_upper: the lowerings below may read whole input registers; a
+    // cleared upper part is valid for the hot path that resumes, too.
+    for (ValueId v : n.inputs)
+      if (unsigned bits = DirtyBits(v)) ClearUpper(VectorPhysical(plan_.locations[v]->index), bits);
     // t0 = the rotated special-FPCR bits under `mask`.
     auto special_bits = [&](uint32_t mask) {
       if (fpcr_flag_) {
@@ -4441,8 +4635,12 @@ class Emitter {
       single ? as_.VbitreviW(A::vr2, c, 31) : as_.VbitreviD(A::vr2, c, 63);
       c = A::vr2;
     }
-    // Every guard has run; a full vector result may target its register.
-    const V d = vector && !half_vector ? VectorResult(n.output, A::vr3) : A::vr3;
+    // Every guard has run; a full vector result may target its register, and
+    // so may a scalar one that keeps a stale upper part (lazy_fp_upper).
+    const bool lazy_result = !vector && !fz_mode_ && DirtyBits(n.output);
+    const V d = vector && !half_vector ? VectorResult(n.output, A::vr3)
+                : lazy_result          ? VectorPhysical(plan_.locations[n.output]->index)
+                                       : A::vr3;
     switch (op) {
       case FpOperation::kAdd:
         vector ? (single ? as_.VfaddS(d, a, b) : as_.VfaddD(d, a, b))
@@ -4498,7 +4696,11 @@ class Emitter {
   // host Cause the caller captured in t1 into FPSR (or leaves it to lazy FPSR).
   void NativeFloatResult(const Node& n, V d, bool vector, bool half_vector, bool bitwise) {
     if (const auto& output = plan_.locations[n.output]) {
-      if (!vector) {
+      if (!vector && !fz_mode_ && DirtyBits(n.output)) {
+        // lazy_fp_upper: the low bits are the result, the rest may stay.
+        const V dst = VectorPhysical(output->index);
+        if (d != dst) as_.VorV(dst, d, d);
+      } else if (!vector) {
         WriteLowVector(*output, d, n.width);
       } else if (half_vector && params_.enable_fp_result_insert) {
         WriteLowVector(*output, d, 64);
@@ -4809,6 +5011,8 @@ class Emitter {
     // alias any guest operand and both outputs can be independently dead/spilled.
     for (unsigned i = 0; i < 3; ++i) {
       ReadVector(*plan_.locations[n.inputs[i]], A::vr0);
+      // lazy_fp_upper: the leaf sees whole operands.
+      if (unsigned bits = DirtyBits(n.inputs[i])) ClearUpper(A::vr0, bits);
       as_.Vst(A::vr0, A::sp, base + 192 + i * 16);
     }
     Read(*plan_.locations[n.fpcr_in], A::t0);
@@ -5623,6 +5827,8 @@ class Emitter {
   std::vector<A::Label*> labels_;
   std::vector<Recovery> recoveries_;
   bool data_recovery_ = false;
+  // lazy_fp_upper: per value, DirtyBits.
+  std::vector<uint8_t> dirty_;
   // enable_data_recovery: the fault-only recovery points, as host offset of
   // the access and its record (EmitFaultPoints).
   struct FaultPoint {
@@ -6136,10 +6342,14 @@ uintptr_t RecoverFromTable(uintptr_t tail, uintptr_t fault, void* context, Threa
       case LocationKind::kGpr:
         value.low = machine.sc_regs[loc.index];
         break;
-      case LocationKind::kVector:
-        if (!vectors || (vector && stride < 2)) readable = false;
-        if (readable) memcpy(&value, vectors + loc.index * stride * 8, vector ? 16 : 8);
+      case LocationKind::kVector: {
+        // lazy_fp_upper: a scalar result needs only its low bits.
+        const unsigned bytes = vector && !loc.constant.low ? 16 : 8;
+        if (!vectors || (bytes == 16 && stride < 2)) readable = false;
+        if (readable) memcpy(&value, vectors + loc.index * stride * 8, bytes);
+        if (vector) value = VectorLocationValue(loc, value);
         break;
+      }
       case LocationKind::kSpill:
         memcpy(
             &value, reinterpret_cast<const void*>(machine.sc_regs[3] + loc.index), vector ? 16 : 8);

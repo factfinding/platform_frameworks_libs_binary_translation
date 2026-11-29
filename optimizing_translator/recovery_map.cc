@@ -58,7 +58,11 @@ bool ValidLocation(const ValueLocation& loc, Type type, RecoveryLayout layout) n
     case LocationKind::kGpr:
       return type == Type::kI64 && loc.index < layout.gprs;
     case LocationKind::kVector:
-      return loc.index < layout.vectors;  // Integer values may occupy a vector's low half.
+      // Integer values may occupy a vector's low half. A V128 value may hold
+      // only its low 32 or 64 bits (VectorLocationValue).
+      return loc.index < layout.vectors && !loc.constant.high &&
+             (!loc.constant.low ||
+              (type == Type::kV128 && (loc.constant.low == 32 || loc.constant.low == 64)));
     case LocationKind::kSpill:
       return loc.index <= layout.spill_bytes && bytes <= layout.spill_bytes - loc.index;
     case LocationKind::kConstant:
@@ -198,7 +202,7 @@ RecoveryStatus Restore(const RecoveryRecord& r,
         value.low = c.gprs[loc.index];
         break;
       case LocationKind::kVector:
-        value = c.vectors[loc.index];
+        value = VectorLocationValue(loc, c.vectors[loc.index]);
         break;
       case LocationKind::kSpill:
         // Copy bytes explicitly in guest little-endian order, independent of host endianness.

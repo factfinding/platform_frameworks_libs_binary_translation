@@ -925,9 +925,17 @@ TEST(LoongArch64AssemblerTest, EncodesScalarFpMemoryAccesses) {
   assembler.VstelmD(Assembler::vr1, Assembler::t0, 8, 1);
   assembler.VstelmD(Assembler::vr1, Assembler::t0, 0, 0);
   assembler.VstelmD(Assembler::vr2, Assembler::t1, -8, 1);
-  // GNU as 2.47 (AOSC OS, 2026-11-28).
-  constexpr uint32_t kExpected[] = {
-      0x2b800181, 0x2bc02181, 0x2b7ff181, 0x31140581, 0x31100181, 0x3117fda2};
+  assembler.FldS(Assembler::vr1, Assembler::t0, 4);
+  assembler.FldS(Assembler::vr3, Assembler::a1, -8);
+  // GNU as 2.47 (AOSC OS, 2026-11-28; FLD.S 2026-11-29).
+  constexpr uint32_t kExpected[] = {0x2b800181,
+                                    0x2bc02181,
+                                    0x2b7ff181,
+                                    0x31140581,
+                                    0x31100181,
+                                    0x3117fda2,
+                                    0x2b001181,
+                                    0x2b3fe0a3};
   ASSERT_EQ(code.install_size(), sizeof(kExpected));
   for (size_t i = 0; i < std::size(kExpected); ++i)
     EXPECT_EQ(*code.AddrAs<const uint32_t>(4 * i), kExpected[i]) << i;

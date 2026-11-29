@@ -10,7 +10,7 @@ namespace {
 constexpr unsigned kHeaderBytes = 16;
 constexpr unsigned kIndexEntryBytes = 8;
 constexpr uint8_t kOwnHome = 0, kOtherHome = 1, kGpr = 2, kVector = 3, kSpill = 4, kConstant = 5,
-                  kFlags = 6;
+                  kFlags = 6, kVectorLow = 7;
 
 uint32_t Load32(const uint8_t* p) noexcept {
   uint32_t value;
@@ -29,10 +29,12 @@ ValueLocation OwnHome(unsigned slot) {
 
 bool SameLocation(const ValueLocation& a, const ValueLocation& b) {
   // A constant's index means nothing; the table does not keep it. A kFlags
-  // location is all in its encoding.
-  return a.kind == b.kind && (a.kind == LocationKind::kConstant || a.kind == LocationKind::kFlags
-                                  ? a.constant == b.constant
-                                  : a.index == b.index);
+  // location is all in its encoding. A vector register's `constant` is its
+  // number of valid low bits (VectorLocationValue).
+  if (a.kind != b.kind) return false;
+  if (a.kind == LocationKind::kConstant || a.kind == LocationKind::kFlags)
+    return a.constant == b.constant;
+  return a.index == b.index && (a.kind != LocationKind::kVector || a.constant == b.constant);
 }
 
 class Writer {
@@ -73,7 +75,12 @@ class Writer {
         U8(kGpr << 5 | loc.index);
         break;
       case LocationKind::kVector:
-        U8(kVector << 5 | loc.index);
+        if (loc.constant.low) {
+          U8(kVectorLow << 5 | loc.index);
+          U8(loc.constant.low);
+        } else {
+          U8(kVector << 5 | loc.index);
+        }
         break;
       case LocationKind::kSpill:
         U8(kSpill << 5);
@@ -172,6 +179,13 @@ class Reader {
         loc->kind = LocationKind::kVector;
         loc->index = payload;
         return ok_;
+      case kVectorLow: {
+        const unsigned bits = U8();
+        loc->kind = LocationKind::kVector;
+        loc->index = payload;
+        loc->constant.low = bits;
+        return ok_ && type == Type::kV128 && (bits == 32 || bits == 64);
+      }
       case kSpill: {
         if (payload) return false;
         const uint64_t offset = Varint();

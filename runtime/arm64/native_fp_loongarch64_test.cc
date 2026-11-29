@@ -14,6 +14,7 @@
 #include "berberis/guest_state/guest_state.h"
 #include "berberis/lite_translator/lite_codegen_options.h"
 #include "berberis/lite_translator/lite_translate_region.h"
+#include "berberis/lite_translator/translation_diagnostics.h"
 #include "berberis/runtime_primitives/runtime_library.h"
 #include "berberis/runtime_primitives/translation_cache.h"
 #include "berberis/test_utils/scoped_exec_region.h"
@@ -204,6 +205,8 @@ struct ScopedSwitches {
   explicit ScopedSwitches(LiteTranslateParams* p) { g_extra_switches = p; }
   ~ScopedSwitches() { g_extra_switches = nullptr; }
 };
+// Code-size diagnostics for CompileWords, set for the scope of one compile.
+TranslationDiagnostics* g_diagnostics = nullptr;
 size_t CompileWords(const std::vector<uint32_t>& body,
                     bool native_fp,
                     bool lazy_fpsr,
@@ -251,6 +254,7 @@ size_t CompileWords(const std::vector<uint32_t>& body,
   if (g_extra_switches) {
     for (auto member : kLiteCodegenOptions2) p.*member = g_extra_switches->*member;
   }
+  p.diagnostics = g_diagnostics;
   // Shared-helper sharing depends on process history (first sighting stays
   // local), which would bias the size comparison by compile order.
   p.enable_shared_fp_helpers = false;
@@ -460,6 +464,133 @@ TEST(NativeFpTest, FpcrFlagSequencesMatchExactPath) { SequencesMatchExactPath(tr
 // also switches FPCR mid-region, which keeps that region out of lazy mode.
 TEST(NativeFpTest, SpecialFallbackSequencesMatchExactPath) {
   SequencesMatchExactPath(true, true, true);
+}
+
+// berberis.lazy_fp_upper: every form as a region of its own, whose result the
+// exit must write with its upper part clear.
+TEST(NativeFpTest, LazyFpUpperMatchesExactPath) {
+  LiteTranslateParams extra;
+  extra.enable_lazy_fp_upper = true;
+  ScopedSwitches scoped(&extra);
+  MatchesExactPath(true, true, true, true);
+}
+
+// berberis.lazy_fp_upper: scalar results and S/D loads that may keep a stale
+// upper part in their registers, then every kind of reader: scalar chains, a
+// 2D operation, a 128-bit store, FMOV to a GPR, a D read of an S result, an
+// indexed operand, a loop that carries the value, a side exit, and the exit.
+// Compared with the exact path, memory included; the body must also shrink.
+TEST(NativeFpTest, LazyFpUpperSequencesMatchExactPath) {
+  const std::vector<std::vector<uint32_t>> sequences = {
+      // fmul d2,d0,d0; fmul d3,d2,d1; fadd d3,d3,d4; fmadd d0,d3,d2,d0; fsub d5,d0,d3
+      {0x1e600802, 0x1e610843, 0x1e642863, 0x1f420060, 0x1e633805},
+      // fadd d0,d1,d2; fadd v3.2d,v0.2d,v4.2d
+      {0x1e622820, 0x4e64d403},
+      // fmul d0,d1,d2; str q0,[x6]; fadd d1,d0,d0
+      {0x1e620820, 0x3d8000c0, 0x1e602801},
+      // fadd d0,d1,d2; fmov x9,d0; fadd d3,d0,d0
+      {0x1e622820, 0x9e660009, 0x1e602803},
+      // fadd s0,s1,s2; fadd d3,d0,d4
+      {0x1e222820, 0x1e642803},
+      // fadd d2,d3,d4; fmul d0,d1,v2.d[1]
+      {0x1e642862, 0x5fc29820},
+      // ldr d0,[x6]; ldr s1,[x6,#8]; fadd d2,d0,d0; fadd s3,s1,s1;
+      // str d2,[x6,#16]; str s3,[x6,#24]; str q1,[x6,#32]
+      {0xfd4000c0, 0xbd4008c1, 0x1e602802, 0x1e212823, 0xfd0008c2, 0xbd0018c3, 0x3d8008c1},
+      // mov w9,#3; loop: fadd d0,d0,d1; subs w9,w9,#1; b.ne loop; fmul d2,d0,d0
+      {0x52800069, 0x1e612800, 0x71000529, 0x54ffffc1, 0x1e600802},
+      // The same with an S sum, read whole after the loop:
+      // mov w9,#3; loop: fadd s0,s0,s1; subs; b.ne loop; fadd v2.4s,v0.4s,v1.4s
+      {0x52800069, 0x1e212800, 0x71000529, 0x54ffffc1, 0x4e21d402},
+      // A sum that starts as a scalar result keeps its stale part around the
+      // loop: fmul d0,d1,d2; mov w9,#3; loop: fadd d0,d0,d1; subs; b.ne loop;
+      // fmul d2,d0,d0
+      {0x1e620820, 0x52800069, 0x1e612800, 0x71000529, 0x54ffffc1, 0x1e600802},
+      // A join of two scalar results: fadd d3,d1,d2; cbz x7,+8; fmul d3,d0,d0;
+      // fadd d4,d0,d3
+      {0x1e622823, 0xb4000047, 0x1e600803, 0x1e632804},
+      // A 2D read inside the loop, so the loop parameter must be whole:
+      // mov w9,#3; loop: fadd d0,d0,d1; fadd v3.2d,v0.2d,v3.2d; subs; b.ne loop
+      {0x52800069, 0x1e612800, 0x4e63d403, 0x71000529, 0x54ffffa1},
+      // fmul s0,s1,s2; fadd s0,s0,s3; fsqrt s4,s0; fneg s5,s4; fabs d6,d1
+      {0x1e220820, 0x1e232800, 0x1e21c004, 0x1e214085, 0x1e60c026},
+      // fadd d0,d1,d2; cbz x7,+8; fmul d3,d0,d0; fadd d4,d0,d3
+      {0x1e622820, 0xb4000047, 0x1e600803, 0x1e632804},
+  };
+  size_t lazy_bytes = 0, plain_bytes = 0;
+  // Bytes per CodeArea: the body shrinks; exits, edges and the cold paths
+  // (FloatSlow, the special-FPCR copies, recovery stubs) clear the registers
+  // instead, so the whole code need not.
+  std::array<uint64_t, static_cast<size_t>(CodeArea::kCount)> lazy_areas{}, plain_areas{};
+  uint64_t ufc_only = 0;
+  for (unsigned index = 0; index < sequences.size(); ++index) {
+    SCOPED_TRACE(testing::Message() << "sequence " << index);
+    MachineCode lazy_code, plain_code, exact_code;
+    std::vector<uint32_t> lazy_words, plain_words, exact_words;
+    LiteTranslateParams extra;
+    extra.enable_fp_memory_direct = true;
+    for (bool lazy : {true, false}) {
+      extra.enable_lazy_fp_upper = lazy;
+      ScopedSwitches scoped(&extra);
+      TranslationDiagnostics diagnostics;
+      g_diagnostics = &diagnostics;
+      (lazy ? lazy_bytes : plain_bytes) += CompileWords(sequences[index],
+                                                        true,
+                                                        true,
+                                                        lazy ? lazy_code : plain_code,
+                                                        lazy ? lazy_words : plain_words,
+                                                        true,
+                                                        false,
+                                                        true,
+                                                        true);
+      g_diagnostics = nullptr;
+      auto& areas = lazy ? lazy_areas : plain_areas;
+      for (unsigned area = 0; area < areas.size(); ++area)
+        for (uint64_t bytes : diagnostics.bytes[area]) areas[area] += bytes;
+    }
+    CompileWords(sequences[index], false, false, exact_code, exact_words);
+    ScopedExecRegion lazy(&lazy_code), exact(&exact_code);
+    g_rng = 0x1A27F00D ^ index;
+    for (unsigned i = 0; i < 20000; ++i) {
+      alignas(16) uint8_t memory[2][64];
+      for (unsigned b = 0; b < 64; b += 8) {
+        const uint64_t bits = Next();
+        memcpy(&memory[0][b], &bits, 8);
+      }
+      memcpy(memory[1], memory[0], 64);
+      ThreadState expected{}, actual{};
+      for (unsigned reg = 0; reg < 12; ++reg) expected.cpu.v[reg] = Vector(reg % 3 == 1);
+      expected.cpu.x[7] = Next() & 1;
+      expected.cpu.flags = 0xb;
+      expected.cpu.emulated_fpsr = (i & 1) ? 0x08000010u : 0;
+      actual.cpu = expected.cpu;
+      expected.cpu.x[6] = ToGuestAddr(memory[0]);
+      actual.cpu.x[6] = ToGuestAddr(memory[1]);
+      Execute(exact.GetHostCodeAddr(), exact_words, expected);
+      Execute(lazy.GetHostCodeAddr(), lazy_words, actual);
+      for (unsigned reg = 0; reg < 12; ++reg)
+        ASSERT_TRUE(actual.cpu.v[reg] == expected.cpu.v[reg]) << "v" << reg << " sample " << i;
+      for (unsigned reg = 0; reg < 10; ++reg)
+        if (reg != 6) ASSERT_EQ(actual.cpu.x[reg], expected.cpu.x[reg]) << "x" << reg;
+      ASSERT_EQ(memcmp(memory[0], memory[1], 64), 0) << "memory, sample " << i;
+      ASSERT_EQ(actual.cpu.flags, expected.cpu.flags);
+      const uint32_t diff = actual.cpu.emulated_fpsr ^ expected.cpu.emulated_fpsr;
+      ASSERT_EQ(diff & ~0x8u, 0u) << std::hex << "exact=" << expected.cpu.emulated_fpsr
+                                  << " lazy=" << actual.cpu.emulated_fpsr;
+      ufc_only += diff != 0;
+    }
+  }
+  printf("LAZY_FP_UPPER_SEQUENCES lazy=%zu plain=%zu ufc_only=%llu\n",
+         lazy_bytes,
+         plain_bytes,
+         (unsigned long long)ufc_only);
+  for (unsigned area = 0; area < lazy_areas.size(); ++area)
+    printf("LAZY_FP_UPPER_AREA %-12s lazy=%llu plain=%llu\n",
+           kCodeAreaNames[area],
+           (unsigned long long)lazy_areas[area],
+           (unsigned long long)plain_areas[area]);
+  const auto body = static_cast<size_t>(CodeArea::kBody);
+  EXPECT_LT(lazy_areas[body], plain_areas[body]);
 }
 
 // enable_eager_fp_environment: FPCR written in one block and used by FP

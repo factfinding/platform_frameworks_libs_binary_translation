@@ -18,6 +18,14 @@ struct ValueLocation {
       0;  // Register/architectural slot index, or byte offset in this activation's spills.
   Bits constant{};
 };
+// berberis.lazy_fp_upper: a V128 kVector location whose `constant.low` is 32
+// or 64 holds a scalar result in that many low bits of the register; the bits
+// above are stale and read as zero. 0 is the whole register.
+inline Bits VectorLocationValue(const ValueLocation& loc, Bits reg) noexcept {
+  if (loc.constant.low == 32) reg.low &= UINT32_MAX;
+  if (loc.constant.low) reg.high = 0;
+  return reg;
+}
 
 // berberis.lazy_flags: how to compute the canonical NZCV (N:3, Z:2, C:1,
 // V:0) of one flag-setting operation from two 64-bit values.

@@ -31,7 +31,9 @@ namespace berberis::opt {
 //   location: u8 (kind << 5 | payload), then
 //     0 own home; 1 home of another slot (u8 slot); 2 GPR (payload);
 //     3 vector register (payload); 4 spill (varint byte offset);
-//     5 constant (8 bytes, 16 for a vector slot).
+//     5 constant (8 bytes, 16 for a vector slot); 6 lazy NZCV (see the
+//     encoder); 7 low 32 or 64 bits of a vector register (payload), the
+//     rest zero (u8 bits; berberis.lazy_fp_upper, VectorLocationValue).
 // Every kRecoveryCheckpoint-th record is a checkpoint: its slots start at
 // their own homes. Other records start from the previous record's locations.
 inline constexpr uint32_t kRecoveryTableMagic = 0x31545242;  // "BRT1"

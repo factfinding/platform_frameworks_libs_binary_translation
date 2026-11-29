@@ -65,8 +65,11 @@ ValueLocation RandomLocation(unsigned slot, uint64_t& seed) {
     case 2:
       if (type == Type::kI64) return {LocationKind::kGpr, type, unsigned((r >> 8) % 32), {}};
       [[fallthrough]];
-    case 3:
-      return {LocationKind::kVector, type, unsigned((r >> 8) % 32), {}};
+    case 3: {
+      // lazy_fp_upper: a V128 value may hold only its low 32 or 64 bits.
+      const uint64_t bits = type == Type::kV128 ? (r >> 16) % 3 * 32 : 0;
+      return {LocationKind::kVector, type, unsigned((r >> 8) % 32), {bits, 0}};
+    }
     case 4: {
       const unsigned bytes = type == Type::kV128 ? 16 : 8;
       return {LocationKind::kSpill, type, unsigned((r >> 8) % (256 - bytes + 1)), {}};
@@ -82,7 +85,8 @@ bool Same(const ValueLocation& a, const ValueLocation& b) {
   return a.kind == b.kind && a.type == b.type &&
          (a.kind == LocationKind::kConstant || a.kind == LocationKind::kFlags
               ? a.constant == b.constant
-              : a.index == b.index);
+              : a.index == b.index &&
+                    (a.kind != LocationKind::kVector || a.constant == b.constant));
 }
 
 void ExpectEqual(const RecoveryTableEntry& expected, const RecoveryTableEntry& actual) {
@@ -136,6 +140,35 @@ TEST(RecoveryTableTest, FlagsLocationsRoundTripAcrossRecords) {
   }
   // Only the NZCV slot may hold one.
   entries[3].slots[5] = entries[3].slots[kNzcvSlot];
+  EXPECT_FALSE(EncodeRecoveryTable(entries, kLayout, &table));
+}
+
+// berberis.lazy_fp_upper: the low 32 or 64 bits of a vector register are a
+// location of their own, also when only the bits change between records.
+TEST(RecoveryTableTest, LowVectorLocationsRoundTripAcrossRecords) {
+  constexpr uint64_t kBits[] = {0, 32, 64};
+  std::vector<RecoveryTableEntry> entries(40);
+  for (unsigned i = 0; i < entries.size(); ++i) {
+    for (unsigned slot = 0; slot < kStateSlots; ++slot)
+      entries[i].slots[slot] = {LocationKind::kHome, SlotType(slot), slot, {}};
+    entries[i].slots[32] = {LocationKind::kVector, Type::kV128, 7, {kBits[i % 3], 0}};
+    entries[i].slots[40] = {
+        LocationKind::kVector, Type::kV128, unsigned(i % 32), {kBits[(i / 3) % 3], 0}};
+    entries[i].host_offset = 64 + 4 * i;
+    entries[i].guest_offset = 4 * i;
+  }
+  std::vector<uint8_t> table;
+  ASSERT_TRUE(EncodeRecoveryTable(entries, kLayout, &table));
+  for (const auto& e : entries) {
+    RecoveryTableEntry decoded;
+    ASSERT_TRUE(DecodeRecoveryTable(table, e.host_offset, &decoded)) << e.host_offset;
+    ExpectEqual(e, decoded);
+  }
+  // Only a V128 value, and only 32 or 64 bits.
+  entries[5].slots[3] = {LocationKind::kVector, Type::kI64, 7, {64, 0}};
+  EXPECT_FALSE(EncodeRecoveryTable(entries, kLayout, &table));
+  entries[5].slots[3] = {LocationKind::kHome, Type::kI64, 3, {}};
+  entries[5].slots[33] = {LocationKind::kVector, Type::kV128, 7, {16, 0}};
   EXPECT_FALSE(EncodeRecoveryTable(entries, kLayout, &table));
 }
 

@@ -278,6 +278,12 @@ struct LiteTranslateParams {
   // a block parameter that its block never reads (kept in its home: the home
   // keeps its old value, which nothing reads either).
   bool enable_dead_parameters = false;
+  // berberis.lazy_fp_upper: a scalar FP result of the unified backend (the
+  // NativeFloat operations, and S and D loads with fp_memory_direct) whose
+  // every use reads at most its low 32 or 64 bits is left in its vector
+  // register without clearing the rest. Exits, edges and recovery clear it
+  // where the whole register becomes guest state. Needs native_fp.
+  bool enable_lazy_fp_upper = false;
   // Not serialized. Receives the [begin, end) guest ranges that were inlined;
   // the caller publishes them as code dependencies of the translation, so
   // invalidating them also invalidates it. Set only on the foreground JIT

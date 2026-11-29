@@ -846,8 +846,10 @@ TEST(RegisterAllocationQuality, SwitchesDisabledByDefaultAndKeyedSeparately) {
   EXPECT_FALSE(p.enable_lazy_flags);
   EXPECT_FALSE(p.enable_loop_alignment);
   EXPECT_FALSE(p.enable_dead_parameters);
+  EXPECT_FALSE(p.enable_lazy_fp_upper);
   EXPECT_FALSE(opt::NativeAllocationOptions{}.lazy_flags);
   for (auto member : {&LiteTranslateParams::enable_lazy_flags,
+                      &LiteTranslateParams::enable_lazy_fp_upper,
                       &LiteTranslateParams::enable_loop_alignment,
                       &LiteTranslateParams::enable_dead_parameters,
                       &LiteTranslateParams::enable_trivial_parameters,

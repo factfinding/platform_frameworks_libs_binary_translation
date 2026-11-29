@@ -83,6 +83,9 @@ bool TestHomeValues() {
 // berberis.lazy_flags under test: BERBERIS_TEST_LAZY_FLAGS, unless a test
 // sets it.
 std::optional<bool> g_lazy_flags;
+// berberis.lazy_fp_upper under test, set by a test: with native FP and direct
+// FP memory accesses, which it needs.
+std::optional<bool> g_lazy_fp_upper;
 void Compile(const std::vector<uint32_t>& words,
              MachineCode& code,
              TranslationMetrics& m,
@@ -103,6 +106,12 @@ void Compile(const std::vector<uint32_t>& words,
   p.enable_lazy_flags = g_lazy_flags.value_or(getenv("BERBERIS_TEST_LAZY_FLAGS") != nullptr);
   p.enable_loop_alignment = getenv("BERBERIS_TEST_LOOP_ALIGNMENT") != nullptr;
   p.enable_dead_parameters = getenv("BERBERIS_TEST_DEAD_PARAMETERS") != nullptr;
+  p.enable_lazy_fp_upper = getenv("BERBERIS_TEST_LAZY_FP_UPPER") != nullptr;
+  if (g_lazy_fp_upper) {
+    p.enable_native_fp = true;
+    p.enable_fp_memory_direct = true;
+    p.enable_lazy_fp_upper = *g_lazy_fp_upper;
+  }
   p.allow_dispatch = false;
   p.enable_integer_ir = true;
   p.enable_unified_native = true;
@@ -2078,6 +2087,75 @@ TEST(UnifiedNativeTest, DataRecoveryMatchesStubRecovery) {
     Compare(results[0], results[1]);
     if (size == kSmaller) EXPECT_LT(sizes[1], sizes[0]);
     if (size == kSame) EXPECT_EQ(sizes[1], sizes[0]);
+  }
+  ASSERT_EQ(sigaction(SIGSEGV, &previous, nullptr), 0);
+  active = nullptr;
+  ASSERT_EQ(munmap(bad, 4096), 0);
+}
+// berberis.lazy_fp_upper: a fault while scalar results and S/D loads keep
+// stale upper parts in their registers. Stub and table recovery both write
+// those registers to the guest state with the upper parts clear, as without
+// the switch (one access keeps its stub, five share a table). Stubs clear
+// the registers themselves, so they get larger.
+TEST(UnifiedNativeTest, LazyFpUpperRecoveryClearsStaleUpperParts) {
+  void* bad = mmap(nullptr, 4096, PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+  ASSERT_NE(bad, MAP_FAILED);
+  struct sigaction action{}, previous{};
+  action.sa_sigaction = Fault;
+  action.sa_flags = SA_SIGINFO;
+  sigemptyset(&action.sa_mask);
+  ASSERT_EQ(sigaction(SIGSEGV, &action, &previous), 0);
+  alignas(16) static uint8_t buffer[64];
+  for (unsigned i = 0; i < sizeof(buffer); ++i) buffer[i] = uint8_t(0x3f + 7 * i);
+  const std::vector<std::vector<uint32_t>> programs{
+      {
+          0x1e620820,  // fmul d0, d1, d2
+          0x1e612803,  // fadd d3, d0, d1
+          0xf9400385,  // ldr x5, [x28] (faults)
+          0x1e632804,  // fadd d4, d0, d3
+      },
+      {
+          0xfd400360,  // ldr d0, [x27]
+          0xbd401b65,  // ldr s5, [x27, #24]
+          0x1e230841,  // fmul s1, s2, s3
+          0x1e602804,  // fadd d4, d0, d0
+          0xf9400385,  // ldr x5, [x28] (faults)
+          0xf9400766,  // ldr x6, [x27, #8]
+          0xfd000b64,  // str d4, [x27, #16]
+          0x1e2128a6,  // fadd s6, s5, s1
+      },
+  };
+  for (const auto& words : programs) {
+    SCOPED_TRACE(words.size());
+    std::vector<CPUState> results;
+    for (bool lazy : {false, true})
+      for (bool data : {false, true}) {
+        g_lazy_fp_upper = lazy;
+        g_data_recovery = data;
+        MachineCode code;
+        TranslationMetrics m;
+        Compile(words, code, m);
+        auto installed = GetDefaultCodePoolInstance()->Add(&code);
+        ASSERT_NE(installed, kNullHostCodeAddr);
+        ThreadState state{};
+        for (unsigned r = 0; r < 31; ++r) state.cpu.x[r] = 0x1000 + 3 * r;
+        state.cpu.x[27] = ToGuestAddr(buffer);
+        state.cpu.x[28] = ToGuestAddr(bad);
+        for (unsigned v = 0; v < 32; ++v)
+          state.cpu.v[v] = (__uint128_t{0x4010203040506070u + v} << 64) |
+                           (0x3ff0000000000000u + (uint64_t{v} << 40));
+        active = &state;
+        fault_seen = 0;
+        ExecuteNative(installed, words, state);
+        EXPECT_EQ(fault_seen, 1);
+        results.push_back(state.cpu);
+      }
+    g_lazy_fp_upper.reset();
+    g_data_recovery.reset();
+    for (unsigned i = 1; i < results.size(); ++i) {
+      SCOPED_TRACE(i);
+      Compare(results[0], results[i]);
+    }
   }
   ASSERT_EQ(sigaction(SIGSEGV, &previous, nullptr), 0);
   active = nullptr;

@@ -348,8 +348,11 @@ class Assembler : public AssemblerBase {
   void Vst(SimdRegister vd, Register rj, int32_t imm12) {
     Emit32(0x2c40'0000 | (EncodeSigned(imm12, 12) << 10) | EncodeRj(rj) | EncodeVd(vd));
   }
-  // Scalar FP accesses of the low 32 or 64 bits of a vector register (FLD.D
-  // leaves its upper 64 bits unspecified).
+  // Scalar FP accesses of the low 32 or 64 bits of a vector register (FLD.S
+  // and FLD.D leave the bits above them unspecified).
+  void FldS(SimdRegister fd, Register rj, int32_t imm12) {
+    Emit32(0x2b00'0000 | (EncodeSigned(imm12, 12) << 10) | EncodeRj(rj) | EncodeVd(fd));
+  }
   void FldD(SimdRegister fd, Register rj, int32_t imm12) {
     Emit32(0x2b80'0000 | (EncodeSigned(imm12, 12) << 10) | EncodeRj(rj) | EncodeVd(fd));
   }

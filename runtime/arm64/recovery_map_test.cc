@@ -52,6 +52,35 @@ TEST(RecoveryMapTest, ReconstructsAllLocationsAndReadsBeforeOverwritingHomes) {
   EXPECT_TRUE(state.slots[34] == (Bits{12, 34}));
   for (unsigned i = 35; i < kStateSlots; ++i) EXPECT_TRUE(state.slots[i] == original.slots[i]);
 }
+// berberis.lazy_fp_upper: a scalar result keeps stale bits above its low 32
+// or 64 in its register; the guest sees them as zero.
+TEST(RecoveryMapTest, RestoresTheLowBitsOfAVectorRegister) {
+  auto r = HomeRecord();
+  GuestState state;
+  std::array<uint64_t, 32> gprs{};
+  std::array<Bits, 32> vectors{};
+  vectors[6] = {0x0123456789abcdef, 0xfedcba9876543210};
+  std::array<std::byte, 16> spills{};
+  r.slots[32] = {LocationKind::kVector, Type::kV128, 6, {64, 0}};
+  r.slots[33] = {LocationKind::kVector, Type::kV128, 6, {32, 0}};
+  r.slots[34] = {LocationKind::kVector, Type::kV128, 6, {}};
+  ASSERT_EQ(Restore(r, {73, 12, state, gprs, vectors, spills}, state), RecoveryStatus::kOk);
+  EXPECT_TRUE(state.slots[32] == (Bits{0x0123456789abcdef, 0}));
+  EXPECT_TRUE(state.slots[33] == (Bits{0x89abcdef, 0}));
+  EXPECT_TRUE(state.slots[34] == vectors[6]);
+  const auto old = state;
+  for (const auto& loc : {ValueLocation{LocationKind::kVector, Type::kV128, 6, {16, 0}},
+                          ValueLocation{LocationKind::kVector, Type::kV128, 6, {64, 1}}}) {
+    r.slots[35] = loc;
+    EXPECT_EQ(Restore(r, {73, 12, state, gprs, vectors, spills}, state),
+              RecoveryStatus::kInvalidLocation);
+    EXPECT_TRUE(state == old);
+  }
+  r.slots[35] = {LocationKind::kHome, Type::kV128, 35, {}};
+  r.slots[3] = {LocationKind::kVector, Type::kI64, 6, {64, 0}};  // Only V128 values.
+  EXPECT_EQ(Restore(r, {73, 12, state, gprs, vectors, spills}, state),
+            RecoveryStatus::kInvalidLocation);
+}
 TEST(RecoveryMapTest, RejectsIncompleteAllocationAndPreservesPreLoadValue) {
   const std::array<uint32_t, 2> words{0x91000400, 0xf9400020};
   auto b = BuildArm64Region(words, 0x4000);
