@@ -79,6 +79,12 @@ class MappedAotImage {
               std::pair<GuestAddr, GuestAddr>* unit = nullptr);
   // Why this thread's last Lookup failed: a static string, for diagnostics.
   static const char* LastLookupFailure();
+  // Whole-unit source checks (live, file and artifact bytes compared) done in
+  // this process, and the guest bytes they compared, for diagnostics.
+  struct SourceCheckStats {
+    uint64_t checks = 0, bytes = 0;
+  };
+  static SourceCheckStats GetSourceCheckStats();
   uint64_t mapped_code_bytes() const;
 
  private:

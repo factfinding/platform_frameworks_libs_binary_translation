@@ -466,6 +466,9 @@ Consumer configuration (read at process startup):
   active compiler job.
 - `BERBERIS_AOT_SYSTEM_SOCKET`: process-only socket override for isolated tests.
 - `BERBERIS_AOT_DIAGNOSTICS=1` / `berberis.aot_diagnostics=1`: bounded hit diagnostics.
+  Every 10 s two log lines summarize the lookups: hits, waits for the AOT mutex
+  and misses by reason; then how long lookups held the mutex by outcome (a miss
+  reason or `hit`, in µs) and the whole-unit source checks done (count, KiB).
 - Existing `BERBERIS_MODE=lite-translate-or-interpret` and tier options still apply.
 - `BERBERIS_CODE_CACHE=0` can isolate AOT from the old persistent JIT cache in tests.
   Existing installations and properties are not changed automatically.

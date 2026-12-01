@@ -94,6 +94,18 @@ bool AotDiagnostics() {
   static ConfigStr diagnostics("BERBERIS_AOT_DIAGNOSTICS", "berberis.aot_diagnostics");
   return diagnostics.get() && *diagnostics.get() == '1';
 }
+// With diagnostics, how long lookups held the mutex, by outcome (a miss
+// reason, or "hit"). g_aot_held_since is when the current holder took it,
+// and zero without diagnostics. Both are used with g_aot_mutex held.
+auto& g_aot_hold_ns = *NewForever<std::map<std::string, uint64_t>>();
+std::chrono::steady_clock::time_point g_aot_held_since{};
+void NoteAotHold(const char* outcome) {
+  if (g_aot_held_since == std::chrono::steady_clock::time_point{}) return;
+  g_aot_hold_ns[outcome] += std::chrono::duration_cast<std::chrono::nanoseconds>(
+                                std::chrono::steady_clock::now() - g_aot_held_since)
+                                .count();
+  g_aot_held_since = {};
+}
 // Called with g_aot_mutex held.
 void ReportAotLookups() {
   static std::chrono::steady_clock::time_point next{};
@@ -110,9 +122,22 @@ void ReportAotLookups() {
         static_cast<unsigned long long>(g_aot_busy_misses.load(std::memory_order_relaxed)),
         static_cast<unsigned long long>(g_aot_fork_misses.load(std::memory_order_relaxed)),
         text.c_str());
+  uint64_t held = 0;
+  std::string by_outcome;
+  for (const auto& [outcome, ns] : g_aot_hold_ns) {
+    held += ns;
+    by_outcome += ", " + outcome + " " + std::to_string(ns / 1000);
+  }
+  const auto checks = MappedAotImage::GetSourceCheckStats();
+  ALOGI("berberis-aot: mutex held %llu us%s; unit source checks %llu (%llu KiB)",
+        static_cast<unsigned long long>(held / 1000),
+        by_outcome.c_str(),
+        static_cast<unsigned long long>(checks.checks),
+        static_cast<unsigned long long>(checks.bytes / 1024));
 }
 // Called with g_aot_mutex held.
 bool MissedBecause(const char* reason) {
+  NoteAotHold(reason);
   ++g_aot_miss_reasons[reason];
   ReportAotLookups();
   return false;
@@ -155,6 +180,8 @@ bool TryMappedAot(GuestAddr pc,
       return false;
     }
   }
+  g_aot_held_since =
+      AotDiagnostics() ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
   // One snapshot per consumer process, including children of a preloaded
   // zygote. It is diagnostic only: the kernel always decides access.
   static pid_t status_pid = 0;
@@ -246,6 +273,7 @@ bool TryMappedAot(GuestAddr pc,
   if (epoch != TranslationCache::GetInstance()->invalidation_epoch())
     return MissedBecause("epoch changed");
   ++g_aot_hits;
+  NoteAotHold("hit");
   ReportAotLookups();
   if (AotDiagnostics() && (g_aot_hits <= 20 || g_aot_hits % 1000 == 0))
     fprintf(stderr,

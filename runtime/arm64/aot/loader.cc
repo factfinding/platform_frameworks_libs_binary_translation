@@ -9,6 +9,7 @@
 #include <unistd.h>
 
 #include <algorithm>
+#include <atomic>
 #include <cstring>
 #include <map>
 #include <mutex>
@@ -172,10 +173,16 @@ bool LookupFails(const char* why) {
   g_lookup_failure = why;
   return false;
 }
+std::atomic<uint64_t> g_source_checks{0}, g_source_check_bytes{0};
 }  // namespace
 
 const char* MappedAotImage::LastLookupFailure() {
   return g_lookup_failure;
+}
+
+MappedAotImage::SourceCheckStats MappedAotImage::GetSourceCheckStats() {
+  return {g_source_checks.load(std::memory_order_relaxed),
+          g_source_check_bytes.load(std::memory_order_relaxed)};
 }
 
 bool MappedAotImage::Lookup(uint64_t file_offset,
@@ -241,6 +248,8 @@ bool MappedAotImage::Lookup(uint64_t file_offset,
         !MappedFileMatches(
             p.source_fd, source_stat, captured.mapping_device, captured.mapping_inode))
       return LookupFails("source capture");
+    g_source_checks.fetch_add(1, std::memory_order_relaxed);
+    g_source_check_bytes.fetch_add(u.source_size, std::memory_order_relaxed);
     Bytes backing(u.source_size);
     if (!ReadAt(p.source_fd, backing.data(), backing.size(), file_offset) ||
         captured.bytes != backing ||
