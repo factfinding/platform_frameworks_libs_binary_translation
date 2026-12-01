@@ -15,6 +15,7 @@
 #include <mutex>
 #include <set>
 
+#include "berberis/base/config_globals.h"
 #include "berberis/guest_os_primitives/guest_map_shadow.h"
 #include "berberis/lite_translator/shared_fp_helper.h"
 #include "berberis/lite_translator/unified_native.h"
@@ -27,6 +28,12 @@
 
 namespace berberis {
 using namespace aot;
+namespace {
+bool RejectionCacheEnabled() {
+  ConfigStr config("BERBERIS_AOT_REJECTION_CACHE", "berberis.aot_rejection_cache");
+  return config.get() && !strcmp(config.get(), "1");
+}
+}  // namespace
 struct MappedAotImage::Impl {
   int fd = -1, source_fd = -1;
   const uint8_t* index = nullptr;
@@ -48,6 +55,12 @@ struct MappedAotImage::Impl {
     timespec mtime, ctime;
   };
   std::map<uint64_t, Verified> verified;
+  // berberis.aot_rejection_cache: a failed check holds the same way. A unit
+  // whose live bytes differ from the file (code that an app restores or
+  // patches in memory) then misses at its other entries without copying and
+  // comparing the unit again, which every lookup did with the AOT mutex held.
+  bool rejection_cache = false;
+  std::map<uint64_t, Verified> rejected;
   std::optional<uint64_t> bias;
   uint64_t mapped_bytes = 0;
   std::mutex mutex;
@@ -77,6 +90,7 @@ std::unique_ptr<MappedAotImage> MappedAotImage::Open(int artifact_fd,
   };
   auto p = std::make_unique<Impl>();
   p->source_range = source_range;
+  p->rejection_cache = RejectionCacheEnabled();
   struct stat st{};
   if (getpagesize() != kPage || fstat(artifact_fd, &st) || !S_ISREG(st.st_mode) ||
       st.st_size < static_cast<int64_t>(sizeof(Header)))
@@ -239,9 +253,13 @@ bool MappedAotImage::Lookup(uint64_t file_offset,
   auto same = [&](const timespec& a, const timespec& b) {
     return a.tv_sec == b.tv_sec && a.tv_nsec == b.tv_nsec;
   };
-  if (auto v = p.verified.find(number);
-      v == p.verified.end() || v->second.epoch != epoch || v->second.size != source_stat.st_size ||
-      !same(v->second.mtime, source_stat.st_mtim) || !same(v->second.ctime, source_stat.st_ctim)) {
+  auto holds = [&](const Impl::Verified& v) {
+    return v.epoch == epoch && v.size == source_stat.st_size &&
+           same(v.mtime, source_stat.st_mtim) && same(v.ctime, source_stat.st_ctim);
+  };
+  if (auto v = p.verified.find(number); v == p.verified.end() || !holds(v->second)) {
+    if (auto r = p.rejected.find(number); r != p.rejected.end() && holds(r->second))
+      return LookupFails("source bytes (known)");
     HotProfileRecord captured;
     if (!CaptureCodeSourceRecord(pc, u.source_size, &captured, kMaxUnitSourceBytes) ||
         captured.file_offset != file_offset ||
@@ -251,16 +269,22 @@ bool MappedAotImage::Lookup(uint64_t file_offset,
     g_source_checks.fetch_add(1, std::memory_order_relaxed);
     g_source_check_bytes.fetch_add(u.source_size, std::memory_order_relaxed);
     Bytes backing(u.source_size);
-    if (!ReadAt(p.source_fd, backing.data(), backing.size(), file_offset) ||
-        captured.bytes != backing ||
-        memcmp(backing.data(), p.index + u.source_offset, backing.size()))
+    if (!ReadAt(p.source_fd, backing.data(), backing.size(), file_offset))
       return LookupFails("source bytes");
     // A write within the timestamp granularity may keep the modification
     // time: a file modified in the last two seconds is checked every time.
     timespec now{};
     clock_gettime(CLOCK_REALTIME, &now);
-    if (now.tv_sec - source_stat.st_mtim.tv_sec >= 2)
-      p.verified[number] = {epoch, source_stat.st_size, source_stat.st_mtim, source_stat.st_ctim};
+    const bool keep = now.tv_sec - source_stat.st_mtim.tv_sec >= 2;
+    const Impl::Verified check{
+        epoch, source_stat.st_size, source_stat.st_mtim, source_stat.st_ctim};
+    if (captured.bytes != backing ||
+        memcmp(backing.data(), p.index + u.source_offset, backing.size())) {
+      if (keep && p.rejection_cache) p.rejected[number] = check;
+      return LookupFails("source bytes");
+    }
+    p.rejected.erase(number);
+    if (keep) p.verified[number] = check;
   }
   const auto& c = p.chunks[u.chunk];
   // The artifact is immutable once open: its code is hashed when first bound.

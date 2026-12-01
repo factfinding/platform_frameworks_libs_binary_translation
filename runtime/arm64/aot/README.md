@@ -118,6 +118,13 @@ region stops earlier. Guest remaps, source changes and configuration mismatches
 fall back to JIT. Publication remains inside `TranslationCache`; a concurrent
 invalidator can reject a prepared result.
 
+A unit's passed byte check is kept while the invalidation epoch and the source
+file's size and times hold. With `berberis.aot_rejection_cache=1` (default off)
+a failed check is kept the same way: the other entries of a unit whose live code
+differs from the file, because an app restores or patches it in memory, then
+miss as `source bytes (known)` instead of copying and comparing the unit again
+with the AOT mutex held.
+
 Backing-file identity means the inode the mapping reports and the device too,
 except on overlayfs (`source_identity.h`, `berberis.overlay_identity`, default
 on; 0 compares devices exactly). Waydroid's `/system` and `/vendor` are overlays
@@ -469,6 +476,8 @@ Consumer configuration (read at process startup):
   Every 10 s two log lines summarize the lookups: hits, waits for the AOT mutex
   and misses by reason; then how long lookups held the mutex by outcome (a miss
   reason or `hit`, in µs) and the whole-unit source checks done (count, KiB).
+- `BERBERIS_AOT_REJECTION_CACHE=1` / `berberis.aot_rejection_cache=1`: keep failed
+  unit byte checks (above). Default off.
 - Existing `BERBERIS_MODE=lite-translate-or-interpret` and tier options still apply.
 - `BERBERIS_CODE_CACHE=0` can isolate AOT from the old persistent JIT cache in tests.
   Existing installations and properties are not changed automatically.

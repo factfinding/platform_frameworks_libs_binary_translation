@@ -398,6 +398,63 @@ TEST_F(MappedAotTest, FullAnalysisWindowParticipatesInInvalidation) {
   cache->InvalidateGuestRange(Pc() + 128, Pc() + 132);
   EXPECT_EQ(cache->GetHostCodePtr(Pc())->load(), kEntryNotTranslated);
 }
+// berberis.aot_rejection_cache: a unit whose live code differs from the file
+// (an app restores or patches its code in memory) fails its source check
+// once; later lookups reuse the failure, without copying and comparing the
+// unit, until the invalidation epoch moves. Without the switch every lookup
+// checks the unit again.
+TEST_F(MappedAotTest, FailedSourceCheckIsKeptUntilTheGuestCodeChanges) {
+  Build();
+  // Not modified recently, so checks are kept.
+  const timespec old_times[2]{{1000000000, 0}, {1000000000, 0}};
+  ASSERT_EQ(futimens(source_, old_times), 0);
+  // Writes the live code at Pc(), not the file.
+  auto set_live = [&](uint32_t word) {
+    ASSERT_EQ(mprotect(maps_[0], 8192, PROT_READ | PROT_WRITE), 0);
+    memcpy(static_cast<uint8_t*>(maps_[0]) + 4096, &word, sizeof(word));
+    ASSERT_EQ(mprotect(maps_[0], 8192, PROT_READ | PROT_EXEC), 0);
+  };
+  ASSERT_NO_FATAL_FAILURE(set_live(0x91002000));  // add x0, x0, #8; the file has #7.
+  struct RestoreEnv {
+    const char* key = "BERBERIS_AOT_REJECTION_CACHE";
+    bool present = getenv(key) != nullptr;
+    std::string value = present ? getenv(key) : "";
+    ~RestoreEnv() {
+      if (present)
+        setenv(key, value.c_str(), 1);
+      else
+        unsetenv(key);
+    }
+  } restore;
+  HostCodePiece code{};
+  size_t coverage;
+  for (const bool keep : {false, true}) {
+    ASSERT_EQ(setenv(restore.key, keep ? "1" : "0", 1), 0);
+    auto image = MappedAotImage::Open(output_, source_, params_, &error_);
+    ASSERT_NE(image, nullptr) << error_;
+    const auto before = MappedAotImage::GetSourceCheckStats();
+    EXPECT_FALSE(image->Lookup(4096, Pc(), &code, &coverage));
+    EXPECT_STREQ(MappedAotImage::LastLookupFailure(), "source bytes");
+    EXPECT_FALSE(image->Lookup(4096, Pc(), &code, &coverage));
+    EXPECT_STREQ(MappedAotImage::LastLookupFailure(),
+                 keep ? "source bytes (known)" : "source bytes");
+    EXPECT_EQ(MappedAotImage::GetSourceCheckStats().checks - before.checks, keep ? 1u : 2u);
+  }
+  // A kept failure holds while the epoch does, like a passed check, also
+  // after the live code is restored: guest code changes move the epoch.
+  auto image = MappedAotImage::Open(output_, source_, params_, &error_);
+  ASSERT_NE(image, nullptr) << error_;
+  EXPECT_FALSE(image->Lookup(4096, Pc(), &code, &coverage));
+  ASSERT_NO_FATAL_FAILURE(set_live(0x91001c00));
+  EXPECT_FALSE(image->Lookup(4096, Pc(), &code, &coverage));
+  EXPECT_STREQ(MappedAotImage::LastLookupFailure(), "source bytes (known)");
+  TranslationCache::GetInstance()->InvalidateGuestRange(Pc(), Pc() + 4);
+  ASSERT_TRUE(image->Lookup(4096, Pc(), &code, &coverage)) << MappedAotImage::LastLookupFailure();
+  ThreadState state{};
+  state.cpu.x[0] = 100;
+  Run(code, Pc(), state);
+  EXPECT_EQ(state.cpu.x[0], 107u);
+}
 uintptr_t aot_fault, aot_recovery;
 volatile sig_atomic_t aot_fault_seen;
 void AotRecover(int sig, siginfo_t*, void* context) {
