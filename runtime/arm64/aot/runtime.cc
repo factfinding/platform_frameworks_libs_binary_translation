@@ -167,6 +167,9 @@ bool TryMappedAot(GuestAddr pc,
     g_aot_fork_misses.fetch_add(1, std::memory_order_relaxed);
     return false;
   }
+  // An open artifact keeps descriptors that a zygote fork rejects. A zygote's
+  // preload uses the JIT; its fork children open the artifacts themselves.
+  if (InZygoteProcess()) return false;
   std::unique_lock lock(g_aot_mutex, std::try_to_lock);
   if (!lock.owns_lock()) {
     const auto start = std::chrono::steady_clock::now();

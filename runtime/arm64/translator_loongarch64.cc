@@ -1501,7 +1501,9 @@ berberis_HandleLiteRuntime(ThreadState* state, uint64_t operand, LiteRuntimeOper
 extern "C" __attribute__((used, __visibility__("hidden"))) void
 berberis_HandleLiteCounterThresholdReached(ThreadState* state) {
   const GuestAddr pc = state->cpu.insn_addr;
-  if (g_background_gear_up_workers) {
+  // A zygote (an app zygote's preload) must not start a worker: it gears up
+  // on this thread. Its fork children start their own workers.
+  if (g_background_gear_up_workers && !InZygoteProcess()) {
     // Keep running the first-gear code while a worker compiles the gear-up.
     // Anything else at pc has nothing to upgrade, as for TranslateRegion.
     if (TranslationCache::GetInstance()->RestartInvocationCount(pc))

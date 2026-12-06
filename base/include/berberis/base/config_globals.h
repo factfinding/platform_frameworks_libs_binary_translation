@@ -41,6 +41,14 @@ const char* GetAppPackageName();
 void SetAppPrivateDir(std::string_view name);
 const char* GetAppPrivateDir();
 
+// True in zygote, zygote64, webview_zygote and app zygotes (<process>_zygote),
+// which can run guest code in their preload. Such a process must stay forkable:
+// ART aborts the fork unless the process is single-threaded (checked before
+// the native bridge's preZygoteFork callback), and the fork fails on open
+// descriptors it does not recognize. So it starts no translator threads and
+// keeps no cache or AOT files open; its children start them as usual.
+bool InZygoteProcess();
+
 const char* GetTracingConfig();
 
 const char* GetTranslationModeConfig();

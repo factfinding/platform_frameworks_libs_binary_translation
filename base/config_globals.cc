@@ -129,6 +129,17 @@ const char* GetAppPrivateDir() {
   return g_app_private_dir;
 }
 
+bool InZygoteProcess() {
+#if defined(__BIONIC__)
+  // AndroidRuntime::setArgv0 also sets the program name when a zygote names
+  // itself or a child.
+  const std::string_view name = getprogname();
+  return name == "zygote" || name == "zygote64" || name.ends_with("_zygote");
+#else
+  return false;
+#endif
+}
+
 namespace {
 
 std::string ToString(ConfigFlag flag) {

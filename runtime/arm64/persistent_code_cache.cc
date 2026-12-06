@@ -2332,6 +2332,9 @@ PersistentCodeCache* GetPersistentCodeCache() {
     // optional cache; replacing the slot would strand a live parent worker.
     return old->pid == pid ? old->cache.load(std::memory_order_acquire) : nullptr;
   }
+  // No worker thread or open shards in a zygote. Nothing is published, so each
+  // fork child chooses its own cache.
+  if (InZygoteProcess()) return nullptr;
   // Register even for a disabled cache, before publishing state. A later real
   // fork must be able to choose its own configuration and start a fresh worker.
   RegisterForkHandlers();
