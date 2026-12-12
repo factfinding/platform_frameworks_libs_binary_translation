@@ -189,6 +189,7 @@ cc_test {
         "linker_executable_segments_test.cc",
         "native_art_hooks_test.cc",
         "guest_jni_env_loongarch64_test.cc",
+        "guest_mmap_seal_loongarch64_test.cc",
         "native_jni_hooks_test.cc",
         "native_linker_bridge_test.cc",
         "runtime_library_loongarch64_test.cc",

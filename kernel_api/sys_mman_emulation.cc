@@ -20,6 +20,7 @@
 
 #include <cerrno>
 // region digitalis
+#include <fcntl.h>
 #if defined(NATIVE_BRIDGE_GUEST_ARCH_ARM64)
 #include <algorithm>
 #include <cstdint>
@@ -58,6 +59,29 @@ void UpdateGuestProt(int guest_prot, void* addr, size_t length) {
   }
 }
 
+// region digitalis - read-only ashmem regions backed by memfd
+// Without /dev/ashmem (Waydroid on a mainline kernel, sys.use_memfd=true),
+// libcutils backs ashmem regions with memfd, and ashmem_set_prot_region(PROT_READ)
+// adds F_SEAL_FUTURE_WRITE. The kernel then refuses only shared writable
+// mappings, while the ashmem driver refuses every mapping that asks for more
+// than the region's protection mask. Guest code written for ashmem relies on
+// that: UC's WebView core (libwebviewuc.so) tests whether a region is read-only
+// with mmap(PROT_READ | PROT_WRITE, MAP_PRIVATE) and crashes when a read-only
+// region maps. Guest mprotect() on an existing mapping is not covered.
+#if defined(F_GET_SEALS) && defined(F_SEAL_FUTURE_WRITE)
+bool IsReadOnlyMemfdRegion(int fd) {
+  int saved_errno = errno;
+  int seals = fcntl(fd, F_GET_SEALS);
+  errno = saved_errno;
+  return seals != -1 && (seals & F_SEAL_FUTURE_WRITE) != 0;
+}
+#else
+bool IsReadOnlyMemfdRegion(int) {
+  return false;
+}
+#endif
+// endregion
+
 }  // namespace
 
 // ATTENTION: the order of mmap/mprotect/munmap and SetExecutable/ClearExecutable is essential!
@@ -68,6 +92,12 @@ void UpdateGuestProt(int guest_prot, void* addr, size_t length) {
 // it might pick up an already obsolete code.
 
 void* MmapForGuest(void* addr, size_t length, int prot, int flags, int fd, off64_t offset) {
+  // region digitalis
+  if ((prot & PROT_WRITE) && fd >= 0 && !(flags & MAP_ANONYMOUS) && IsReadOnlyMemfdRegion(fd)) {
+    errno = EPERM;
+    return MAP_FAILED;
+  }
+  // endregion
   void* result = mmap64(addr, length, ToHostProt(prot), flags, fd, offset);
   if (result != MAP_FAILED) {
     UpdateGuestProt(prot, result, length);
