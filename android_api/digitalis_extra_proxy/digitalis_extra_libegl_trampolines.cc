@@ -50,8 +50,12 @@
 // share the address space and the pointee layout is identical; only the
 // register class matters to the trampoline generator. Integer widths and float
 // parameters follow the ANGLE prototypes exactly.
+//
+// LoongArch64 hosts run Mesa as the GLES driver, not ANGLE. There the same
+// override covers the Mesa extension procs of digitalis_extra_egl_mesa_procs.cc;
+// the ANGLE table stays x86_64-only.
 
-#if defined(__x86_64__)
+#if defined(__x86_64__) || defined(__loongarch__)
 
 #include <cstdint>
 #include <cstring>
@@ -65,8 +69,17 @@
 
 #include "register_extra_trampolines.h"
 
+#if defined(__loongarch__)
+#include "digitalis_extra_egl_mesa_procs.h"
+#endif
+
 namespace berberis {
 namespace {
+
+using EglGenericFn = void (*)();
+using PFN_eglGetProcAddress = EglGenericFn (*)(const char*);
+
+#if defined(__x86_64__)
 
 // Self-contained GL/EGL scalar typedefs (no EGL/GLES headers needed).
 using GLboolean_t = uint8_t;
@@ -80,9 +93,6 @@ using GLbitfield_t = uint32_t;
 using GLsizeiptr_t = intptr_t;
 using EGLBoolean_t = uint32_t;
 using EGLint_t = int32_t;
-
-using EglGenericFn = void (*)();
-using PFN_eglGetProcAddress = EglGenericFn (*)(const char*);
 
 // Registers `fn` as guest-callable with the auto-generated marshaller for the
 // exact host signature FuncPtr.
@@ -338,6 +348,22 @@ const AngleProc* FindAngleProc(const char* name) {
   return nullptr;
 }
 
+using ExtraProc = AngleProc;
+
+const ExtraProc* FindExtraProc(const char* name) {
+  return FindAngleProc(name);
+}
+
+#else  // defined(__loongarch__)
+
+using ExtraProc = ExtraEglProc;
+
+const ExtraProc* FindExtraProc(const char* name) {
+  return FindMesaEglProc(name);
+}
+
+#endif  // defined(__x86_64__)
+
 // Chained override of the upstream eglGetProcAddress custom trampoline. The
 // callee is a ChainedTrampoline holding the primary's {marshal_and_call, thunk};
 // the thunk is the host eglGetProcAddress itself (the primary table binds it).
@@ -357,7 +383,7 @@ void DoDigitalisEglGetProcAddress(HostCode callee, ThreadState* state) {
     return;  // Upstream wrapped it (or nothing to retry).
   }
 
-  const AngleProc* proc = FindAngleProc(proc_name);
+  const ExtraProc* proc = FindExtraProc(proc_name);
   if (proc == nullptr) {
     return;  // Not covered here either; keep the upstream NULL.
   }
@@ -382,4 +408,4 @@ REGISTER_DIGITALIS_EXTRA_TRAMPOLINE_OVERRIDES("libEGL.so", kDigitalisLibEGLOverr
 }  // namespace
 }  // namespace berberis
 
-#endif  // defined(__x86_64__)
+#endif  // defined(__x86_64__) || defined(__loongarch__)

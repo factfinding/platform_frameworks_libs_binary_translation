@@ -53,6 +53,7 @@ cc_library_static {
         "digitalis_extra_libnativehelper_trampolines.cc",
         "digitalis_extra_libbinder_ndk_trampolines.cc",
         "digitalis_extra_libcamera2ndk_trampolines.cc",
+        "digitalis_extra_egl_mesa_procs.cc",
         "digitalis_extra_libegl_trampolines.cc",
         "digitalis_extra_libglesv2_trampolines.cc",
         "digitalis_extra_libnativebridge_trampolines.cc",
@@ -61,6 +62,13 @@ cc_library_static {
         "digitalis_host_call_redirect.cc",
     ],
     // Sources are individually guarded by their supported host architectures.
+}
+
+// The Mesa extension procs of the eglGetProcAddress override, called from guest
+// code. Runs in the LoongArch64 device suite, which links the library above.
+filegroup {
+    name: "berberis_digitalis_extra_egl_mesa_procs_test_srcs",
+    srcs: ["digitalis_extra_egl_mesa_procs_test.cc"],
 }
 
 // Host-side ground-truth verification of the libcamera2ndk shared-camera V2
