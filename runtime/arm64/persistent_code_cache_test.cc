@@ -709,6 +709,66 @@ TEST_F(PersistentCodeCacheTest, BundleRelocatesEveryEntryDispatchAndRecoveryPoin
   EXPECT_EQ(state.cpu.insn_addr, Pc(1) + 12 + 4096);
 }
 
+// berberis.data_recovery: the memory accesses of the second entry share a
+// recovery table, whose link is relative to that entry, as the signal handler
+// reads it. Decode once checked it against the whole bundle, so no such record
+// could ever be read back.
+TEST_F(PersistentCodeCacheTest, BundleDataRecoveryTailsSurviveDiskRelocation) {
+  Source({
+      0x94000400,  // bl +0x1000
+      0x91000442,  // add x2, x2, #1
+      0xb1000463,  // adds x3, x3, #1
+      0xf9400380,  // ldr x0, [x28]
+      0xf9400781,  // ldr x1, [x28, #8]
+      0xf9000b82,  // str x2, [x28, #16]
+      0x3dc00b84,  // ldr q4, [x28, #32]
+      0x8b010005,  // add x5, x0, x1
+      0x14000400,  // b +0x1000
+  });
+  auto params = Params();
+  params.enable_region_bundles = true;
+  params.enable_reg_mapping = true;
+  params.enable_guest_memory = true;
+  params.allow_dispatch = true;
+  params.enable_unified_native = true;
+  params.enable_forward_links = true;
+  params.enable_data_recovery = true;
+  auto relocated = params;
+  relocated.end_pc = Pc(1) + words_.size() * 4;
+  MachineCode fresh;
+  fresh.RecordCodeReferences(true);
+  ASSERT_TRUE(std::get<0>(TryLiteTranslateRegionBundle(Pc(1), &fresh, relocated)));
+  ASSERT_GE(fresh.entry_points().size(), 2u);
+  bool tail = false;
+  for (const auto& rel : fresh.relocations())
+    tail |= rel.type == RelocationType::RelocRecoveryPoint && (rel.data & 1) &&
+            static_cast<uint32_t>(rel.data) > fresh.entry_points()[1].host_offset;
+  ASSERT_TRUE(tail) << "no data recovery tail in the second entry";
+  {
+    PersistentCodeCache writer(cache_dir_);
+    Save(writer, params);
+  }
+  PersistentCodeCacheOptions options;
+  options.prewarm = false;
+  PersistentCodeCache reader(cache_dir_, options);
+  reader.WaitForIdle();
+  auto ticket = reader.Prepare(Pc(1), relocated);
+  MachineCode code;
+  size_t size;
+  EXPECT_FALSE(LoadResident(reader, ticket, relocated, &code, &size));  // Queues the read.
+  reader.WaitForIdle();
+  ASSERT_TRUE(LoadResident(reader, ticket, relocated, &code, &size));
+  EXPECT_EQ(reader.stats().rejected, 0u);
+  EXPECT_EQ(code.entry_points(), fresh.entry_points());
+  ASSERT_EQ(code.install_size(), fresh.install_size());
+  EXPECT_EQ(memcmp(code.AddrAs<uint8_t>(0), fresh.AddrAs<uint8_t>(0), code.install_size()), 0);
+  ASSERT_EQ(code.relocations().size(), fresh.relocations().size());
+  for (size_t i = 0; i < code.relocations().size(); ++i) {
+    EXPECT_EQ(code.relocations()[i].pc, fresh.relocations()[i].pc);
+    EXPECT_EQ(code.relocations()[i].data, fresh.relocations()[i].data);
+  }
+}
+
 TEST_F(PersistentCodeCacheTest, BundleRejectsMalformedEntryMetadataWithValidChecksum) {
   Source({0x94000400, 0x91000400, 0xd65f03c0});
   auto params = Params();

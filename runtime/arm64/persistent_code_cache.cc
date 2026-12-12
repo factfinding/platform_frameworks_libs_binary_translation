@@ -341,11 +341,10 @@ bool Decode(const Bytes& data, Record& out) {
   out.recovery.reserve(count);
   for (size_t i = 0; i < count; ++i) {
     uint64_t pc = r.Number(), target = r.Number();
-    // Bit 0 marks a data-driven recovery tail (berberis.data_recovery), whose
-    // link and table the signal handler reads unchecked.
+    // Bit 0 marks a data-driven recovery tail (berberis.data_recovery); its
+    // link and table are validated below, once the entries are known.
     const uint64_t tail = target & ~uint64_t{1};
-    if (!r.ok || pc % 4 || tail % 4 || pc >= out.code.size() || tail >= out.code.size() ||
-        ((target & 1) && !ValidDataRecoveryTail(out.code, static_cast<uint32_t>(tail))))
+    if (!r.ok || pc % 4 || tail % 4 || pc >= out.code.size() || tail >= out.code.size())
       return false;
     out.recovery.emplace_back(pc, target);
   }
@@ -360,7 +359,28 @@ bool Decode(const Bytes& data, Record& out) {
                            static_cast<uint32_t>(host_offset),
                            static_cast<uint32_t>(host_size)});
   }
-  return r.ok && r.pos == payload.size() && ValidEntries(out);
+  if (!r.ok || r.pos != payload.size() || !ValidEntries(out)) return false;
+  // The signal handler reads the link and table of each tail unchecked. Each
+  // entry of a region bundle is its own code object: its links and tables are
+  // relative to the entry's start, which the handler finds from the link
+  // (LookupRecoveryAtTail). Checking them against the whole bundle rejected
+  // every bundle with a tail outside its first entry: 42% of bilibili's
+  // records could never be read, so each start compiled and wrote them again.
+  for (auto [pc, target] : out.recovery) {
+    if (!(target & 1)) continue;
+    const uint32_t tail = target & ~uint32_t{1};
+    uint32_t begin = 0, size = out.code.size();
+    for (const auto& e : out.entries) {
+      if (tail >= e.host_offset && tail - e.host_offset < e.host_size) {
+        begin = e.host_offset;
+        size = e.host_size;
+        break;
+      }
+    }
+    if (!ValidDataRecoveryTail(std::span(out.code).subspan(begin, size), tail - begin))
+      return false;
+  }
+  return true;
 }
 
 bool SafeFile(int fd, bool directory = false) {
