@@ -37,15 +37,7 @@ void UndefinedInsn(GuestAddr pc) {
   uint32_t code;
   memcpy(&code, addr, sizeof(code));
   TRACE_AND_ALOGE("Undefined arm64 instruction 0x%" PRIx32 " at %p", code, addr);
-#ifdef __GLIBC__
-  // Our old 2.17 glibc has a bug resulting in raise() failing after any CLONE_VM.
-  // Work around by calling tgkill directly.
-  pid_t pid = syscall(__NR_getpid);
-  pid_t tid = syscall(__NR_gettid);
-  syscall(SYS_tgkill, pid, tid, SIGILL);
-#else
-  raise(SIGILL);
-#endif
+  RaiseGuestFaultSignal(SIGILL);
 }
 
 void BreakpointInsn(ThreadState* state) {
@@ -77,12 +69,8 @@ void BreakpointInsn(ThreadState* state) {
   info.si_uid = getuid();
   info.si_value.sival_ptr = &stop;
   CHECK_EQ(syscall(__NR_rt_tgsigqueueinfo, stop.pid, stop.tid, SIGTRAP, &info), 0);
-#elif defined(__GLIBC__)
-  pid_t pid = syscall(__NR_getpid);
-  pid_t tid = syscall(__NR_gettid);
-  syscall(SYS_tgkill, pid, tid, SIGTRAP);
 #else
-  raise(SIGTRAP);
+  RaiseGuestFaultSignal(SIGTRAP);
 #endif
 }
 

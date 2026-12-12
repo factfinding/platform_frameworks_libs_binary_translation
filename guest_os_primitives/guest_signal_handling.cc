@@ -441,6 +441,11 @@ void GuestThread::SetSignalFromHost(const siginfo_t& host_info) {
     guest_info->si_signo = SIGTRAP;
     guest_info->si_code = TRAP_BRKPT;
     guest_info->si_addr = ToHostAddr<void>(GetInsnAddr(GetCPUState(*state_)));
+  } else if (IsGuestFaultSignal(host_info)) {
+    // Raised by Berberis for the current guest instruction.
+    *guest_info = {};
+    guest_info->si_signo = host_info.si_signo;
+    guest_info->si_code = host_info.si_signo == SIGILL ? ILL_ILLOPC : TRAP_BRKPT;
   }
   switch (host_info.si_signo) {
     case SIGILL:
@@ -450,7 +455,13 @@ void GuestThread::SetSignalFromHost(const siginfo_t& host_info) {
     case SIGTRAP:
     // endregion
     case SIGFPE: {
-      guest_info->si_addr = ToHostAddr<void>(GetInsnAddr(GetCPUState(*state_)));
+      // Only a fault has an address. A signal sent with kill, tgkill or
+      // sigqueue (si_code <= 0) keeps si_pid and si_uid, which share the
+      // storage of si_addr: guest code compares them with its own ids to tell
+      // the signals it sends itself from a debugger's.
+      if (guest_info->si_code > 0) {
+        guest_info->si_addr = ToHostAddr<void>(GetInsnAddr(GetCPUState(*state_)));
+      }
       break;
     }
     case SIGSYS: {

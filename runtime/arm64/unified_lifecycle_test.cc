@@ -10,6 +10,7 @@
 #include <cstring>
 #include <functional>
 #include <thread>
+#include <utility>
 #include <vector>
 #include "../../guest_os_primitives/arm64/guest_context_arch.h"
 #include "berberis/guest_abi/guest_call.h"
@@ -23,6 +24,7 @@
 #include "berberis/runtime/berberis.h"
 #include "berberis/runtime_primitives/code_pool.h"
 #include "berberis/runtime_primitives/host_function_wrapper_impl.h"
+#include "berberis/runtime_primitives/interpret_helpers.h"
 #include "berberis/runtime_primitives/runtime_library.h"
 #include "berberis/runtime_primitives/translation_cache.h"
 #include "gtest/gtest.h"
@@ -268,6 +270,100 @@ TEST(UnifiedLifecycleTest, RealFaultDeliversNativeHandlerAndResumesEditedGuestPc
     EXPECT_EQ(seen[1], 107u);
     EXPECT_TRUE(SetGuestSignalHandler(SIGSEGV, &old, nullptr, &error));
     munmap(bad, 4096);
+  });
+}
+// The handler stores the first three words of its siginfo: signo/errno,
+// code, and the union word holding si_addr or si_pid/si_uid.
+std::vector<uint32_t> SiginfoRecorder() {
+  return {
+      Ldr(3, 1, 0), Str(3, 19, 0), Ldr(3, 1, 8), Str(3, 19, 8), Ldr(3, 1, 16), Str(3, 19, 16), Ret};
+}
+// Guest code compares si_pid and si_uid of SIGILL/SIGTRAP/SIGFPE with its own
+// ids to tell the signals it sends itself from a debugger's.
+TEST(UnifiedLifecycleTest, SignalSentByProcessKeepsSenderIds) {
+  Isolated([] {
+    NativeGuest handler(SiginfoRecorder());
+    ASSERT_TRUE(handler.valid);
+    auto* thread = GetCurrentGuestThread();
+    auto& cpu = thread->state()->cpu;
+    std::array<uint64_t, 3> seen{};
+    cpu.x[19] = ToGuestAddr(seen.data());
+    cpu.insn_addr = 0x7000123450;
+    for (int signo : {SIGILL, SIGTRAP, SIGFPE}) {
+      for (int code : {SI_USER, SI_TKILL, SI_QUEUE}) {
+        auto sa = Action(handler.pc);
+        Guest_sigaction old{};
+        int error = 0;
+        ASSERT_TRUE(SetGuestSignalHandler(signo, &sa, &old, &error));
+        seen = {};
+        thread->TestAndEnablePendingSignals();
+        siginfo_t info{};
+        info.si_signo = signo;
+        info.si_code = code;
+        info.si_pid = 1234;
+        info.si_uid = 5678;
+        thread->SetSignalFromHost(info);
+        thread->ProcessPendingSignals();
+        EXPECT_EQ(static_cast<int>(seen[0]), signo) << signo << " " << code;
+        EXPECT_EQ(static_cast<int>(seen[1]), code) << signo << " " << code;
+        EXPECT_EQ(seen[2], (uint64_t{5678} << 32) | 1234) << signo << " " << code;
+        EXPECT_TRUE(SetGuestSignalHandler(signo, &old, nullptr, &error));
+      }
+    }
+  });
+}
+TEST(UnifiedLifecycleTest, KernelFaultReportsGuestInstruction) {
+  Isolated([] {
+    NativeGuest handler(SiginfoRecorder());
+    ASSERT_TRUE(handler.valid);
+    auto* thread = GetCurrentGuestThread();
+    auto& cpu = thread->state()->cpu;
+    std::array<uint64_t, 3> seen{};
+    cpu.x[19] = ToGuestAddr(seen.data());
+    cpu.insn_addr = 0x7000123450;
+    for (auto [signo, code] : {std::pair{SIGILL, ILL_ILLOPC},
+                               std::pair{SIGTRAP, TRAP_BRKPT},
+                               std::pair{SIGFPE, FPE_INTDIV}}) {
+      auto sa = Action(handler.pc);
+      Guest_sigaction old{};
+      int error = 0;
+      ASSERT_TRUE(SetGuestSignalHandler(signo, &sa, &old, &error));
+      seen = {};
+      thread->TestAndEnablePendingSignals();
+      siginfo_t info{};
+      info.si_signo = signo;
+      info.si_code = code;
+      info.si_addr = reinterpret_cast<void*>(0x1111);
+      thread->SetSignalFromHost(info);
+      thread->ProcessPendingSignals();
+      EXPECT_EQ(static_cast<int>(seen[1]), code) << signo;
+      EXPECT_EQ(seen[2], 0x7000123450u) << signo;
+      EXPECT_TRUE(SetGuestSignalHandler(signo, &old, nullptr, &error));
+    }
+  });
+}
+// Berberis raises SIGILL itself for an undefined instruction. The guest must
+// see it as the kernel reports one: ILL_ILLOPC at the instruction.
+TEST(UnifiedLifecycleTest, UndefinedInstructionRaisesIllegalOpcodeAtGuestPc) {
+  Isolated([] {
+    NativeGuest handler(SiginfoRecorder());
+    ASSERT_TRUE(handler.valid);
+    auto* thread = GetCurrentGuestThread();
+    auto& cpu = thread->state()->cpu;
+    std::array<uint64_t, 3> seen{};
+    cpu.x[19] = ToGuestAddr(seen.data());
+    // UndefinedInsn reads the instruction: use a zero word of the handler's page.
+    const GuestAddr pc = handler.pc + 256;
+    cpu.insn_addr = pc;
+    auto sa = Action(handler.pc);
+    Guest_sigaction old{};
+    int error = 0;
+    ASSERT_TRUE(SetGuestSignalHandler(SIGILL, &sa, &old, &error));
+    UndefinedInsn(pc);
+    EXPECT_EQ(seen[0], uint64_t{SIGILL});
+    EXPECT_EQ(static_cast<int>(seen[1]), ILL_ILLOPC);
+    EXPECT_EQ(seen[2], pc);
+    EXPECT_TRUE(SetGuestSignalHandler(SIGILL, &old, nullptr, &error));
   });
 }
 thread_local GuestAddr nested_handler;
