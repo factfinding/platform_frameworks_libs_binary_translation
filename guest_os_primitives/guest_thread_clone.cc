@@ -147,27 +147,35 @@ pid_t CloneGuestThread(GuestThread* thread,
   if (!(flags & CLONE_VM)) {
     ScopedSignalBlocker signal_blocker;
     TranslationCache* cache = TranslationCache::GetInstance();
-    // fork's pthread_atfork handlers are not run by this syscall path. Freeze
-    // the cache before copying it, then discard transactions whose producer
-    // threads did not survive in the child. Do not change the parent's cache.
+    // A thread of a CLONE_VM process must not wait for translator locks (see
+    // GuestThread::in_vm_clone_process). Its fork child keeps the flag, so it
+    // never translates and never uses the locks it would inherit.
+    const bool freeze_translator = !thread->in_vm_clone_process();
+#if defined(__loongarch__)
+    auto* code_pool = GetDefaultCodePoolInstance();
+#endif
+    if (freeze_translator) {
+      // fork's pthread_atfork handlers are not run by this syscall path. Freeze
+      // the cache before copying it, then discard transactions whose producer
+      // threads did not survive in the child. Do not change the parent's cache.
 #if defined(__loongarch__) && defined(NATIVE_BRIDGE_GUEST_ARCH_ARM64)
-    PreparePersistentCodeCacheForFork();
-    PrepareFallbackMonitorForFork();
+      PreparePersistentCodeCacheForFork();
+      PrepareFallbackMonitorForFork();
 #endif
 #if defined(__loongarch__)
-    // A vanished thread may otherwise leave the wrapped-host-call registry
-    // locked in the child. Freeze its map as well as the translation cache.
-    // Registration and dispatch release this lock before entering guest/host
-    // code or acquiring the translation-cache publication lock.
-    PrepareHostCallsForFork();
-    // Add() locks before checking the process identity. Resetting executable
-    // regions in the child cannot repair a mutex inherited from a vanished
-    // installing thread. Code installation releases the pool lock before
-    // publishing in TranslationCache, so preserve that order here too.
-    auto* code_pool = GetDefaultCodePoolInstance();
-    code_pool->PrepareForFork();
+      // A vanished thread may otherwise leave the wrapped-host-call registry
+      // locked in the child. Freeze its map as well as the translation cache.
+      // Registration and dispatch release this lock before entering guest/host
+      // code or acquiring the translation-cache publication lock.
+      PrepareHostCallsForFork();
+      // Add() locks before checking the process identity. Resetting executable
+      // regions in the child cannot repair a mutex inherited from a vanished
+      // installing thread. Code installation releases the pool lock before
+      // publishing in TranslationCache, so preserve that order here too.
+      code_pool->PrepareForFork();
 #endif
-    cache->PrepareForFork();
+      cache->PrepareForFork();
+    }
     // Memory is *not* shared with the child.
     // Run the child on the same host stack as the parent. Thus, can use host local variables.
     // The child gets a copy of guest thread object.
@@ -175,15 +183,17 @@ pid_t CloneGuestThread(GuestThread* thread,
     // TODO(b/280551726): Consider forcing new host tls to 0.
     long pid = CloneSyscall(flags & ~CLONE_SETTLS, 0, parent_tid, 0, child_tid);
     int saved_errno = errno;
-    cache->FinishFork(pid == 0);
+    if (freeze_translator) {
+      cache->FinishFork(pid == 0);
 #if defined(__loongarch__)
-    code_pool->FinishFork();
-    FinishHostCallsFork();
+      code_pool->FinishFork();
+      FinishHostCallsFork();
 #endif
 #if defined(__loongarch__) && defined(NATIVE_BRIDGE_GUEST_ARCH_ARM64)
-    FinishFallbackMonitorFork(pid == 0);
-    FinishPersistentCodeCacheFork(pid == 0);
+      FinishFallbackMonitorFork(pid == 0);
+      FinishPersistentCodeCacheFork(pid == 0);
 #endif
+    }
     if (pid == 0) {
       // Child, reset thread table.
       ResetCurrentGuestThreadAfterFork(thread);
@@ -209,6 +219,11 @@ pid_t CloneGuestThread(GuestThread* thread,
   info.thread = GuestThread::CreateClone(thread, (flags & CLONE_SIGHAND) != 0);
   if (info.thread == nullptr) {
     return EAGAIN;
+  }
+  // A new process in this address space, for example a ptrace-based
+  // anti-debugging child. Its threads inherit the flag from CreateClone.
+  if (!(flags & CLONE_THREAD)) {
+    info.thread->set_in_vm_clone_process();
   }
 
   ThreadState& clone_thread_state = *info.thread->state();

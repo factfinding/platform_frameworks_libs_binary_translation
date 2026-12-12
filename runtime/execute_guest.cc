@@ -57,6 +57,13 @@ void ExecuteGuest(ThreadState* state) {
     if (code == kEntryStop) {
       break;
     }
+    // These entries wait until another thread finishes translating or
+    // invalidating pc. In a CLONE_VM process that thread may be stopped by
+    // this process, so interpret instead (see GuestThread::in_vm_clone_process).
+    if ((code == kEntryTranslating || code == kEntryInvalidating) &&
+        thread->in_vm_clone_process()) {
+      code = kEntryInterpret;
+    }
 
     if (config::kTraceGeneratedCode) {
       TRACE("RunGeneratedCode @ 0x%zx", pc);

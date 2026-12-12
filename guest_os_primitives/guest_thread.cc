@@ -103,6 +103,7 @@ GuestThread* GuestThread::CreateClone(const GuestThread* parent, bool share_sign
 
   SetCPUState(*thread->state(), GetCPUState(*parent->state()));
   SetTlsAddr(*thread->state(), GetTlsAddr(*parent->state()));
+  thread->in_vm_clone_process_ = parent->in_vm_clone_process_;
 
   if (share_signal_actions) {
     // New shared_ptr user.

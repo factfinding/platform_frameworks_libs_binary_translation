@@ -106,6 +106,16 @@ class GuestThread {
   // Use to unshare signal handlers for CLONE_VM without CLONE_SIGHAND.
   void CloneSignalActionsTableFrom(GuestSignalActionsTable* from_table);
 
+  // True in a process created by clone(CLONE_VM) without CLONE_THREAD, and in
+  // every thread and fork child such a process creates. The process shares
+  // the translator, and every lock of it, with processes whose threads it may
+  // stop: an anti-debugging child ptrace-attaches to its parent's threads. A
+  // stopped thread can hold a translator lock forever, so such a thread never
+  // translates: it runs code that is already translated and interprets the
+  // rest.
+  [[nodiscard]] bool in_vm_clone_process() const { return in_vm_clone_process_; }
+  void set_in_vm_clone_process() { in_vm_clone_process_ = true; }
+
  private:
   GuestThread() = default;
   static GuestThread* Create();
@@ -148,6 +158,8 @@ class GuestThread {
 
   void* sig_alt_stack_ = nullptr;
   size_t sig_alt_stack_size_ = 0;
+
+  bool in_vm_clone_process_ = false;
 };
 
 using GuestThreadExitListenerFn = void (*)(pid_t);

@@ -49,7 +49,9 @@
 #include "berberis/base/tracing.h"
 #include "berberis/guest_os_primitives/guest_map_shadow.h"
 #include "berberis/guest_os_primitives/guest_signal.h"
+#include "berberis/guest_os_primitives/guest_thread.h"
 #include "berberis/guest_state/guest_state.h"
+#include "berberis/guest_state/guest_state_opaque.h"
 #include "berberis/interpreter/arm64/interpreter.h"
 #include "berberis/kernel_api/run_guest_syscall.h"
 #include "berberis/lite_translator/guest_code_view.h"
@@ -1388,6 +1390,38 @@ void InitTranslatorArch() {
 extern "C" __attribute__((used, __visibility__("hidden"))) void berberis_HandleInterpret(
     ThreadState* state);
 
+namespace {
+
+bool InVmCloneProcess(const ThreadState& state) {
+  const GuestThread* thread = GetGuestThread(state);
+  return thread != nullptr && thread->in_vm_clone_process();
+}
+
+// A thread of a CLONE_VM process (see GuestThread::in_vm_clone_process)
+// interprets what is not translated yet. Translation, gear-up, AOT lookups and
+// the persistent cache all take locks that a thread stopped by this process
+// may hold forever. Already translated code still runs: the interpreter leaves
+// at the next PC that has a translation, and ExecuteGuest runs it.
+void InterpretInVmCloneProcess(ThreadState* state) {
+  auto [is_executable, insn_size] =
+      IsPcExecutable(state->cpu.insn_addr, GuestMapShadow::GetInstance());
+  if (!is_executable) {
+    berberis_HandleNoExec(state);
+    return;
+  }
+  // The process runs on the host TLS of the thread that created it, which may
+  // still run as well, so keep no thread-local state (g_interpreter_batch) and
+  // record no diagnostics.
+  const bool jit = g_translation_mode == TranslationMode::kLiteTranslateOrInterpret;
+  InterpretBatch(
+      state,
+      jit ? kDefaultJitInterpreterBatchSize : 500,
+      TranslationCache::GetInstance(),
+      jit ? InterpreterCacheLookupMode::kAll : InterpreterCacheLookupMode::kNonSequentialOnly);
+}
+
+}  // namespace
+
 extern "C" __attribute__((used, __visibility__("hidden"))) void berberis_HandleNotTranslated(
     ThreadState* state) {
   // A hardened guest may discover an exact host symbol through /proc/self/maps
@@ -1396,6 +1430,10 @@ extern "C" __attribute__((used, __visibility__("hidden"))) void berberis_HandleN
   // guest mapping.  Give the exact-target hook a chance to install a host-call
   // wrapper before decoding host LoongArch instructions as ARM64.
   if (TryHandleNoExecHook(state)) {
+    return;
+  }
+  if (InVmCloneProcess(*state)) {
+    InterpretInVmCloneProcess(state);
     return;
   }
   if (TranslateRegion(state->cpu.insn_addr)) {
@@ -1412,6 +1450,10 @@ extern "C" __attribute__((used, __visibility__("hidden"))) void berberis_HandleN
 
 extern "C" __attribute__((used, __visibility__("hidden"))) void berberis_HandleInterpret(
     ThreadState* state) {
+  if (InVmCloneProcess(*state)) {
+    InterpretInVmCloneProcess(state);
+    return;
+  }
   if (g_translation_mode == TranslationMode::kLiteTranslateOrInterpret) {
     RecordInterpreterEntry(state);
   }
@@ -1500,6 +1542,13 @@ berberis_HandleLiteRuntime(ThreadState* state, uint64_t operand, LiteRuntimeOper
 
 extern "C" __attribute__((used, __visibility__("hidden"))) void
 berberis_HandleLiteCounterThresholdReached(ThreadState* state) {
+  // First-gear code at pc checks its counter on entry and leaves here until
+  // the counter is restarted, which needs the TranslationCache lock. Make
+  // progress without it.
+  if (InVmCloneProcess(*state)) {
+    InterpretInVmCloneProcess(state);
+    return;
+  }
   const GuestAddr pc = state->cpu.insn_addr;
   // A zygote (an app zygote's preload) must not start a worker: it gears up
   // on this thread. Its fork children start their own workers.

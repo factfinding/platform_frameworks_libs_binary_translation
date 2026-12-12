@@ -26,9 +26,11 @@
 
 #include "gtest/gtest.h"
 
+#include "berberis/guest_os_primitives/guest_map_shadow.h"
 #include "berberis/guest_os_primitives/guest_thread.h"
 #include "berberis/guest_state/guest_state.h"
 #include "berberis/guest_state/guest_state_opaque.h"
+#include "berberis/runtime/execute_guest.h"
 #include "berberis/runtime_primitives/code_pool.h"
 #include "berberis/runtime_primitives/host_function_wrapper_impl.h"
 #include "berberis/runtime_primitives/runtime_library.h"
@@ -250,6 +252,148 @@ TEST_F(GuestForkTest, FailedCloneReleasesCacheLockAndPreservesErrno) {
   constexpr uint32_t nop = 0x03400000;
   code.AddSequence(&nop, sizeof(nop));
   EXPECT_NE(GetDefaultCodePoolInstance()->Add(&code), kNullHostCodeAddr);
+}
+
+// A CLONE_VM child process (an anti-debugging tracer, for example) can stop
+// its parent's threads with ptrace while one of them holds a translator lock.
+// It must still run: it interprets what is not translated yet.
+alignas(4) uint32_t g_vm_clone_code[] = {
+    0xd4000001,  // svc #0 (clone; the child resumes after it)
+    0xd2824680,  // movz x0, #0x1234
+    0xf9000020,  // str x0, [x1]
+    0xd2800000,  // movz x0, #0
+    0xd2800ba8,  // movz x8, #93 (exit)
+    0xd4000001,  // svc #0
+};
+alignas(16) uint8_t g_vm_clone_stack[64 * 1024];
+uint64_t g_vm_clone_result;
+
+TEST_F(GuestForkTest, VmCloneProcessRunsWhileAnotherThreadHoldsCacheLock) {
+  const GuestAddr code = ToGuestAddr(&g_vm_clone_code[0]);
+  auto* shadow = GuestMapShadow::GetInstance();
+  shadow->SetExecutable(code, sizeof(g_vm_clone_code));
+  g_vm_clone_result = 0;
+  CPUState& cpu = thread_->state()->cpu;
+  cpu.insn_addr = code;
+  cpu.x[1] = ToGuestAddr(&g_vm_clone_result);
+
+  std::atomic<bool> locked{false};
+  std::atomic<bool> release{false};
+  std::thread holder([&] {
+    cache_->PrepareForFork();
+    locked.store(true);
+    while (!release.load()) std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    cache_->FinishFork(false);
+  });
+  while (!locked.load()) std::this_thread::yield();
+
+  // CLONE_SIGHAND: a test thread has no signal action table to copy.
+  pid_t pid = CloneGuestThread(thread_,
+                               CLONE_VM | CLONE_SIGHAND | SIGCHLD,
+                               ToGuestAddr(std::end(g_vm_clone_stack)),
+                               0,
+                               0,
+                               0);
+  ASSERT_GT(pid, 0);
+  int status = 0;
+  pid_t result = 0;
+  for (int i = 0; i < 300 && result == 0; ++i) {
+    result = waitpid(pid, &status, WNOHANG);
+    if (result == 0) std::this_thread::sleep_for(std::chrono::milliseconds(10));
+  }
+  const bool exited_while_locked = result == pid;
+  // A child waiting for the lock finishes once it is released.
+  release.store(true);
+  holder.join();
+  if (!exited_while_locked) ASSERT_EQ(waitpid(pid, &status, 0), pid);
+
+  EXPECT_TRUE(exited_while_locked) << "the CLONE_VM child waited for the cache lock";
+  ASSERT_TRUE(WIFEXITED(status)) << status;
+  EXPECT_EQ(WEXITSTATUS(status), 0);
+  EXPECT_EQ(g_vm_clone_result, 0x1234u);
+  // Interpreted, never translated.
+  EXPECT_EQ(cache_->GetHostCodePtr(code + 4)->load(), kEntryNotTranslated);
+  shadow->ClearExecutable(code, sizeof(g_vm_clone_code));
+}
+
+TEST_F(GuestForkTest, VmCloneProcessFlagIsInheritedByClones) {
+  GuestThread* plain = GuestThread::CreateClone(thread_, true);
+  ASSERT_NE(plain, nullptr);
+  EXPECT_FALSE(plain->in_vm_clone_process());
+  GuestThread::Destroy(plain);
+
+  thread_->set_in_vm_clone_process();
+  GuestThread* clone = GuestThread::CreateClone(thread_, true);
+  ASSERT_NE(clone, nullptr);
+  EXPECT_TRUE(clone->in_vm_clone_process());
+  GuestThread::Destroy(clone);
+}
+
+TEST_F(GuestForkTest, VmCloneProcessForksWithoutWaitingForCacheLock) {
+  thread_->set_in_vm_clone_process();
+  std::atomic<bool> locked{false};
+  std::atomic<bool> release{false};
+  std::atomic<bool> released{false};
+  std::thread holder([&] {
+    cache_->PrepareForFork();
+    locked.store(true);
+    // Release when told to, or after 3 seconds if the fork waits for the lock.
+    for (int i = 0; i < 3000 && !release.load(); ++i) {
+      std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    }
+    // Before unlocking, so that a fork that waited for the lock sees it.
+    released.store(true);
+    cache_->FinishFork(false);
+  });
+  while (!locked.load()) std::this_thread::yield();
+  pid_t pid = Clone();
+  if (pid == 0) _exit(0);
+  const bool returned_while_locked = !released.load();
+  release.store(true);
+  holder.join();
+  EXPECT_TRUE(returned_while_locked) << "the fork waited for the cache lock";
+  ExpectChildSuccess(pid);
+}
+
+TEST_F(GuestForkTest, VmCloneProcessInterpretsCodeAnotherThreadIsTranslating) {
+  alignas(4) static const uint32_t kCode[] = {
+      0xd2824680,  // movz x0, #0x1234
+      0xd65f03c0,  // ret
+  };
+  const GuestAddr pc = ToGuestAddr(&kCode[0]);
+  auto* shadow = GuestMapShadow::GetInstance();
+  shadow->SetExecutable(pc, sizeof(kCode));
+  ASSERT_TRUE(cache_->SetStop(kPc));
+  // Another thread started to translate pc and was stopped before finishing.
+  auto* entry = cache_->AddAndLockForTranslation(pc, 0);
+  ASSERT_NE(entry, nullptr);
+  ASSERT_EQ(cache_->GetHostCodePtr(pc)->load(), kEntryTranslating);
+
+  ThreadState* state = thread_->state();
+  SetGuestThread(*state, thread_);
+  thread_->set_in_vm_clone_process();
+  state->cpu.insn_addr = pc;
+  state->cpu.x[0] = 0;
+  state->cpu.x[30] = kPc;
+  std::atomic<bool> done{false};
+  std::thread runner([&] {
+    ExecuteGuest(state);
+    done.store(true);
+  });
+  for (int i = 0; i < 300 && !done.load(); ++i) {
+    std::this_thread::sleep_for(std::chrono::milliseconds(10));
+  }
+  const bool finished = done.load();
+  // Finish the translation, so that a waiting runner ends as well.
+  cache_->SetTranslatedAndUnlock(
+      pc, entry, 4, GuestCodeEntry::Kind::kInterpreted, {kEntryInterpret, 0});
+  runner.join();
+
+  EXPECT_TRUE(finished) << "ExecuteGuest waited for the other thread's translation";
+  EXPECT_EQ(state->cpu.x[0], 0x1234u);
+  EXPECT_EQ(state->cpu.insn_addr, kPc);
+  cache_->TestingClearStop(kPc);
+  shadow->ClearExecutable(pc, sizeof(kCode));
 }
 
 }  // namespace

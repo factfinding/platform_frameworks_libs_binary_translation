@@ -112,7 +112,9 @@ void ExitCurrentThread(int status) {
   bool last = false;
   GuestThread* thread = GuestThreadMap::GetInstance()->RemoveThread(tid, &last);
 #if defined(__loongarch__) && defined(NATIVE_BRIDGE_GUEST_ARCH_ARM64)
-  if (last) StopPersistentCodeCacheForGuestExit();
+  // The workers belong to the process that started them: a CLONE_VM process
+  // must not wait for them, and in its fork child they do not exist.
+  if (last && !thread->in_vm_clone_process()) StopPersistentCodeCacheForGuestExit();
 #endif
   if (kInstrumentGuestThread) {
     OnRemoveGuestThread(tid, thread);
