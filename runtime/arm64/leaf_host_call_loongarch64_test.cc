@@ -21,9 +21,14 @@
 
 #include "berberis/assembler/machine_code.h"
 #include "berberis/guest_abi/function_wrappers.h"
+#include "berberis/guest_os_primitives/guest_signal.h"
+#include "berberis/guest_os_primitives/guest_thread.h"
+#include "berberis/guest_os_primitives/guest_thread_manager.h"
 #include "berberis/guest_state/guest_addr.h"
 #include "berberis/guest_state/guest_state.h"
 #include "berberis/lite_translator/lite_translate_region.h"
+#include "berberis/runtime/berberis.h"
+#include "berberis/runtime_primitives/crash_reporter.h"
 #include "berberis/runtime_primitives/host_code.h"
 #include "berberis/runtime_primitives/host_function_wrapper_impl.h"
 #include "berberis/runtime_primitives/runtime_library.h"
@@ -280,6 +285,52 @@ TEST_F(LeafHostCallTest, NullFaultKeepsX0AndResumesAtLr) {
     EXPECT_EQ(sigismember(&mask, SIGSEGV), 0);
   }
   g_fault_state = nullptr;
+  ASSERT_EQ(sigaction(SIGSEGV, &previous, nullptr), 0);
+}
+
+int g_reporter_recoveries;
+void CrashReporterFault(int sig, siginfo_t* info, void* context) {
+  if (RecoverFatalSignal(sig, info, context)) {
+    ++g_reporter_recoveries;
+    return;
+  }
+  _exit(113);
+}
+
+// While the guest has no SIGSEGV handler of its own, libsigchain dispatches the
+// crash reporter, not HandleHostSignal. Its recovery covers a leaf as well as a
+// wrapped call (strlen(nullptr) of TapTap's device-info SDK killed the process
+// with only the latter), and finds the leaf's state from the current thread.
+TEST_F(LeafHostCallTest, CrashReporterRecoversANullFaultOfALeaf) {
+  InitBerberis();  // ClaimHostFaultSignals registers the leaf recovery.
+  struct sigaction action{}, previous{};
+  action.sa_sigaction = CrashReporterFault;
+  action.sa_flags = SA_SIGINFO;
+  sigemptyset(&action.sa_mask);
+  ASSERT_EQ(sigaction(SIGSEGV, &action, &previous), 0);
+  ThreadState& state = *GetCurrentGuestThread()->state();
+  const CPUState saved = state.cpu;
+  for (int leaf : {0, 1}) {
+    SCOPED_TRACE(leaf);
+    const HostCode length = Register<size_t(const char*)>(0, std::strlen, "strlen", leaf);
+    g_reporter_recoveries = 0;
+    state.cpu.x[30] = Pc(kStop);
+    state.cpu.x[0] = 0;
+    RunThrough(state, length, 0);
+    EXPECT_EQ(state.cpu.insn_addr, Pc(kStop));
+    EXPECT_EQ(state.cpu.x[0], 0u);
+    // A wrapped call's recovery jumps back to its boundary without returning.
+    EXPECT_EQ(g_reporter_recoveries, leaf);
+    EXPECT_EQ(state.leaf_host_call_sp, 0u);
+    EXPECT_EQ(GetResidence(state), kOutsideGeneratedCode);
+  }
+  // Outside a leaf call nothing is recovered.
+  ucontext_t context{};
+  siginfo_t info{};
+  info.si_signo = SIGSEGV;
+  info.si_code = SEGV_MAPERR;
+  EXPECT_FALSE(RecoverLeafHostCallFatalSignal(SIGSEGV, &info, &context));
+  state.cpu = saved;
   ASSERT_EQ(sigaction(SIGSEGV, &previous, nullptr), 0);
 }
 

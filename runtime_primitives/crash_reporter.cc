@@ -19,6 +19,7 @@
 #include <sys/syscall.h>  // SYS_rt_tgdigqueueinfo
 #include <unistd.h>       // syscall
 
+#include <atomic>
 #include <csignal>
 
 // region digitalis - logcat dump on entry to HandleFatalSignal
@@ -38,22 +39,42 @@ namespace berberis {
 namespace {
 
 struct sigaction g_orig_action[NSIG];
+#if defined(__loongarch__)
+std::atomic<FatalSignalRecovery> g_fatal_signal_recovery{nullptr};
+#endif
 
 }  // namespace
+
+void SetFatalSignalRecovery([[maybe_unused]] FatalSignalRecovery recovery) {
+#if defined(__loongarch__)
+  g_fatal_signal_recovery.store(recovery, std::memory_order_release);
+#endif
+}
+
+bool RecoverFatalSignal([[maybe_unused]] int sig,
+                        [[maybe_unused]] siginfo_t* info,
+                        [[maybe_unused]] void* context) {
+#if defined(__loongarch__)
+  // libsigchain may dispatch this crash reporter before the guest fault
+  // handler (HandleHostSignal), as while the guest has no SIGSEGV handler of
+  // its own. Recover a kernel-originated NULL-page fault inside a host call as
+  // HandleHostSignal does: first a berberis.leaf_host_calls leaf, whose check
+  // is exact (the trampoline's $sp and state), then a wrapped host call. Every
+  // other fault keeps the normal crash-reporting path.
+  if ((sig == SIGSEGV || sig == SIGBUS) && info && info->si_code > 0 &&
+      reinterpret_cast<uintptr_t>(info->si_addr) < 4096) {
+    FatalSignalRecovery recovery = g_fatal_signal_recovery.load(std::memory_order_acquire);
+    if (recovery && recovery(sig, info, context)) return true;
+    if (IsHostCallFaultRecoveryActive()) RecoverHostCallFault(context);
+  }
+#endif
+  return false;
+}
 
 void HandleFatalSignal(int sig, siginfo_t* info, void* context) {
   TRACE("Fatal signal %d", sig);
 
-#if defined(__loongarch__)
-  // libsigchain may dispatch this crash reporter before the guest fault
-  // handler.  Recover a kernel-originated NULL-page fault while a wrapped host
-  // call is active; every other fault keeps the normal crash-reporting path.
-  if ((sig == SIGSEGV || sig == SIGBUS) && info && info->si_code > 0 &&
-      reinterpret_cast<uintptr_t>(info->si_addr) < 4096 &&
-      IsHostCallFaultRecoveryActive()) {
-    RecoverHostCallFault(context);
-  }
-#endif
+  if (RecoverFatalSignal(sig, info, context)) return;
 
   // region digitalis - unconditional logcat dump of host signal frame so the
   // FB Katana / breakpad-style second-SEGV path produces a visible diagnostic

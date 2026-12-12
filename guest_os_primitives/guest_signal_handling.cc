@@ -32,6 +32,7 @@
 #include "berberis/base/checks.h"
 #include "berberis/base/config_globals.h"
 #include "berberis/base/forever_alloc.h"
+#include "berberis/base/gettid.h"
 #include "berberis/base/tracing.h"
 #include "berberis/guest_os_primitives/guest_signal.h"
 #include "berberis/guest_os_primitives/guest_thread.h"
@@ -49,6 +50,7 @@
 
 #include "guest_signal_action.h"
 #include "guest_thread_manager_impl.h"  // AttachCurrentThread, DetachCurrentThread
+#include "guest_thread_map.h"
 #include "scoped_signal_blocker.h"
 
 // Glibc didn't define this macro for i386 and x86_64 at the moment of adding
@@ -705,7 +707,24 @@ void HandleFaultForRecovery(int sig, siginfo_t* info, void* context) {
 
 }  // namespace
 
+#if defined(__loongarch__)
+bool RecoverLeafHostCallFatalSignal(int /* sig */, siginfo_t* /* info */, void* context) {
+  // The crash reporter's half of HandleHostSignal's leaf recovery. A thread
+  // inside a leaf call is attached already: look it up, never attach one.
+  GuestThread* thread = GuestThreadMap::GetInstance()->FindThread(GettidSyscall());
+  return thread && RecoverLeafHostCallFault(thread->state(), context);
+}
+#endif
+
 void ClaimHostFaultSignals() {
+#if defined(__loongarch__)
+  // While the guest has no SIGSEGV handler, libsigchain dispatches the crash
+  // reporter (InitCrashReporter replaces HandleFaultForRecovery below) and
+  // never HandleHostSignal. Give it the NULL-page recovery of a
+  // berberis.leaf_host_calls leaf: without it strlen(nullptr), which a
+  // wrapped call survives, killed the process (TapTap's device-info SDK).
+  SetFatalSignalRecovery(RecoverLeafHostCallFatalSignal);
+#endif
   // Register a minimal fault handler for SIGSEGV/SIGBUS so that
   // FaultyLoad/FaultyStore recovery works before guest code sets up handlers.
   for (int sig : {SIGSEGV, SIGBUS}) {

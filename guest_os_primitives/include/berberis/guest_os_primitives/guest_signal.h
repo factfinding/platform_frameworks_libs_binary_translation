@@ -89,6 +89,12 @@ void ProcessGuestSignal(GuestThread* thread, const Guest_sigaction* sa, Guest_si
 // Register HandleHostSignal for fault signals (SIGSEGV, SIGBUS) so that
 // FaultyLoad/FaultyStore recovery works before guest code sets up handlers.
 void ClaimHostFaultSignals();
+#if defined(__loongarch__)
+// The crash reporter's leaf host call recovery (SetFatalSignalRecovery, which
+// ClaimHostFaultSignals sets): RecoverLeafHostCallFault for the current guest
+// thread, if this thread is one.
+bool RecoverLeafHostCallFatalSignal(int sig, siginfo_t* info, void* context);
+#endif
 #endif
 // endregion
 

@@ -24,6 +24,16 @@ namespace berberis {
 void InitCrashReporter();
 void HandleFatalSignal(int sig, siginfo_t* info, void* context);
 
+// A recovery HandleFatalSignal tries for a kernel-originated NULL-page
+// SIGSEGV/SIGBUS before it reports the crash: returns true when it has pointed
+// 'context' at recovery code. Guest signal handling sets it (only it can find
+// the current guest thread); null until then.
+using FatalSignalRecovery = bool (*)(int sig, siginfo_t* info, void* context);
+void SetFatalSignalRecovery(FatalSignalRecovery recovery);
+// The recoveries HandleFatalSignal tries first. Returns true when 'context'
+// now resumes in recovery code; a wrapped host call's recovery does not return.
+bool RecoverFatalSignal(int sig, siginfo_t* info, void* context);
+
 }  // namespace berberis
 
 #endif  // BERBERIS_RUNTIME_PRIMITIVES_CRASH_REPORTER_H_
