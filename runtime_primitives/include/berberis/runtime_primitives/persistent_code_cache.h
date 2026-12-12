@@ -40,6 +40,8 @@ struct PersistentCodeStats {
   uint64_t foreground_order_ns, background_order_ns, foreground_order_count;
   uint64_t preinstall_requests, background_order_count, stale_preinstall_requests;
   uint64_t read_catalog_parses, read_catalog_reuses, read_index_bytes;
+  // Compiled records not written because their shard already holds them.
+  uint64_t unchanged_records;
 };
 
 enum class PersistentCodeLoadResult { kHit, kPending, kMissing, kInvalid, kContended };
@@ -72,6 +74,12 @@ struct PersistentCodeCacheOptions {
   // (counted at startup, at most 64 MiB), so that a large cache does not
   // reparse shard catalogs on every miss. Off for fixed-budget tests.
   bool scale_read_index = false;
+  // Do not write a compiled record whose shard already holds its key with the
+  // same mapping identity (berberis.code_cache_skip_unchanged). Such a record
+  // is the result of a miss that raced its own disk read; writing it again
+  // only appends a segment, which invalidates every process's read index of
+  // that shard.
+  bool skip_unchanged = true;
   // Deterministic race tests only. Called by the worker outside all cache locks,
   // after sorting and before source/epoch revalidation. Runtime leaves this null.
   void (*preinstall_sorted_for_testing)(void*) = nullptr;

@@ -322,6 +322,7 @@ TEST_F(PersistentCodeCacheTest, BufferedRewritePreservesGapsAndReplacedRecords) 
   ASSERT_TRUE(ok);
   PersistentCodeCacheOptions options;
   options.write_delay_ms = 5000;
+  options.skip_unchanged = false;  // The replacements are equal to the records.
   PersistentCodeCache writer(cache_dir_, options);
   writer.WaitForIdle();
   auto variants = SameShardVariants(writer, 32);
@@ -425,7 +426,9 @@ TEST_F(PersistentCodeCacheTest, IncrementalShardCompactsAfterBoundedSegments) {
   code.RecordCodeReferences(true);
   auto [ok, end] = TryLiteTranslateRegion(Pc(), &code, params);
   ASSERT_TRUE(ok);
-  PersistentCodeCache writer(cache_dir_);
+  PersistentCodeCacheOptions options;
+  options.skip_unchanged = false;  // The same two records are written 70 times.
+  PersistentCodeCache writer(cache_dir_, options);
   writer.WaitForIdle();
   auto variants = SameShardVariants(writer, 2);
   for (unsigned i = 0; i < 70; ++i) {
@@ -1728,7 +1731,9 @@ TEST_F(PersistentCodeCacheTest, PrefixKeepsFullAnalysisWindowDependency) {
 
 TEST_F(PersistentCodeCacheTest, StopsAndResumesWriterWithoutLosingLoadedCode) {
   Source({0x11000400});
-  PersistentCodeCache cache(cache_dir_);
+  PersistentCodeCacheOptions options;
+  options.skip_unchanged = false;  // The restarted writer stores the same record.
+  PersistentCodeCache cache(cache_dir_, options);
   Save(cache, Params());
   cache.RequestStop();
   cache.WaitForIdle();
@@ -1736,7 +1741,10 @@ TEST_F(PersistentCodeCacheTest, StopsAndResumesWriterWithoutLosingLoadedCode) {
   MachineCode code;
   code.RecordCodeReferences(true);
   ASSERT_TRUE(std::get<0>(TryLiteTranslateRegion(Pc(), &code, Params())));
-  cache.Store(ticket, code, 4);
+  // The restarted worker's catalog scan may hold the mutex: retry only a
+  // counted admission drop (failed once in the full suite, 2026-11-14 and
+  // 2026-12-11).
+  ASSERT_NO_FATAL_FAILURE(QueueTicket(cache, ticket, code, 4));
   cache.WaitForIdle();
   EXPECT_EQ(cache.stats().written, 2u);
   MachineCode loaded;
@@ -1747,7 +1755,11 @@ TEST_F(PersistentCodeCacheTest, StopsAndResumesWriterWithoutLosingLoadedCode) {
 TEST_F(PersistentCodeCacheTest, RawGuestForkDoesNotInheritCacheFileLocks) {
   InitBerberis();
   Source({0x11000400});
-  PersistentCodeCache parent(cache_dir_);
+  // Both processes store the record already on disk and must still write it:
+  // the parent's writer holds the file lock at the fork, the child takes it.
+  PersistentCodeCacheOptions options;
+  options.skip_unchanged = false;
+  PersistentCodeCache parent(cache_dir_, options);
   Save(parent, Params());
   auto ticket = parent.Prepare(Pc(), Params());
   MachineCode code;
@@ -1758,7 +1770,7 @@ TEST_F(PersistentCodeCacheTest, RawGuestForkDoesNotInheritCacheFileLocks) {
   ASSERT_GE(pid, 0);
   if (pid == 0) {
     alarm(10);
-    PersistentCodeCache child(cache_dir_);
+    PersistentCodeCache child(cache_dir_, options);
     child.WaitForIdle();
     auto child_ticket = child.Prepare(Pc(), Params());
     child.Store(child_ticket, code, 4);
@@ -1796,7 +1808,9 @@ TEST_F(PersistentCodeCacheTest, LastGuestExitPreservesNonzeroStatusWithWorker) {
 
 TEST_F(PersistentCodeCacheTest, RestartsAfterSynchronousExitDrain) {
   Source({0x11000400});
-  PersistentCodeCache cache(cache_dir_);
+  PersistentCodeCacheOptions options;
+  options.skip_unchanged = false;  // The restarted writer stores the same record.
+  PersistentCodeCache cache(cache_dir_, options);
   Save(cache, Params());
   cache.StopAndJoin();
   cache.StopAndJoin();
@@ -2568,8 +2582,107 @@ TEST_F(PersistentCodeCacheTest, RecompiledRecordReplacesStaleResidentFileIdentit
   SaveVariant(cache, 0);
   cache.WaitForIdle();
   EXPECT_EQ(cache.stats().written, 2u);
+  EXPECT_EQ(cache.stats().unchanged_records, 0u);
   EXPECT_TRUE(LoadVariant(cache, 0));
   EXPECT_EQ(cache.stats().resident_records, 1u);
+}
+
+// A process that compiles a region whose record it has not read yet (a demand
+// miss with install_ahead) must not append the same record again: the append
+// changes the shard file, and every process then reparses its catalog.
+TEST_F(PersistentCodeCacheTest, UnchangedRecordIsNotWrittenAgain) {
+  Source({0x11000400});
+  auto params = Params();
+  MachineCode code;
+  code.RecordCodeReferences(true);
+  auto [ok, end] = TryLiteTranslateRegion(Pc(), &code, params);
+  ASSERT_TRUE(ok);
+  {
+    PersistentCodeCache writer(cache_dir_);
+    writer.WaitForIdle();
+    ASSERT_NO_FATAL_FAILURE(QueueTicket(writer, writer.Prepare(Pc(), params), code, end - Pc()));
+    writer.WaitForIdle();
+    ASSERT_EQ(writer.stats().written, 1u);
+  }
+  const auto shard = FileBytes(ShardFile());
+  ASSERT_FALSE(shard.empty());
+  {
+    PersistentCodeCacheOptions options;
+    options.prewarm = false;
+    PersistentCodeCache other(cache_dir_, options);
+    other.WaitForIdle();
+    ASSERT_NO_FATAL_FAILURE(QueueTicket(other, other.Prepare(Pc(), params), code, end - Pc()));
+    other.WaitForIdle();
+    auto stats = other.stats();
+    EXPECT_EQ(stats.written, 0u);
+    EXPECT_EQ(stats.unchanged_records, 1u);
+    EXPECT_EQ(stats.shard_appends, 0u);
+    EXPECT_EQ(stats.shard_rewrites, 0u);
+    EXPECT_EQ(FileBytes(ShardFile()), shard);
+    // Kept resident like a written record, without a disk read.
+    EXPECT_EQ(stats.resident_records, 1u);
+    EXPECT_TRUE(LoadVariant(other, 0));
+    EXPECT_EQ(other.stats().disk_hits, 0u);
+  }
+  {
+    PersistentCodeCacheOptions options;
+    options.skip_unchanged = false;
+    PersistentCodeCache other(cache_dir_, options);
+    other.WaitForIdle();
+    ASSERT_NO_FATAL_FAILURE(QueueTicket(other, other.Prepare(Pc(), params), code, end - Pc()));
+    other.WaitForIdle();
+    EXPECT_EQ(other.stats().written, 1u);
+    EXPECT_EQ(other.stats().unchanged_records, 0u);
+    EXPECT_EQ(other.stats().shard_appends, 1u);
+  }
+}
+
+// skip_unchanged must not keep a damaged payload: a record this process failed
+// to read is written again by its next compilation.
+TEST_F(PersistentCodeCacheTest, UnreadableRecordIsWrittenAgain) {
+  Source({0x11000400});
+  auto params = Params();
+  MachineCode code;
+  code.RecordCodeReferences(true);
+  auto [ok, end] = TryLiteTranslateRegion(Pc(), &code, params);
+  ASSERT_TRUE(ok);
+  {
+    PersistentCodeCache writer(cache_dir_);
+    writer.WaitForIdle();
+    ASSERT_NO_FATAL_FAILURE(QueueTicket(writer, writer.Prepare(Pc(), params), code, end - Pc()));
+    writer.WaitForIdle();
+    ASSERT_EQ(writer.stats().written, 1u);
+  }
+  std::string path = ShardFile();
+  auto damaged = FileBytes(path);
+  ASSERT_EQ(Number(damaged, 8), 1u);
+  damaged.at(Number(damaged, 120)) ^= 0xff;
+  int fd = open(path.c_str(), O_RDWR | O_CLOEXEC);
+  ASSERT_GE(fd, 0);
+  ReplaceFile(fd, damaged);
+  close(fd);
+  {
+    PersistentCodeCacheOptions options;
+    options.prewarm = false;
+    PersistentCodeCache reader(cache_dir_, options);
+    reader.WaitForIdle();
+    EXPECT_FALSE(LoadVariant(reader, 0));
+    reader.WaitForIdle();
+    EXPECT_FALSE(LoadVariant(reader, 0));
+    reader.WaitForIdle();
+    EXPECT_GE(reader.stats().rejected, 1u);
+    ASSERT_NO_FATAL_FAILURE(QueueTicket(reader, reader.Prepare(Pc(), params), code, end - Pc()));
+    reader.WaitForIdle();
+    EXPECT_EQ(reader.stats().written, 1u);
+    EXPECT_EQ(reader.stats().unchanged_records, 0u);
+  }
+  PersistentCodeCacheOptions options;
+  options.prewarm = false;
+  PersistentCodeCache next(cache_dir_, options);
+  next.WaitForIdle();
+  EXPECT_FALSE(LoadVariant(next, 0));
+  next.WaitForIdle();
+  EXPECT_TRUE(LoadVariant(next, 0));
 }
 
 TEST_F(PersistentCodeCacheTest, DifferentProcessesMergeRecordsAndHistory) {

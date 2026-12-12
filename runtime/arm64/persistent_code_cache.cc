@@ -419,7 +419,26 @@ using Catalog = std::vector<DiskEntry>;
 struct RecordLocation {
   std::array<unsigned char, SHA256_DIGEST_LENGTH> key;
   uint32_t offset, packed_size, raw_size;
+  // The record's mapping identity: the leading bytes of its module digest and
+  // its file offset. Only skip_unchanged reads them; a load still compares the
+  // whole identity.
+  uint64_t module, file_offset;
 };
+const RecordLocation* FindLocation(const std::vector<RecordLocation>& entries,
+                                   const std::string& key) {
+  auto found =
+      std::lower_bound(entries.begin(), entries.end(), key, [](const auto& a, const auto& b) {
+        return memcmp(a.key.data(), b.data(), a.key.size()) < 0;
+      });
+  if (found == entries.end() || memcmp(found->key.data(), key.data(), found->key.size()))
+    return nullptr;
+  return &*found;
+}
+uint64_t ModulePrefix(const std::string& module) {
+  uint64_t prefix = 0;
+  memcpy(&prefix, module.data(), std::min(module.size(), sizeof(prefix)));
+  return prefix;
+}
 // Reopen on every batch so rename/compaction selects the current inode. The
 // fingerprint also invalidates in-place append, truncation and modification.
 // Record checksums and source/relocation validation still run on every load.
@@ -818,6 +837,11 @@ struct PersistentCodeCache::Impl {
   std::array<ReadIndex, kShardCount> read_indexes;
   uint64_t read_index_clock = 0;
   std::atomic<uint64_t> read_catalog_parses{0}, read_catalog_reuses{0}, read_index_bytes{0};
+  // Keys whose disk record failed to read here. skip_unchanged writes them
+  // again, so that a damaged payload is replaced by the next compilation.
+  // Bounded; worker-only, under g_cache_io_mutex.
+  std::unordered_set<std::string> unreadable;
+  std::atomic<uint64_t> unchanged_records{0};
 
   uint64_t foreground_lock_wait_ns = 0, foreground_lock_hold_ns = 0;
   uint64_t foreground_order_ns = 0, background_order_ns = 0, foreground_order_count = 0;
@@ -1480,6 +1504,8 @@ struct PersistentCodeCache::Impl {
       location.offset = entry.offset;
       location.packed_size = entry.packed_size;
       location.raw_size = entry.raw_size;
+      location.module = ModulePrefix(entry.module);
+      location.file_offset = entry.file_offset;
       scratch.push_back(location);
     }
     std::sort(
@@ -1520,15 +1546,12 @@ struct PersistentCodeCache::Impl {
       std::vector<RecordLocation> scratch;
       const auto& entries = ReadLocations(fd, shard, scratch);
       for (const auto& key : groups[shard]) {
-        auto found =
-            std::lower_bound(entries.begin(), entries.end(), key, [](const auto& a, const auto& b) {
-              return memcmp(a.key.data(), b.data(), a.key.size()) < 0;
-            });
-        if (found == entries.end() || memcmp(found->key.data(), key.data(), found->key.size()))
-          continue;
+        const auto* found = FindLocation(entries, key);
+        if (!found) continue;
         auto record = ReadRecord(fd, {key, found->offset, found->packed_size, found->raw_size});
         if (!record) {
           ++rejected;
+          if (unreadable.size() < 4096) unreadable.insert(key);
           continue;
         }
         if (Publish(std::move(record), ranks ? ranks->at(key) : 0)) {
@@ -1751,7 +1774,7 @@ struct PersistentCodeCache::Impl {
         }
       }
     }
-    for (const auto& [shard, records] : by_shard) {
+    for (auto& [shard, records] : by_shard) {
       if (options.write_delay_ms) {
         // A coalesced batch can span many shards. Do not make a demand miss
         // wait for all their durable replacements before reaching ReadBatch.
@@ -1765,8 +1788,42 @@ struct PersistentCodeCache::Impl {
       std::lock_guard io(g_cache_io_mutex);
       int dir = OpenDirectory();
       ScopedFd close_dir(dir);
+      if (dir >= 0 && options.skip_unchanged) DropUnchanged(dir, shard, records);
+      if (records.empty()) continue;
       if (dir < 0 || !Persist(dir, shard, records)) dropped += records.size();
     }
+  }
+  // A demand miss does not wait for a disk read with install_ahead, so a warm
+  // start compiles again much code whose record is still being read. The key
+  // covers the source and every codegen input, and module digest plus file
+  // offset cover the mapping identity: a shard entry with all three already
+  // loads like the new record. Writing it would append a segment, change the
+  // shard file and make every process sharing the cache reparse that shard's
+  // catalog for its next read (bilibili: 2,416 such records and 5,282 catalog
+  // parses in one warm start). Such records stay resident and in the history,
+  // like written ones. g_cache_io_mutex held.
+  void DropUnchanged(int dir, unsigned shard, std::vector<Record>& records) {
+    int fd =
+        openat(dir, ShardName(shard).c_str(), O_RDONLY | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK);
+    ScopedFd close_file(fd);
+    if (fd < 0) return;
+    std::vector<RecordLocation> scratch;
+    const auto& entries = ReadLocations(fd, shard, scratch);
+    std::erase_if(records, [&](Record& record) {
+      if (record.identity.size() < 8 || unreadable.contains(record.key)) return false;
+      const auto* found = FindLocation(entries, record.key);
+      if (!found) return false;
+      Reader identity{record.identity, record.identity.size() - 8};
+      if (found->file_offset != identity.Number()) return false;
+      Bytes prefix(record.identity.begin(), record.identity.end() - 8);
+      if (found->module != ModulePrefix(Digest(prefix))) return false;
+      auto kept = std::make_shared<const Record>(std::move(record));
+      Publish(kept, 0, true, false);
+      std::lock_guard guard(mutex);
+      touches.Touch(kept->key);
+      ++unchanged_records;
+      return true;
+    });
   }
   void Run() {
     pthread_setname_np(pthread_self(), "berberis-cache");
@@ -2263,7 +2320,8 @@ PersistentCodeStats PersistentCodeCache::stats() const {
           impl_->stale_preinstall_requests,
           impl_->read_catalog_parses.load(),
           impl_->read_catalog_reuses.load(),
-          impl_->read_index_bytes.load()};
+          impl_->read_index_bytes.load(),
+          impl_->unchanged_records.load()};
 }
 void PersistentCodeCache::WaitForIdle() {
   if (!impl_->started || impl_->pid != GetpidSyscall()) return;
@@ -2369,6 +2427,9 @@ PersistentCodeCache* GetPersistentCodeCache() {
   options.prewarm = !prewarm.get() || strcmp(prewarm.get(), "0");
   ConfigStr install_ahead("BERBERIS_CODE_CACHE_INSTALL_AHEAD", "berberis.code_cache_install_ahead");
   options.install_ahead = install_ahead.get() && strcmp(install_ahead.get(), "1") == 0;
+  ConfigStr skip_unchanged("BERBERIS_CODE_CACHE_SKIP_UNCHANGED",
+                           "berberis.code_cache_skip_unchanged");
+  options.skip_unchanged = !skip_unchanged.get() || strcmp(skip_unchanged.get(), "0");
   auto* cache = directory.empty() ? nullptr : new PersistentCodeCache(directory, options);
   fresh->cache.store(cache, std::memory_order_release);
   g_runtime_cache.store(cache, std::memory_order_release);
