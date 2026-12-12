@@ -146,6 +146,39 @@ TEST(LoongArch64RuntimeLibraryTest, ExactHostTargetHookRunsAfterInterpretedBranc
   EXPECT_EQ(GetInsnAddr(state.cpu), g_exact_host_target);
 }
 
+int g_declining_hook_calls;
+
+bool DecliningHook(ThreadState*) {
+  ++g_declining_hook_calls;
+  return false;
+}
+
+TEST(LoongArch64RuntimeLibraryTest, NoExecHooksAreTriedInRegistrationOrder) {
+  // The libnativebridge wrapper and the host system-library redirect are both
+  // registered; a hook that declines must not hide the next one.
+  ThreadState state{};
+  SetInsnAddr(state.cpu, 0x1234'5000);
+  g_exact_host_target = GetInsnAddr(state.cpu);
+  g_pretranslation_hook_calls = 0;
+  g_declining_hook_calls = 0;
+  SetHandleNoExecHook(DecliningHook);
+  AddHandleNoExecHook(HandleExactHostTargetBeforeTranslation);
+
+  berberis_HandleNotTranslated(&state);
+  EXPECT_EQ(g_declining_hook_calls, 1);
+  EXPECT_EQ(g_pretranslation_hook_calls, 1);
+
+  // SetHandleNoExecHook replaces every registered hook.
+  SetHandleNoExecHook(DecliningHook);
+  EXPECT_FALSE(TryHandleNoExecHook(&state));
+  EXPECT_EQ(g_declining_hook_calls, 2);
+  EXPECT_EQ(g_pretranslation_hook_calls, 1);
+
+  SetHandleNoExecHook(nullptr);
+  EXPECT_FALSE(TryHandleNoExecHook(&state));
+  EXPECT_EQ(g_declining_hook_calls, 2);
+}
+
 TEST(LoongArch64RuntimeLibraryTest, StaticClosureTrampolinePreservesArguments) {
   using IntegerCallback = int64_t (*)(int32_t, int32_t, int64_t);
   IntegerCallback integer_callback = AsFuncPtr<IntegerCallback>(CreateGuestFunctionWrapper(

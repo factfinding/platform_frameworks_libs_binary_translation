@@ -20,12 +20,20 @@
 // Hardened third-party libraries resolve a system-library symbol by parsing
 // /proc/self/maps + the ELF export table and call it directly, bypassing the
 // guest loader/PLT (an anti-hook technique). Under translation the symbol they
-// find is the HOST x86_64 implementation (present in the process because, e.g.,
+// find is the HOST implementation (present in the process because, e.g.,
 // the in-process system WebView pulled libsqlite.so in), so the guest `blr`
 // lands in non-guest-executable host code and traps in berberis_HandleNoExec.
 // Alibaba SecurityGuard's libsgmainso (shipped in AliExpress) does exactly this,
 // using the host libsqlite.so as a real SQLite engine (sqlite3_libversion_number,
 // sqlite3_open_v2, ...).
+//
+// On LoongArch64 the same code paths are reached by Taobao (host libsqlite.so)
+// and by Douyin's libclay.so, which calls the host
+// android::RegisterDrawFunctor(JNIEnv*) of libwebviewchromium_plat_support.so.
+// There the interpreter does not stop at a branch into a page that is not
+// guest-executable: without this redirect it decoded the host LoongArch64
+// instructions as ARM64 until one was undefined, and the guest died of SIGILL
+// (tests/host-call-redirect-20261209/).
 //
 // Berberis ships guest (arm64) copies of these system libraries
 // (/system/lib64/arm64/...). When the faulting host PC is exactly an exported
@@ -45,21 +53,27 @@
 #include <mutex>
 #include <string>
 
+#include "berberis/base/logging.h"
 #include "berberis/base/tracing.h"
 #include "berberis/guest_loader/guest_loader.h"
 #include "berberis/guest_state/guest_addr.h"
 #include "berberis/guest_state/guest_state.h"
 #include "berberis/runtime_primitives/runtime_library.h"
 
+#if defined(__loongarch__)
+#include "berberis/guest_os_primitives/guest_map_shadow.h"
+#endif
+
 namespace berberis {
 
 namespace {
 
-#if defined(__x86_64__)
+#if defined(__x86_64__) || defined(__loongarch__)
 
 bool IsHostSystemLibPath(const char* path) {
   return std::strncmp(path, "/system/", 8) == 0 || std::strncmp(path, "/apex/", 6) == 0 ||
-         std::strncmp(path, "/vendor/", 8) == 0 || std::strncmp(path, "/product/", 9) == 0;
+         std::strncmp(path, "/vendor/", 8) == 0 || std::strncmp(path, "/product/", 9) == 0 ||
+         std::strncmp(path, "/system_ext/", 12) == 0;
 }
 
 const char* Basename(const char* path) {
@@ -98,11 +112,34 @@ GuestAddr ResolveGuestEquivalent(const char* soname, const char* symbol) {
 
   GuestAddr addr = (handle != nullptr) ? loader->DlSym(handle, symbol) : 0;
   symbols[sym_key] = addr;
+  // Once per library and symbol, so that a redirected (or unredirectable) host
+  // call is visible in logcat without tracing.
+  if (addr != 0) {
+    ALOGI("Redirecting guest calls of host %s '%s' to its guest copy at %p",
+          soname,
+          symbol,
+          ToHostAddr<void>(addr));
+  } else {
+    ALOGW("Guest called host %s '%s', which has no guest copy (%s)",
+          soname,
+          symbol,
+          handle != nullptr ? "symbol not found" : "library not loadable");
+  }
   return addr;
 }
 
 bool RedirectHostSystemLibCallToGuest(ThreadState* state) {
   CPUState& cpu = GetCPUState(*state);
+#if defined(__loongarch__)
+  // On LoongArch64 this hook also runs before every new translation and at
+  // every taken branch of interpreted code, so ordinary guest PCs must be
+  // rejected cheaply.  Host code is never in a guest-executable page: guest
+  // PROT_EXEC mappings are the only ones GuestMapShadow marks, and with the
+  // 4 KiB pages of this platform a host mapping cannot share one of its pages.
+  if (GuestMapShadow::GetInstance()->IsExecutable(GetInsnAddr(cpu), 1)) {
+    return false;
+  }
+#endif
   void* host_pc = ToHostAddr<void>(GetInsnAddr(cpu));
   Dl_info info;
   if (dladdr(host_pc, &info) == 0 || info.dli_sname == nullptr || info.dli_fname == nullptr ||
@@ -141,11 +178,13 @@ bool RedirectHostSystemLibCallToGuest(ThreadState* state) {
   return true;
 }
 
-__attribute__((constructor(102))) void RegisterHostCallRedirect() {
-  SetHandleNoExecHook(RedirectHostSystemLibCallToGuest);
+// Registered after the LoongArch64 libnativebridge hook (priority 102): those
+// host-only exports have no guest copy and are wrapped by that hook instead.
+__attribute__((constructor(103))) void RegisterHostCallRedirect() {
+  AddHandleNoExecHook(RedirectHostSystemLibCallToGuest);
 }
 
-#endif  // defined(__x86_64__)
+#endif  // defined(__x86_64__) || defined(__loongarch__)
 
 }  // namespace
 

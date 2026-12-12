@@ -28,15 +28,33 @@ namespace berberis {
 
 // region digitalis
 namespace {
-HandleNoExecHook g_handle_no_exec_hook = nullptr;
+// Handlers are registered by library constructors (or by single-threaded test
+// setup) before guest code runs, so the table needs no synchronization.
+constexpr size_t kMaxHandleNoExecHooks = 4;
+HandleNoExecHook g_handle_no_exec_hooks[kMaxHandleNoExecHooks];
+size_t g_num_handle_no_exec_hooks = 0;
 }  // namespace
 
+void AddHandleNoExecHook(HandleNoExecHook hook) {
+  CHECK(hook);
+  CHECK_LT(g_num_handle_no_exec_hooks, kMaxHandleNoExecHooks);
+  g_handle_no_exec_hooks[g_num_handle_no_exec_hooks++] = hook;
+}
+
 void SetHandleNoExecHook(HandleNoExecHook hook) {
-  g_handle_no_exec_hook = hook;
+  g_num_handle_no_exec_hooks = 0;
+  if (hook != nullptr) {
+    AddHandleNoExecHook(hook);
+  }
 }
 
 bool TryHandleNoExecHook(ThreadState* state) {
-  return g_handle_no_exec_hook != nullptr && g_handle_no_exec_hook(state);
+  for (size_t i = 0; i < g_num_handle_no_exec_hooks; ++i) {
+    if (g_handle_no_exec_hooks[i](state)) {
+      return true;
+    }
+  }
+  return false;
 }
 // endregion
 

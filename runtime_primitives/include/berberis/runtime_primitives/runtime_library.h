@@ -113,7 +113,14 @@ void ExecuteGuestCall(ThreadState* state);
 // cannot distinguish the two instruction sets.  Since this runs on every new
 // translation, handlers must reject ordinary guest PCs cheaply and only do
 // expensive work after an exact target match.
+//
+// Several handlers can be registered; they are tried in registration order
+// until one returns true.  AddHandleNoExecHook registers one more handler and
+// is meant for library constructors.  SetHandleNoExecHook replaces all
+// registered handlers with `hook` (or with none for nullptr); tests use it to
+// install a handler of their own.
 using HandleNoExecHook = bool (*)(ThreadState* state);
+void AddHandleNoExecHook(HandleNoExecHook hook);
 void SetHandleNoExecHook(HandleNoExecHook hook);
 bool TryHandleNoExecHook(ThreadState* state);
 // endregion

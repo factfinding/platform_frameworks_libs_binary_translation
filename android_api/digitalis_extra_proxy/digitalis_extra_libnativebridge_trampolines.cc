@@ -95,7 +95,7 @@ bool HandleNativeBridgeStateQuery(ThreadState* state) {
 // actually reached. The runtime consults this hook before translation because
 // host and guest executable mappings may occupy the same GuestMapShadow page.
 __attribute__((constructor(102))) void RegisterNativeBridgeStateQueryHook() {
-  SetHandleNoExecHook(HandleNativeBridgeStateQuery);
+  AddHandleNoExecHook(HandleNativeBridgeStateQuery);
 }
 
 }  // namespace
