@@ -20,6 +20,7 @@
 #include <time.h>
 #include <algorithm>
 #include <atomic>
+#include <cstddef>
 #include <cstdint>
 #include <cstring>
 #include <deque>
@@ -517,15 +518,42 @@ struct KnownMethodTrampoline {
 //
 // It is likely that the new JNIEnv instance for the thread supersedes the
 // previous one but the code below does not make this assumption.
+// region digitalis
+// The guest gets a copy of each host JNIEnv and of the JavaVM, so a guest that
+// replaces the function table pointer of its env cannot redirect host code of
+// the same thread. On a device the pointers are ART's JNIEnvExt and JavaVMExt
+// themselves, and protection SDKs read the members that follow the table:
+// JNIEnvExt::self_ (+8), JNIEnvExt::vm_ (+16) and JavaVMExt::runtime_ (+8).
+// Taobao's libsgmainso follows env->vm_->runtime_ and faulted on whatever came
+// after the 8-byte copy. These members are const for the object's lifetime, so
+// the copies carry them too (art/runtime/jni/jni_env_ext.h, java_vm_ext.h).
+struct GuestJNIEnv {
+  JNIEnv env;
+  void* self;  // JNIEnvExt::self_
+  void* vm;    // JNIEnvExt::vm_, as the guest JavaVM once that is known
+};
+static_assert(offsetof(GuestJNIEnv, self) == 8 && offsetof(GuestJNIEnv, vm) == 16);
+
+struct GuestJavaVM {
+  JavaVM vm;
+  void* runtime;  // JavaVMExt::runtime_
+};
+static_assert(offsetof(GuestJavaVM, runtime) == 8);
+// endregion
+
 struct JNIEnvMapping {
-  std::deque<JNIEnv> guest_jni_envs;
+  // region digitalis
+  std::deque<GuestJNIEnv> guest_jni_envs;
+  // endregion
   std::map<GuestType<JNIEnv*>, JNIEnv*> guest_to_host_jni_env;
   std::map<JNIEnv*, GuestType<JNIEnv*>> host_to_guest_jni_env;
 };
 
 std::mutex g_jni_guard_mutex;
 
-JavaVM g_guest_java_vm;
+// region digitalis
+GuestJavaVM g_guest_java_vm;
+// endregion
 JavaVM* g_host_java_vm;
 
 // TODO(b/399909631): Add a callback from GuestThread::Destroy to remove entries
@@ -698,9 +726,20 @@ GuestType<JNIEnv*> ToGuestJNIEnv(JNIEnv* host_jni_env) {
     return it->second;
   }
 
-  mapping.guest_jni_envs.emplace_back(*host_jni_env);
-  JNIEnv* guest_jni_env = &mapping.guest_jni_envs.back();
-  guest_jni_env->functions = guest_table;
+  // region digitalis
+  GuestJNIEnv& guest = mapping.guest_jni_envs.emplace_back();
+  guest.env.functions = guest_table;
+#if defined(__ANDROID__)
+  // The host env is always ART's JNIEnvExt here.
+  const auto* host_words = reinterpret_cast<void* const*>(host_jni_env);
+  guest.self = host_words[1];
+  guest.vm = host_words[2];
+  if (g_host_java_vm != nullptr && guest.vm == g_host_java_vm) {
+    guest.vm = &g_guest_java_vm.vm;
+  }
+#endif
+  JNIEnv* guest_jni_env = &guest.env;
+  // endregion
   auto [unused_it1, host_to_guest_inserted] =
       mapping.host_to_guest_jni_env.try_emplace(host_jni_env, guest_jni_env);
   CHECK(host_to_guest_inserted);
@@ -810,7 +849,21 @@ GuestType<JavaVM*> ToGuestJavaVM(JavaVM* host_java_vm) {
 
   std::lock_guard<std::mutex> lock(g_jni_guard_mutex);
   if (g_host_java_vm == nullptr) {
-    g_guest_java_vm = *host_java_vm;
+    // region digitalis
+    g_guest_java_vm.vm = *host_java_vm;
+#if defined(__ANDROID__)
+    // The host JavaVM is always ART's JavaVMExt here.
+    g_guest_java_vm.runtime = reinterpret_cast<void* const*>(host_java_vm)[1];
+    // Envs copied before the JavaVM was known name the host one.
+    for (auto& [tid, mapping] : g_jni_env_mappings) {
+      for (GuestJNIEnv& guest : mapping.guest_jni_envs) {
+        if (guest.vm == host_java_vm) {
+          __atomic_store_n(&guest.vm, static_cast<void*>(&g_guest_java_vm.vm), __ATOMIC_RELAXED);
+        }
+      }
+    }
+#endif
+    // endregion
     g_host_java_vm = host_java_vm;
     // region digitalis
 #if defined(NATIVE_BRIDGE_GUEST_ARCH_ARM64) && defined(__ANDROID__)
@@ -826,18 +879,18 @@ GuestType<JavaVM*> ToGuestJavaVM(JavaVM* host_java_vm) {
     return host_java_vm;
   }
 
-  return &g_guest_java_vm;
+  return &g_guest_java_vm.vm;
 }
 
 JavaVM* ToHostJavaVM(GuestType<JavaVM*> guest_java_vm) {
   std::lock_guard<std::mutex> lock(g_jni_guard_mutex);
-  if (ToHostAddr(guest_java_vm) == &g_guest_java_vm) {
+  if (ToHostAddr(guest_java_vm) == &g_guest_java_vm.vm) {
     return g_host_java_vm;
   }
 
   TRACE("Warning: Unexpected guest JavaVM: %p (expecting %p), passing as is",
         ToHostAddr(guest_java_vm),
-        &g_guest_java_vm);
+        &g_guest_java_vm.vm);
 
   return ToHostAddr(guest_java_vm);
 }
